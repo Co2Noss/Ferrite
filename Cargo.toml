@@ -1,0 +1,37 @@
+[package]
+name = "ferrite"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Native Windows 11 system tuner, cleaner, and diagnostic toolkit"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Co2Noss/Ferrite"
+publish = false
+
+[dependencies]
+serde_json = "1.0.140"
+sha2 = "0.10.8"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.30.0", default-features = false, features = ["default_fonts", "glow"] }
+egui_extras = { version = "0.30.0", default-features = false }
+ureq = { version = "2.12.1", default-features = false, features = ["gzip", "native-tls"] }
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.52.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

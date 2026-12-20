@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local logs, reports, and environment files
+*.log
+.env
+.env.*
+/reports/
+
+# Editor and IDE folders
+.idea/
+.vscode/
+*.swp
+*~
