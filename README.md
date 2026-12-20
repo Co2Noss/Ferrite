@@ -94,9 +94,11 @@ cargo run --release
 
 Release builds use the Windows GUI subsystem, so no console window opens. Debug builds keep a console that can show panic output. `Cargo.lock` is tracked so binary builds are reproducible.
 
-### GitHub Actions build
+### GitHub Actions build and releases
 
 Every push to GitHub runs `.github/workflows/windows-build.yml` on a Windows runner. The workflow installs Rust stable and runs `cargo build --release --locked`. It uploads the compiled `ferrite.exe` as the `ferrite-windows-x64` artifact. Open the run in the repository's **Actions** tab to download it. You can also start the workflow by hand from the **Actions** tab.
+
+The workflow also publishes releases from `main`. After the build, it reads the package version from `Cargo.toml` and creates tag `v<version>` and a GitHub Release titled `Ferrite v<version>`, attaching `ferrite.exe`. If that release already exists, the workflow skips it. To publish a new version, update `version` in `Cargo.toml`, commit the change, and push it to `main`. The workflow uses the repository's built-in `GITHUB_TOKEN` with `contents: write` permission; no extra secrets are needed. Releases appear on the repository's **Releases** page.
 
 ## Administrator rights and UAC
 
@@ -126,7 +128,7 @@ Cleanup is permanent and cannot be undone from Ferrite. Always scan first and re
 Cargo.toml            Package metadata, dependencies, release profile
 Cargo.lock            Locked dependency versions
 .github/workflows/windows-build.yml
-                      GitHub Actions workflow that builds and uploads ferrite.exe
+                      GitHub Actions workflow that builds ferrite.exe and publishes main releases
 src/main.rs           Entry point (GUI subsystem in release builds)
 src/lib.rs            Module exports
 src/ui.rs             eframe/egui interface, background worker orchestration, theme, fonts, icon

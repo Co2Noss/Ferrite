@@ -34,7 +34,7 @@ This file is the source of truth for AI agents and other automated coding tools 
 | `src/util.rs` | Formatting, timestamps, duration helpers | Pure and tested. |
 | `Cargo.toml` | Dependencies, pinned versions, profiles, package metadata | Edit only for a real need. Do not bump version, edition, MSRV, license, or repository URL unless asked. Keep Windows-only crates under `[target.'cfg(windows)'.dependencies]`. |
 | `Cargo.lock` | Locked dependency resolution | Keep tracked. Cargo writes this file; never hand-edit it. |
-| `.github/workflows/windows-build.yml` | GitHub Actions release build | Triggered by pushes and manual starts. Runs on `windows-latest`, builds with `cargo build --release --locked`, and uploads only `target/release/ferrite.exe`. Do not add secrets, signing, publishing, or tests that run real Windows tools. |
+| `.github/workflows/windows-build.yml` | GitHub Actions release build | Triggered by pushes and manual starts. Runs on `windows-latest`, builds with `cargo build --release --locked`, and uploads only `target/release/ferrite.exe`. On pushes to `main`, a separate job reads the `Cargo.toml` version, creates tag `v<version>`, and publishes a GitHub Release with that executable if the release does not exist. Use only the built-in `GITHUB_TOKEN` for release publishing; do not add secrets, signing, or tests that run real Windows tools. |
 | `.gitignore` | Build, secret, log, report, and editor ignores | Keep `/target/`, logs, `.env`, reports, and editor folders ignored. Do not remove entries without a reason. |
 | `LICENSE` | GNU GPL v3 text | Do not edit. |
 | `README.md` | User documentation | Must match real behavior, paths, commands, and limits. |
