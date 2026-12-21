@@ -3,6 +3,9 @@
 **/*.rs.bk
 *.pdb
 
+# Website build output
+/_site/
+
 # Local logs, reports, and environment files
 *.log
 .env

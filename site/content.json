@@ -1,0 +1,81 @@
+{
+  "repo": "Co2Noss/Ferrite",
+  "siteUrl": "",
+  "links": {
+    "sponsor": "https://github.com/sponsors/Co2Noss"
+  },
+  "screenshotsOrder": ["overview", "security-checks", "repair-diagnostics", "cleaner"],
+  "screenshots": {
+    "overview": {
+      "title": "Overview",
+      "caption": "The system overview with your storage-freed total and a shortcut to every tool."
+    },
+    "security-checks": {
+      "title": "Security checks",
+      "caption": "Read-only checks for Microsoft Defender, firewall profiles, updates, and other Windows security settings."
+    },
+    "repair-diagnostics": {
+      "title": "Repair & diagnostics",
+      "caption": "DISM, System File Checker, dxdiag, and Windows Memory Diagnostic in one place, with clear Admin badges."
+    },
+    "cleaner": {
+      "title": "Smart cleanup",
+      "caption": "Measured cleanup categories with sizes and Admin badges. The user folder path is blurred."
+    }
+  },
+  "features": {
+    "Navigation and right-click menus": {
+      "icon": "mouse",
+      "summary": "Move faster with right-click menus on every page and on rows, plus a sidebar that collapses to an icon rail."
+    },
+    "Storage freed total": {
+      "icon": "pie",
+      "summary": "See how much disk space Ferrite has actually freed on this PC, kept in a local running total."
+    },
+    "Diagnostics": {
+      "icon": "wrench",
+      "summary": "Run DISM, System File Checker, DirectX Diagnostic Tool, and Windows Memory Diagnostic with live output."
+    },
+    "Security checks": {
+      "icon": "shield",
+      "summary": "Review key Windows security settings in one read-only page without changing anything."
+    },
+    "BSOD analyzer": {
+      "icon": "alert",
+      "summary": "Read crash history, stop codes, and dump files, and analyze a dump with WinDbg when it is installed."
+    },
+    "Disk tools": {
+      "icon": "hard-drive",
+      "summary": "Inspect physical drives with S.M.A.R.T. and NVMe health data, temperature, and power-on hours."
+    },
+    "Smart temp and cache cleanup": {
+      "icon": "sparkles",
+      "summary": "Measure temp files and caches first, then remove only the contents you select after you confirm."
+    },
+    "Files, duplicates, and app caches": {
+      "icon": "folder",
+      "summary": "Map folder sizes, find large files and duplicates, and clear app caches and browser data."
+    },
+    "Startup apps": {
+      "icon": "power",
+      "summary": "See what starts with Windows and enable or disable entries without deleting anything."
+    },
+    "RAM booster": {
+      "icon": "cpu",
+      "summary": "Clear cached working sets on demand, or trim memory automatically while Ferrite is open."
+    },
+    "Network optimizer": {
+      "icon": "globe",
+      "summary": "Tune TCP settings, flush DNS, and run a Cloudflare speed test when you choose to."
+    },
+    "Process auditor and VirusTotal integration": {
+      "icon": "activity",
+      "summary": "Watch CPU, memory, disk, and network use per app, end tasks, and check file hashes with VirusTotal."
+    },
+    "Application uninstaller": {
+      "icon": "package",
+      "summary": "Browse installed apps from every registry view and launch each app's official uninstaller."
+    }
+  },
+  "media": {}
+}

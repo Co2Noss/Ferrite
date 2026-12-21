@@ -13,7 +13,7 @@ The interface is built with `eframe`/`egui` and rendered with OpenGL. It runs as
 
 ## Download
 
-Download the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Noss/Ferrite/releases/latest). It is a single portable executable, and no installer is needed. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`.
+Download the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Noss/Ferrite/releases/latest). It is a single portable executable, and no installer is needed. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`. The [project website](https://co2noss.github.io/Ferrite/) is built from this repository and shows the feature list, screenshots, and the latest download.
 
 ## Screenshots
 
@@ -222,6 +222,21 @@ Every push to GitHub runs `.github/workflows/windows-build.yml` on a Windows run
 
 The workflow also publishes releases from `main`. After the build, it reads the package version from `Cargo.toml` and creates tag `v<version>` and a GitHub Release titled `Ferrite v<version>`, attaching `ferrite.exe`. If that release already exists, the workflow skips it. To publish a new version, update `version` in `Cargo.toml`, commit the change, and push it to `main`. The workflow uses the repository's built-in `GITHUB_TOKEN` with `contents: write` permission; no extra secrets are needed. Releases appear on the repository's **Releases** page.
 
+## Website
+
+The project website is deployed to GitHub Pages at <https://co2noss.github.io/Ferrite/> by `.github/workflows/pages.yml` and needs no extra secrets or services. GitHub Pages must be set to deploy from **GitHub Actions** (repository **Settings → Pages → Build and deployment → Source**).
+
+The workflow rebuilds and deploys the site when changes reach `main` (application source, `Cargo.toml`, `README.md`, `CONTRIBUTING.md`, `assets/`, `docs/screenshots/`, or `site/`), when the Windows build workflow finishes, and when a release is published. You can also start it by hand from the **Actions** tab. Rebuilding after the Windows build keeps the release download and notes current even though releases created with the workflow token do not start new workflow runs.
+
+The page updates itself from repository data:
+
+- **Features:** every `###` heading under `## Features` in `README.md` becomes a feature card, and its details come from the same section. Headings added since the previous release get a **New in vX.Y.Z** badge, and the latest release lists the new and updated features. A new heading gets a summary from its first bullet and a matching icon; add a curated `summary` and `icon` under `features` in `site/content.json` if you want to tune it.
+- **Screenshots and GIFs:** every image in `docs/screenshots/` appears in the gallery. GIFs and short videos in `site/media/` appear under **In action**. Titles, captions, and screenshot order come from `site/content.json`. Read `site/media/README.md` before adding a clip, and sanitize every image as described in the Screenshots section and `AGENTS.md`.
+- **Download and release history:** the latest release, `ferrite.exe` size, release notes, and earlier releases come from the GitHub Releases API. If the API cannot be reached, the build falls back to local version and tag data.
+- **Links:** the sponsor link lives under `links.sponsor` in `site/content.json`. Repository, issue, contributing guide, license, and release links are derived from `repo`. Set `siteUrl` in the same file when the site moves to a custom domain.
+
+To preview the site locally, run `node site/build.mjs` with Node.js 18 or newer. No packages need to be installed. Open `_site/index.html` to view the result. The script prints the feature, screenshot, media, and release counts it found. The built `_site/` folder is ignored by Git and uploaded as the Pages artifact by the workflow.
+
 ## Administrator rights and UAC
 
 Ferrite asks Windows for Administrator rights through the normal UAC prompt when it starts. It checks its own process token and shows **Administrator** or **Standard user** in the sidebar and title bar.
@@ -255,9 +270,18 @@ assets/ferrite-logo.png
                       Full Ferrite logo shown in the README
 assets/ferrite-mark-64.rgba, assets/ferrite-mark-128.rgba
                       Logo mark embedded in the app for the window icon and sidebar
-docs/screenshots/     Sanitized screenshots used in this README
+docs/screenshots/     Sanitized screenshots used in this README and the project website
+site/                 Project website source: build script, content, styles, and demo media
+  build.mjs           Dependency-free Node.js build: README features, screenshots, media, releases -> _site
+  content.json        Website sponsor link, feature summaries and icons, screenshot captions and order
+  lib/                Markdown renderer and inline SVG icons used by the build
+  static/             Website styles.css and app.js
+  media/              Optional sanitized demo GIFs and videos for the website (see site/media/README.md)
+CONTRIBUTING.md       Contribution guide linked from the website and README
 .github/workflows/windows-build.yml
                       GitHub Actions workflow that builds ferrite.exe and publishes main releases
+.github/workflows/pages.yml
+                      GitHub Actions workflow that builds and deploys the website to GitHub Pages
 src/main.rs           Entry point (GUI subsystem in release builds)
 src/lib.rs            Module exports
 src/ui.rs             eframe/egui interface, background worker orchestration, theme, fonts, icon
