@@ -829,7 +829,7 @@ const jsonLd = JSON.stringify({
   '@type': 'SoftwareApplication',
   name: 'Ferrite',
   description:
-    'A free Rust toolkit for Windows 11: DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, startup tools, and a Speedtest.net test in one small .exe.',
+    'A free Rust toolkit for Windows 11: DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.',
   operatingSystem: 'Windows 11',
   applicationCategory: 'UtilitiesApplication',
   softwareVersion: appVersion,
@@ -843,7 +843,7 @@ const jsonLd = JSON.stringify({
 const title = 'Ferrite';
 const tagline = 'The Swiss Army knife for Windows 11.';
 const description =
-  'Ferrite is a free Rust toolkit for Windows 11 with DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, startup tools, and a Speedtest.net test in one small .exe.';
+  'Ferrite is a free Rust toolkit for Windows 11 with DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.';
 
 const html = `<!doctype html>
 <html lang="en">

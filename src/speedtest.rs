@@ -997,6 +997,253 @@ fn measure_upload(
     )
 }
 
+/// Maximum favorite servers kept in the saved profile.
+pub const MAX_FAVORITE_SERVERS: usize = 20;
+/// Maximum speed test history rows kept on disk.
+pub const MAX_HISTORY_ENTRIES: usize = 100;
+const MAX_HISTORY_SERVER_CHARS: usize = 200;
+
+/// Clean one server from saved data. Returns `None` when the host is not a
+/// plain `host:port` value with an HTTPS-capable hostname.
+pub fn sanitize_location(location: &SpeedLocation) -> Option<SpeedLocation> {
+    let host = clean_text(Some(&location.host), 260);
+    if !valid_server_host(&host) {
+        return None;
+    }
+    let mut id = clean_text(Some(&location.id), 64);
+    if id.is_empty() {
+        id = host.clone();
+    }
+    Some(SpeedLocation {
+        id,
+        name: clean_text(Some(&location.name), MAX_TEXT_CHARS),
+        country: clean_text(Some(&location.country), MAX_TEXT_CHARS),
+        sponsor: clean_text(Some(&location.sponsor), MAX_TEXT_CHARS),
+        host,
+    })
+}
+
+/// Keep valid favorite servers, remove duplicates by id or host, and cap at
+/// `MAX_FAVORITE_SERVERS`.
+pub fn sanitize_favorite_servers(locations: Vec<SpeedLocation>) -> Vec<SpeedLocation> {
+    let mut kept: Vec<SpeedLocation> = Vec::new();
+    for location in locations {
+        let Some(clean) = sanitize_location(&location) else {
+            continue;
+        };
+        if kept.len() >= MAX_FAVORITE_SERVERS {
+            break;
+        }
+        if kept
+            .iter()
+            .any(|existing| existing.id == clean.id || existing.host == clean.host)
+        {
+            continue;
+        }
+        kept.push(clean);
+    }
+    kept
+}
+
+/// One saved speed test result, stored locally in `speedtest-history.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeedTestHistoryEntry {
+    /// Unix time in seconds (UTC).
+    pub timestamp: u64,
+    pub download_mbps: f64,
+    pub upload_mbps: f64,
+    pub latency_ms: f64,
+    pub jitter_ms: f64,
+    pub server: String,
+}
+
+impl SpeedTestHistoryEntry {
+    pub fn from_result(timestamp: u64, result: &SpeedTestResult) -> Self {
+        Self {
+            timestamp,
+            download_mbps: result.download_mbps,
+            upload_mbps: result.upload_mbps,
+            latency_ms: result.latency_ms,
+            jitter_ms: result.jitter_ms,
+            server: clean_text(Some(&result.server), MAX_HISTORY_SERVER_CHARS),
+        }
+    }
+
+    fn sanitized(&self) -> Option<Self> {
+        let valid_number = |value: f64| value.is_finite() && value >= 0.0;
+        if !valid_number(self.download_mbps)
+            || !valid_number(self.upload_mbps)
+            || !valid_number(self.latency_ms)
+            || !valid_number(self.jitter_ms)
+        {
+            return None;
+        }
+        Some(Self {
+            timestamp: self.timestamp,
+            download_mbps: self.download_mbps,
+            upload_mbps: self.upload_mbps,
+            latency_ms: self.latency_ms,
+            jitter_ms: self.jitter_ms,
+            server: clean_text(Some(&self.server), MAX_HISTORY_SERVER_CHARS),
+        })
+    }
+}
+
+/// Keep valid rows, newest first, capped at `MAX_HISTORY_ENTRIES`.
+pub fn sanitize_history(entries: Vec<SpeedTestHistoryEntry>) -> Vec<SpeedTestHistoryEntry> {
+    let mut rows: Vec<SpeedTestHistoryEntry> = entries
+        .into_iter()
+        .filter_map(|entry| entry.sanitized())
+        .collect();
+    rows.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    rows.truncate(MAX_HISTORY_ENTRIES);
+    rows
+}
+
+fn history_json(entry: &SpeedTestHistoryEntry) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": entry.timestamp,
+        "download_mbps": entry.download_mbps,
+        "upload_mbps": entry.upload_mbps,
+        "latency_ms": entry.latency_ms,
+        "jitter_ms": entry.jitter_ms,
+        "server": entry.server,
+    })
+}
+
+/// Serialize speed test history as a JSON array, newest first.
+pub fn encode_history(entries: &[SpeedTestHistoryEntry]) -> String {
+    let rows: Vec<serde_json::Value> = entries.iter().map(history_json).collect();
+    let mut text = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string());
+    text.push('\n');
+    text
+}
+
+/// Parse saved history JSON. Returns `None` when the file is not a JSON array.
+pub fn parse_history(text: &str) -> Option<Vec<SpeedTestHistoryEntry>> {
+    let value: serde_json::Value =
+        serde_json::from_str(text.trim().trim_start_matches('\u{feff}')).ok()?;
+    let items = value.as_array()?;
+    let mut rows = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let timestamp = object.get("timestamp").and_then(|value| value.as_u64());
+        let number = |name: &str| object.get(name).and_then(|value| value.as_f64());
+        let (Some(timestamp), Some(download), Some(upload), Some(latency), Some(jitter)) = (
+            timestamp,
+            number("download_mbps"),
+            number("upload_mbps"),
+            number("latency_ms"),
+            number("jitter_ms"),
+        ) else {
+            continue;
+        };
+        let server = object
+            .get("server")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        rows.push(SpeedTestHistoryEntry {
+            timestamp,
+            download_mbps: download,
+            upload_mbps: upload,
+            latency_ms: latency,
+            jitter_ms: jitter,
+            server: server.to_string(),
+        });
+    }
+    Some(sanitize_history(rows))
+}
+
+/// Local path for saved Speedtest history.
+#[cfg(windows)]
+pub fn default_history_path() -> Result<std::path::PathBuf, String> {
+    crate::winutil::local_app_data_dir()
+        .map(|base| base.join("Ferrite").join("speedtest-history.json"))
+        .ok_or_else(|| "Could not find the local app data folder for Speedtest history.".to_string())
+}
+
+/// Load saved Speedtest history. A missing file means no saved tests.
+pub fn load_history(path: &std::path::Path) -> Result<Vec<SpeedTestHistoryEntry>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_history(&text).ok_or_else(|| {
+            format!(
+                "The saved Speedtest history in {} could not be read. New tests will start a new history.",
+                path.display()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "Could not read the saved Speedtest history in {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Save Speedtest history, replacing the previous file.
+pub fn save_history(
+    path: &std::path::Path,
+    entries: &[SpeedTestHistoryEntry],
+) -> Result<(), String> {
+    let clean = sanitize_history(entries.to_vec());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "Could not create the folder for Speedtest history ({}): {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&temp, encode_history(&clean)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "Could not write Speedtest history to {}: {error}",
+            temp.display()
+        ));
+    }
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!(
+            "Could not update Speedtest history in {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn csv_field(text: &str) -> String {
+    // Stop spreadsheet apps from treating a text cell as a formula.
+    let trimmed = text.trim_start();
+    let guarded = if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{text}")
+    } else {
+        text.to_string()
+    };
+    format!("\"{}\"", guarded.replace('"', "\"\""))
+}
+
+/// CSV export of speed test history, newest first, with a formula-injection
+/// guard on the server text cell.
+pub fn history_csv(entries: &[SpeedTestHistoryEntry]) -> String {
+    let rows = sanitize_history(entries.to_vec());
+    let mut out = String::from(
+        "timestamp_utc,download_mbps,upload_mbps,latency_ms,jitter_ms,server\r\n",
+    );
+    for entry in rows {
+        out.push_str(&format!(
+            "{},{:.2},{:.2},{:.2},{:.2},{}\r\n",
+            crate::util::display_timestamp_for_secs(entry.timestamp),
+            entry.download_mbps,
+            entry.upload_mbps,
+            entry.latency_ms,
+            entry.jitter_ms,
+            csv_field(&entry.server)
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,6 +1487,104 @@ mod tests {
         assert!((median - 12.5).abs() < 0.0001);
         assert_eq!(jitter, 0.0);
         assert!(latency_stats(&[]).is_none());
+    }
+
+    fn sample_result() -> SpeedTestResult {
+        SpeedTestResult {
+            download_mbps: 240.5,
+            upload_mbps: 31.25,
+            latency_ms: 14.0,
+            jitter_ms: 2.5,
+            server: "Alpha City, AA (Sponsor A)".to_string(),
+            download_bytes: 100_000_000,
+            upload_bytes: 20_000_000,
+        }
+    }
+
+    #[test]
+    fn sanitizes_favorite_servers_and_caps_them() {
+        let good = sample_server();
+        let mut bad = sample_server();
+        bad.id = "bad".to_string();
+        bad.host = "http://evil.test".to_string();
+        let mut dupe = sample_server();
+        dupe.id = "other".to_string();
+        dupe.host = good.host.clone();
+        let many: Vec<SpeedLocation> = (0..30)
+            .map(|index| SpeedLocation {
+                id: format!("id{index}"),
+                name: format!("City {index}"),
+                country: "AA".to_string(),
+                sponsor: "Sponsor".to_string(),
+                host: format!("speed{index}.example.test:8080"),
+            })
+            .collect();
+        let kept = sanitize_favorite_servers(vec![good.clone(), bad, dupe]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, good.id);
+        assert_eq!(sanitize_favorite_servers(many).len(), MAX_FAVORITE_SERVERS);
+        let mut blank_id = good.clone();
+        blank_id.id.clear();
+        assert_eq!(sanitize_location(&blank_id).expect("location").id, good.host);
+    }
+
+    #[test]
+    fn history_sanitizes_sorts_and_round_trips() {
+        let result = sample_result();
+        let first = SpeedTestHistoryEntry::from_result(100, &result);
+        let second = SpeedTestHistoryEntry::from_result(300, &result);
+        let mut invalid = SpeedTestHistoryEntry::from_result(200, &result);
+        invalid.download_mbps = f64::NAN;
+        let rows = sanitize_history(vec![first.clone(), invalid, second.clone()]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].timestamp, 300);
+        assert_eq!(rows[1].timestamp, 100);
+        let parsed = parse_history(&encode_history(&rows)).expect("history");
+        assert_eq!(parsed, rows);
+        assert_eq!(parse_history("not json"), None);
+        assert_eq!(parse_history("{}"), None);
+        assert_eq!(parse_history("[]"), Some(Vec::new()));
+        let many: Vec<SpeedTestHistoryEntry> = (0..150)
+            .map(|index| SpeedTestHistoryEntry::from_result(index, &result))
+            .collect();
+        let capped = sanitize_history(many);
+        assert_eq!(capped.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(capped[0].timestamp, 149);
+    }
+
+    #[test]
+    fn history_csv_quotes_and_guards_server_text() {
+        let result = sample_result();
+        let mut entry = SpeedTestHistoryEntry::from_result(1_797_780_645, &result);
+        entry.server = "=HYPERLINK(\"http://evil.test\",\"click\")".to_string();
+        let csv = history_csv(&[entry.clone()]);
+        assert!(csv.starts_with("timestamp_utc,download_mbps,upload_mbps,latency_ms,jitter_ms,server\r\n"));
+        assert!(csv.contains("2026-12-20 15:30:45 UTC"));
+        assert!(csv.contains("\"'=HYPERLINK(\"\"http://evil.test\"\",\"\"click\"\")\""));
+        entry.server = "Alpha, \"Best\" Server".to_string();
+        let csv = history_csv(&[entry]);
+        assert!(csv.contains("\"Alpha, \"\"Best\"\" Server\""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn history_load_missing_is_empty_and_save_round_trips() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-speedtest-history-test-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = dir.join("Ferrite").join("speedtest-history.json");
+        assert_eq!(load_history(&path), Ok(Vec::new()));
+        let rows = vec![SpeedTestHistoryEntry::from_result(42, &sample_result())];
+        assert_eq!(save_history(&path, &rows), Ok(()));
+        assert_eq!(load_history(&path), Ok(rows));
+        std::fs::write(&path, "not json").expect("write corrupt history");
+        assert!(load_history(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

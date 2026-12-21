@@ -42,7 +42,7 @@ Ferrite packs the Windows 11 tools you normally track down one by one into a sin
 | **Cleanup** | Temp files, caches, privacy data, duplicate files, and folder maps |
 | **Checks** | Read-only security checks, Defender definition age, quick scan, and BSOD history |
 | **Health** | Drive health, S.M.A.R.T. and NVMe data, health history, and startup impact |
-| **Speed** | RAM booster, TCP tweaks, DNS flush, and a Speedtest.net test |
+| **Speed** | RAM booster, TCP tweaks, DNS flush, and a Speedtest.net test with history |
 | **Processes** | Apps and tree views, per-process network, VirusTotal chart, and flagged-engine list |
 
 ## 🧲 Why the Name Ferrite?
@@ -229,7 +229,7 @@ Every location is measured before deletion. Cleaning asks for confirmation and r
 - Lists adapters with IP address and TCP tweak state. **Apply low-latency tweak** sets `TcpAckFrequency=1`, `TCPNoDelay=1`, and `TcpDelAckTicks=0` after confirmation; **Restore defaults** removes them. **Reset autotuning** runs `netsh int tcp set global autotuninglevel=normal`. **Flush DNS cache** runs `ipconfig /flushdns`.
 - **Speed test** contacts Speedtest.net only after you click **Run speed test**. **Auto (nearest)** probes up to five nearby HTTPS servers and tests the first reachable one. **Find locations** loads up to 20 HTTPS servers; **Search** sends your trimmed search text (up to 80 characters) to the same server list.
 - The test measures idle latency, then download for about 13 seconds and upload for about 11 seconds over four HTTPS connections. Request sizes adapt from 100 kB to 25 MB; the first second is warm-up. A 2 Gbps line can use about 6 GB total. Redirects are refused. Results show Mbps, median idle latency, jitter, the server name, and data used. It needs no Administrator rights, and the server list and your pick last for the current session only.
-- Adapter actions change local Windows settings only. **Find locations**, **Search**, and **Run speed test** contact Speedtest.net only after you click them. Nothing runs when the page opens.
+- **Add favorite** saves up to 20 servers in `%LOCALAPPDATA%\Ferrite\profile.json`. Results save to `%LOCALAPPDATA%\Ferrite\speedtest-history.json` (last 100, newest first). **Export CSV** writes to `%LOCALAPPDATA%\Ferrite\reports\Speedtest-History-<timestamp>.csv` with a guard on server text.
 
 ### Process auditor and VirusTotal integration
 
@@ -348,14 +348,14 @@ src/privacy.rs             Built-in privacy catalog and guarded cleanup
 src/startup.rs             Startup entries and impact log parsing
 src/ram.rs                 Memory status and working-set trimming
 src/nic.rs                 Network adapters, TCP tweak, autotuning, DNS flush
-src/speedtest.rs           Speedtest.net latency, download, and upload test
+src/speedtest.rs           Speed test, favorites, history, CSV export
 src/processes.rs           Process list, tree order, SHA-256 hashing, verified end/restart
 src/netusage.rs            Per-process network rates from local ETW
 src/virustotal.rs          Hash-only lookup, response parsing, engine findings
 src/uninstaller.rs         Registry apps, command parsing, uninstaller launch
 src/secrets.rs             Credential Manager storage for the VirusTotal key
 src/savings.rs             Local storage freed total
-src/profile.rs             Saved Cleaner picks and RAM booster settings
+src/profile.rs             Saved Cleaner picks, RAM booster settings, Speedtest favorites
 src/winutil.rs             Elevation, single-instance guard, shell and folder helpers
 src/util.rs                Formatting and timestamp helpers
 .github/workflows/         Windows build/release and GitHub Pages workflows

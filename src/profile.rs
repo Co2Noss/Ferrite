@@ -1,9 +1,9 @@
 //! Saved user preferences in `%LOCALAPPDATA%\Ferrite\profile.json`.
 //!
-//! The profile keeps only choices the user made: Cleaner checkboxes and RAM
-//! booster settings. It never stores consent, scan results, API keys, or
-//! anything from the network. Missing or malformed files fall back to
-//! defaults so a bad file cannot block the app.
+//! The profile keeps only choices the user made: Cleaner checkboxes, RAM
+//! booster settings, and favorite Speedtest servers. It never stores consent,
+//! scan results, API keys, or anything from the network. Missing or malformed
+//! files fall back to defaults so a bad file cannot block the app.
 
 use std::fs;
 use std::io;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::cleaner::CleanCategory;
+use crate::speedtest::{self, SpeedLocation};
 
 pub const DEFAULT_BOOSTER_THRESHOLD_PERCENT: u32 = 15;
 pub const DEFAULT_BOOSTER_INTERVAL_SECS: u64 = 60;
@@ -28,6 +29,7 @@ pub struct Profile {
     pub booster_enabled: bool,
     pub booster_threshold_percent: u32,
     pub booster_interval_secs: u64,
+    pub speedtest_favorites: Vec<SpeedLocation>,
 }
 
 impl Default for Profile {
@@ -37,6 +39,7 @@ impl Default for Profile {
             booster_enabled: false,
             booster_threshold_percent: DEFAULT_BOOSTER_THRESHOLD_PERCENT,
             booster_interval_secs: DEFAULT_BOOSTER_INTERVAL_SECS,
+            speedtest_favorites: Vec::new(),
         }
     }
 }
@@ -62,7 +65,7 @@ impl Profile {
         );
     }
 
-    /// Apply clamping to values loaded from disk or UI.
+    /// Apply clamping and favorite sanitizing to values loaded from disk or UI.
     pub fn sanitize(&mut self) {
         self.booster_threshold_percent = self
             .booster_threshold_percent
@@ -70,10 +73,36 @@ impl Profile {
         self.booster_interval_secs = self
             .booster_interval_secs
             .clamp(MIN_BOOSTER_INTERVAL_SECS, MAX_BOOSTER_INTERVAL_SECS);
+        self.speedtest_favorites = speedtest::sanitize_favorite_servers(
+            std::mem::take(&mut self.speedtest_favorites),
+        );
         if let Some(ids) = &self.cleaner_categories {
             self.cleaner_categories = Some(Self::sanitize_cleaner_ids(ids));
         }
     }
+}
+
+fn location_json(location: &SpeedLocation) -> Value {
+    json!({
+        "id": location.id,
+        "name": location.name,
+        "country": location.country,
+        "sponsor": location.sponsor,
+        "host": location.host,
+    })
+}
+
+fn parse_location(value: &Value) -> Option<SpeedLocation> {
+    let object = value.as_object()?;
+    let field = |name: &str| object.get(name).and_then(Value::as_str).unwrap_or("");
+    let location = SpeedLocation {
+        id: field("id").to_string(),
+        name: field("name").to_string(),
+        country: field("country").to_string(),
+        sponsor: field("sponsor").to_string(),
+        host: field("host").to_string(),
+    };
+    speedtest::sanitize_location(&location)
 }
 
 /// Serialize the profile as readable JSON.
@@ -86,6 +115,11 @@ pub fn encode(profile: &Profile) -> String {
             "threshold_percent": profile.booster_threshold_percent,
             "interval_secs": profile.booster_interval_secs,
         },
+        "speedtest_favorites": profile
+            .speedtest_favorites
+            .iter()
+            .map(location_json)
+            .collect::<Vec<_>>(),
     });
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
     text.push('\n');
@@ -121,6 +155,9 @@ pub fn parse(text: &str) -> Option<Profile> {
         if let Some(interval) = booster.get("interval_secs").and_then(Value::as_u64) {
             profile.booster_interval_secs = interval;
         }
+    }
+    if let Some(items) = object.get("speedtest_favorites").and_then(Value::as_array) {
+        profile.speedtest_favorites = items.iter().filter_map(parse_location).collect();
     }
     profile.sanitize();
     Some(profile)
@@ -196,6 +233,16 @@ mod tests {
         ))
     }
 
+    fn sample_location(id: &str, host: &str) -> SpeedLocation {
+        SpeedLocation {
+            id: id.to_string(),
+            name: "Alpha City".to_string(),
+            country: "AA".to_string(),
+            sponsor: "Sponsor".to_string(),
+            host: host.to_string(),
+        }
+    }
+
     #[test]
     fn round_trips_profile_values() {
         let mut profile = Profile::default();
@@ -203,12 +250,10 @@ mod tests {
         profile.booster_enabled = true;
         profile.booster_threshold_percent = 25;
         profile.booster_interval_secs = 120;
+        profile.speedtest_favorites = vec![sample_location("1", "speed.example.test:8080")];
         let parsed = parse(&encode(&profile)).expect("profile");
         assert_eq!(parsed, profile);
-        assert_eq!(
-            parsed.cleaner_categories.as_deref(),
-            Some(&["user-temp".to_string(), "shader-cache".to_string()][..])
-        );
+        assert_eq!(parsed.cleaner_categories.as_deref(), Some(&["user-temp".to_string(), "shader-cache".to_string()][..]));
     }
 
     #[test]
@@ -220,7 +265,11 @@ mod tests {
             r#"{
                 "cleaner_categories": ["windows-temp", "bogus", "user-temp"],
                 "booster": {"enabled": true, "threshold_percent": 500, "interval_secs": 1},
-                "speedtest_favorites": [{"id": "1", "host": "speed.example.test:8080"}]
+                "speedtest_favorites": [
+                    {"id": "1", "name": "Good", "host": "speed.example.test:8080"},
+                    {"id": "2", "name": "Bad", "host": "http://evil.test"},
+                    {"id": "1", "name": "Dupe", "host": "other.example.test:8080"}
+                ]
             }"#,
         )
         .expect("profile");
@@ -231,7 +280,8 @@ mod tests {
         assert!(parsed.booster_enabled);
         assert_eq!(parsed.booster_threshold_percent, 50);
         assert_eq!(parsed.booster_interval_secs, 15);
-        assert!(!encode(&parsed).contains("speedtest_favorites"));
+        assert_eq!(parsed.speedtest_favorites.len(), 1);
+        assert_eq!(parsed.speedtest_favorites[0].name, "Good");
     }
 
     #[test]
@@ -245,10 +295,9 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let path = dir.join("Ferrite").join("profile.json");
         assert_eq!(load(&path), Ok(Profile::default()));
-        let profile = Profile {
-            booster_enabled: true,
-            ..Profile::default()
-        };
+        let mut profile = Profile::default();
+        profile.booster_enabled = true;
+        profile.speedtest_favorites = vec![sample_location("9", "speed.example.test:8080")];
         assert_eq!(save(&path, &profile), Ok(()));
         assert_eq!(load(&path), Ok(profile.clone()));
         fs::write(&path, "not json").expect("write corrupt profile");

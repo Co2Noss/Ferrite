@@ -1953,6 +1953,8 @@ enum SpeedTestAction {
     Stop,
     DiscoverLocations,
     SearchLocations,
+    FavoriteChanged,
+    ExportCsv,
 }
 
 struct SpeedTestState {
@@ -1966,6 +1968,8 @@ struct SpeedTestState {
     cancel: Option<Arc<AtomicBool>>,
     rx: Option<Receiver<speedtest::SpeedTestEvent>>,
     locations: Vec<speedtest::SpeedLocation>,
+    favorites: Vec<speedtest::SpeedLocation>,
+    history: Vec<speedtest::SpeedTestHistoryEntry>,
     selected_id: Option<String>,
     location_scanning: bool,
     location_rx: Option<Receiver<Result<Vec<speedtest::SpeedLocation>, String>>>,
@@ -1986,6 +1990,8 @@ impl SpeedTestState {
             cancel: None,
             rx: None,
             locations: Vec::new(),
+            favorites: Vec::new(),
+            history: Vec::new(),
             selected_id: None,
             location_scanning: false,
             location_rx: None,
@@ -1996,10 +2002,62 @@ impl SpeedTestState {
 
     fn selected_location(&self) -> Option<speedtest::SpeedLocation> {
         let id = self.selected_id.as_deref()?;
-        self.locations
+        self.favorites
             .iter()
             .find(|location| location.id == id)
+            .or_else(|| self.locations.iter().find(|location| location.id == id))
             .cloned()
+    }
+
+    fn is_favorite(&self, location: &speedtest::SpeedLocation) -> bool {
+        self.favorites
+            .iter()
+            .any(|favorite| favorite.host == location.host || favorite.id == location.id)
+    }
+
+    /// Add or remove the selected server from saved favorites.
+    fn toggle_selected_favorite(&mut self) {
+        let Some(location) = self.selected_location() else {
+            return;
+        };
+        if let Some(position) = self
+            .favorites
+            .iter()
+            .position(|favorite| favorite.host == location.host || favorite.id == location.id)
+        {
+            self.favorites.remove(position);
+            let still_loaded = self
+                .selected_id
+                .as_deref()
+                .is_some_and(|id| self.locations.iter().any(|server| server.id == id));
+            if !still_loaded {
+                self.selected_id = None;
+            }
+            self.notice = Some(Notice::info(format!(
+                "Removed {} from saved favorites.",
+                location.label()
+            )));
+            return;
+        }
+        if self.favorites.len() >= speedtest::MAX_FAVORITE_SERVERS {
+            self.notice = Some(Notice::warning(format!(
+                "Saved favorites are full ({} servers). Remove one first.",
+                speedtest::MAX_FAVORITE_SERVERS
+            )));
+            return;
+        }
+        let mut next = self.favorites.clone();
+        next.push(location.clone());
+        let before = next.len();
+        self.favorites = speedtest::sanitize_favorite_servers(next);
+        if self.favorites.len() < before || !self.is_favorite(&location) {
+            self.notice = Some(Notice::warning("That server could not be saved as a favorite."));
+        } else {
+            self.notice = Some(Notice::info(format!(
+                "Saved {} to favorites.",
+                location.label()
+            )));
+        }
     }
 
     fn location_label(&self) -> String {
@@ -2116,12 +2174,17 @@ impl FerriteApp {
             },
             Err(message) => (None, profile::Profile::default(), Some(message)),
         };
+        let (speed_history, speed_history_error) =
+            match speedtest::default_history_path().and_then(|path| speedtest::load_history(&path)) {
+                Ok(history) => (history, None),
+                Err(message) => (Vec::new(), Some(message)),
+            };
         let (disk_history, disk_history_error) =
             match disk::default_history_path().and_then(|path| disk::load_disk_history(&path)) {
                 Ok(history) => (history, None),
                 Err(message) => (Vec::new(), Some(message)),
             };
-        let storage_warnings: Vec<String> = [profile_error, disk_history_error]
+        let storage_warnings: Vec<String> = [profile_error, speed_history_error, disk_history_error]
             .into_iter()
             .flatten()
             .collect();
@@ -2145,6 +2208,9 @@ impl FerriteApp {
         let mut disks = DiskState::new();
         disks.history = disk_history;
         disks.history_loaded = true;
+        let mut speedtest_state = SpeedTestState::new();
+        speedtest_state.favorites = profile.speedtest_favorites.clone();
+        speedtest_state.history = speed_history;
         let booster_enabled = profile.booster_enabled;
 
         let mut app = Self {
@@ -2218,7 +2284,7 @@ impl FerriteApp {
                 confirm: None,
                 notice: None,
             },
-            speedtest: SpeedTestState::new(),
+            speedtest: speedtest_state,
             processes: ProcessState {
                 processes: Vec::new(),
                 rx: None,
@@ -2276,7 +2342,7 @@ impl FerriteApp {
         app
     }
 
-    /// Save Cleaner picks and RAM booster settings.
+    /// Save Cleaner picks, booster settings, and Speedtest favorites.
     fn save_profile(&mut self) {
         let Some(path) = self.profile_path.clone() else {
             return;
@@ -2292,11 +2358,47 @@ impl FerriteApp {
             booster_enabled: self.ram.booster_enabled,
             booster_threshold_percent: self.ram.threshold_percent,
             booster_interval_secs: self.ram.interval_secs,
+            speedtest_favorites: self.speedtest.favorites.clone(),
         };
         profile.sanitize();
         if let Err(message) = profile::save(&path, &profile) {
             self.set_global_notice(Notice::error(message));
         }
+    }
+
+    fn save_speedtest_history(&mut self) {
+        let result = speedtest::default_history_path()
+            .and_then(|path| speedtest::save_history(&path, &self.speedtest.history));
+        if let Err(message) = result {
+            self.speedtest.notice = Some(Notice::warning(message));
+        }
+    }
+
+    fn export_speedtest_history_csv(&mut self) {
+        if self.speedtest.history.is_empty() {
+            self.speedtest.notice = Some(Notice::warning("No saved speed tests to export yet."));
+            return;
+        }
+        let dir = match winutil::reports_dir() {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.speedtest.notice = Some(Notice::error(message));
+                return;
+            }
+        };
+        let path = dir.join(format!(
+            "Speedtest-History-{}.csv",
+            file_timestamp_now()
+        ));
+        let csv = speedtest::history_csv(&self.speedtest.history);
+        self.speedtest.notice = Some(match processes::write_text_file(&path, &csv) {
+            Ok(()) => Notice::info(format!(
+                "Speedtest history exported to {} ({} tests).",
+                path.display(),
+                self.speedtest.history.len()
+            )),
+            Err(message) => Notice::error(message),
+        });
     }
 
     fn start_quick_scan(&mut self) {
@@ -4248,6 +4350,11 @@ impl FerriteApp {
                         .locations
                         .iter()
                         .any(|location| &location.id == selected)
+                        && !self
+                            .speedtest
+                            .favorites
+                            .iter()
+                            .any(|location| &location.id == selected)
                     {
                         self.speedtest.selected_id = None;
                     }
@@ -4322,8 +4429,15 @@ impl FerriteApp {
         self.speedtest.transferred_bytes = 0;
         match outcome {
             speedtest::SpeedOutcome::Completed(result) => {
+                let entry = speedtest::SpeedTestHistoryEntry::from_result(
+                    now_unix_secs(),
+                    &result,
+                );
+                self.speedtest.history.insert(0, entry);
+                self.speedtest.history.truncate(speedtest::MAX_HISTORY_ENTRIES);
                 self.speedtest.result = Some(result);
                 self.speedtest.notice = None;
+                self.save_speedtest_history();
             }
             speedtest::SpeedOutcome::Cancelled => {
                 self.speedtest.notice = Some(Notice::info("Speed test stopped."));
@@ -10179,7 +10293,12 @@ impl FerriteApp {
         if speed_action == Some(SpeedTestAction::SearchLocations) {
             self.start_location_search();
         }
-
+        if speed_action == Some(SpeedTestAction::FavoriteChanged) {
+            self.save_profile();
+        }
+        if speed_action == Some(SpeedTestAction::ExportCsv) {
+            self.export_speedtest_history_csv();
+        }
         if refresh_clicked {
             self.nic.loaded = false;
         }
@@ -13447,8 +13566,27 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
         let scanning = state.location_scanning;
         let locked = state.running || scanning;
         let selected_label = state.location_label();
+        let selected_location = state.selected_location();
+        let favorite = selected_location
+            .as_ref()
+            .is_some_and(|location| state.is_favorite(location));
+        let favorites_full = state.favorites.len() >= speedtest::MAX_FAVORITE_SERVERS;
         let filter = state.location_query.trim().to_lowercase();
         let locations = state.locations.clone();
+        let favorites = state.favorites.clone();
+        let visible_favorites: Vec<&speedtest::SpeedLocation> = favorites
+            .iter()
+            .filter(|location| filter.is_empty() || location.matches_query(&filter))
+            .collect();
+        let visible_discovered: Vec<&speedtest::SpeedLocation> = locations
+            .iter()
+            .filter(|location| {
+                !favorites
+                    .iter()
+                    .any(|saved| saved.host == location.host || saved.id == location.id)
+                    && (filter.is_empty() || location.matches_query(&filter))
+            })
+            .collect();
         let finding = scanning && state.location_scan_query.is_none();
         let searching = scanning && state.location_scan_query.is_some();
         ui.horizontal_wrapped(|ui| {
@@ -13471,16 +13609,44 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
                             speedtest::AUTO_LOCATION_LABEL,
                         );
                         let mut shown = 0usize;
-                        for location in &locations {
-                            if !filter.is_empty() && !location.matches_query(&filter) {
-                                continue;
-                            }
-                            shown += 1;
-                            ui.selectable_value(
-                                &mut state.selected_id,
-                                Some(location.id.clone()),
-                                location.label(),
+                        if !visible_favorites.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("SAVED FAVORITES")
+                                        .font(semibold(10.0))
+                                        .color(p.faint),
+                                )
+                                .selectable(false),
                             );
+                            for location in &visible_favorites {
+                                shown += 1;
+                                ui.selectable_value(
+                                    &mut state.selected_id,
+                                    Some(location.id.clone()),
+                                    location.label(),
+                                );
+                            }
+                        }
+                        if !visible_discovered.is_empty() {
+                            if shown > 0 {
+                                ui.separator();
+                            }
+                            ui.add(
+                                Label::new(
+                                    RichText::new("DISCOVERED SERVERS")
+                                        .font(semibold(10.0))
+                                        .color(p.faint),
+                                )
+                                .selectable(false),
+                            );
+                            for location in &visible_discovered {
+                                shown += 1;
+                                ui.selectable_value(
+                                    &mut state.selected_id,
+                                    Some(location.id.clone()),
+                                    location.label(),
+                                );
+                            }
                         }
                         if shown == 0 && !filter.is_empty() {
                             ui.add(
@@ -13495,6 +13661,36 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
                     });
                 let _ = combo.response.on_hover_text(selected_label);
             });
+            let favorite_enabled = !locked
+                && selected_location.is_some()
+                && (favorite || !favorites_full);
+            let favorite_button = action_button(
+                ui,
+                p,
+                if favorite { "Remove favorite" } else { "Add favorite" },
+                ButtonKind::Secondary,
+                favorite_enabled,
+            );
+            let favorite_button = if locked {
+                favorite_button.on_disabled_hover_text("Stop the current test before changing favorites.")
+            } else if selected_location.is_none() {
+                favorite_button.on_disabled_hover_text("Pick a server first. Auto is not a saved server.")
+            } else if !favorite && favorites_full {
+                favorite_button.on_disabled_hover_text(format!(
+                    "Saved favorites are full ({} servers). Remove one first.",
+                    speedtest::MAX_FAVORITE_SERVERS
+                ))
+            } else if favorite {
+                favorite_button.on_hover_text("Removes this server from saved favorites.")
+            } else {
+                favorite_button.on_hover_text(
+                    "Saves this server in your saved preferences for the next time you open Ferrite.",
+                )
+            };
+            if favorite_button.clicked() {
+                state.toggle_selected_favorite();
+                action = Some(SpeedTestAction::FavoriteChanged);
+            }
             let find = action_button(
                 ui,
                 p,
@@ -13684,6 +13880,129 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
         if let Some(notice) = &state.notice {
             ui.add_space(8.0);
             banner(ui, p, notice.tone, &notice.text);
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(
+                RichText::new("Speed test history")
+                    .font(semibold(13.5))
+                    .color(p.text),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let export = action_button(
+                    ui,
+                    p,
+                    "Export CSV",
+                    ButtonKind::Secondary,
+                    !state.history.is_empty(),
+                );
+                let export = if state.history.is_empty() {
+                    export.on_disabled_hover_text("Run a speed test first.")
+                } else {
+                    export.on_hover_text(
+                        "Saves all saved tests as a CSV file in the Ferrite reports folder.",
+                    )
+                };
+                if export.clicked() {
+                    action = Some(SpeedTestAction::ExportCsv);
+                }
+            });
+        });
+        if state.history.is_empty() {
+            ui.add(
+                Label::new(
+                    RichText::new("No saved tests yet. Completed tests are saved on this PC automatically (last 100, newest first).")
+                        .size(11.5)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.add(
+                Label::new(
+                    RichText::new("Saved on this PC (last 100 tests, newest first). CSV exports every saved row to the reports folder.")
+                        .size(11.5)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.push_id("speedtest_history", |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("speedtest_history_scroll")
+                    .max_height(168.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("speedtest_history_grid")
+                            .num_columns(6)
+                            .striped(true)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                table_header(ui, p, "WHEN");
+                                table_header(ui, p, "DOWN");
+                                table_header(ui, p, "UP");
+                                table_header(ui, p, "PING");
+                                table_header(ui, p, "JITTER");
+                                table_header(ui, p, "SERVER");
+                                ui.end_row();
+                                for entry in &state.history {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(short_timestamp(entry.timestamp))
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(speedtest::format_speed(entry.download_mbps))
+                                                .size(11.5)
+                                                .color(p.text),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(speedtest::format_speed(entry.upload_mbps))
+                                                .size(11.5)
+                                                .color(p.success),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("{:.1} ms", entry.latency_ms))
+                                                .size(11.5)
+                                                .color(p.text),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("{:.1} ms", entry.jitter_ms))
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(entry.server.as_str())
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(entry.server.as_str());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
         }
     });
     action
