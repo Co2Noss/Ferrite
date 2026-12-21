@@ -278,7 +278,7 @@ cargo build --release
 .\target\release\ferrite.exe
 ```
 
-For development, run `cargo run --release`. Release builds use the Windows GUI subsystem, so no console window appears. Debug builds keep a console for panic output. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico`, file details from `Cargo.toml` (product name, description, company, original filename, copyright, file version, and product version), and an application manifest that requests the standard-user level (`asInvoker`) and declares Windows 10/11 support.
+For development, run `cargo run --release`. Release builds use the Windows GUI subsystem, so no console window appears. Debug builds keep a console for panic output. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico`, file details from `Cargo.toml` (product name, description, company, original filename, copyright, file version, and product version), and an application manifest that requests the standard-user level (`asInvoker`) and declares Windows 10/11 support. Release builds use thin LTO, one codegen unit, and `strip = false`. VirusTotal test scans in December 2026 flagged the stripped build by more engines than the unstripped build.
 
 ### GitHub Actions build and releases
 

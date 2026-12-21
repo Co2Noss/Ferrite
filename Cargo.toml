@@ -1,6 +1,6 @@
 [package]
 name = "ferrite"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.80"
 description = "The Swiss Army knife for Windows 11: a small Rust toolkit for repairs, cleanup, security checks, diagnostics, tuning, and app management"
@@ -42,4 +42,5 @@ winreg = "0.52.0"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+# Keep symbols: the stripped build drew more VirusTotal detections in test scans.
+strip = false
