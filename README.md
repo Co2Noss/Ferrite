@@ -82,18 +82,21 @@ Or grab the latest `ferrite.exe` from the [Releases page](https://github.com/Co2
 The release workflow uploads each new `ferrite.exe` to VirusTotal and updates the result, chart, and engine table below. If the executable hash has not changed, it keeps the recorded result and only updates the release tag.
 
 <!-- virustotal:start -->
-Latest release **v0.4.1**: VirusTotal reports **1 malicious and 0 suspicious detections out of 74 engines** for `ferrite.exe` (69 undetected, 4 type-unsupported; scanned 2026-12-21). [View the VirusTotal report](https://www.virustotal.com/gui/file/8b7e0fc6e623ac85ccf4400b793603d90a17d1ae8a743f5b3c5b6b7dd077cefa).
+Latest release **v0.4.2**: VirusTotal reports **2 malicious and 0 suspicious detections out of 74 engines** for `ferrite.exe` (66 undetected, 1 timeout, 1 failed, 4 type-unsupported; scanned 2026-12-21). [View the VirusTotal report](https://www.virustotal.com/gui/file/2b950c032f896589cd45105573939b977dd1aa20ead262d1d8402465fd0ad97b).
 
 ```mermaid
 pie showData
     title VirusTotal engine results
-    "Undetected" : 69
+    "Undetected" : 66
     "Type unsupported" : 4
-    "Malicious" : 1
+    "Malicious" : 2
+    "Failed" : 1
+    "Timeout" : 1
 ```
 
 | Engine | Verdict | Finding label |
 | --- | --- | --- |
+| APEX | Malicious | `Malicious` |
 | Trapmine | Malicious | `malicious.moderate.ml.score` |
 
 Finding labels are copied from VirusTotal. A label is that engine's own finding name, not a confirmed malware family.
