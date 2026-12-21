@@ -172,8 +172,8 @@ Click a screenshot or its caption to enlarge it in place. Click the caption agai
 ### Security checks
 
 - Read-only checks for Microsoft Defender (antivirus, real-time and tamper protection, definitions), Firewall (Domain, Private, Public), Remote Desktop, SMBv1, UAC, Secure Boot, Windows Update, and BitLocker. Unknown values stay Unknown with a reason.
-- **Defender definitions** shows Up to date (0-3 days), Update recommended (4-7 days), Out of date (more than 7 days), or Age not reported. Status commands time out after 10 seconds. BitLocker needs Administrator rights.
-- **Run quick scan** runs `Start-MpScan -ScanType QuickScan` only after an elevated click. **Stop waiting** closes Ferrite's PowerShell process, and Defender may finish the scan in the background. Standard users see the button disabled.
+- **Defender definitions** shows Up to date (0-3 days), Update recommended (4-7 days), Out of date (more than 7 days), or Age not reported. Defender and BitLocker status come from local Windows management (WMI) queries, not from PowerShell. Each query times out after 10 seconds. BitLocker needs Administrator rights.
+- **Run quick scan** runs Microsoft Defender's own `MpCmdRun.exe -Scan -ScanType 1` only after an elevated click. **Stop waiting** stops the scan process, and Defender may finish the scan in the background. Standard users see the button disabled.
 - Checks never change settings, start an elevation prompt, or use the network. The explicit quick scan is the only action on this page.
 
 ### BSOD analyzer

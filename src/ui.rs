@@ -9106,7 +9106,7 @@ impl FerriteApp {
                                 !scan_stopping,
                             )
                             .on_hover_text(
-                                "Closes Ferrite's PowerShell process. Microsoft Defender may still finish the scan in the background.",
+                                "Stops waiting for the quick scan. Microsoft Defender may still finish the scan in the background.",
                             );
                             if stop.clicked() {
                                 stop_waiting = true;

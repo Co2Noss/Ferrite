@@ -6,9 +6,7 @@
 //! uses the network. The only action that changes system activity is the
 //! explicit **Run quick scan** button, which asks Microsoft Defender to scan
 //! when the user clicks it. Pure parsing and evaluation stay host-tested;
-//! registry and PowerShell collection are Windows-only.
-
-use serde_json::Value;
+//! registry reads and Windows management (WMI) queries are Windows-only.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefenderStatus {
@@ -108,116 +106,149 @@ pub struct SecurityCheck {
     pub detail: String,
 }
 
-fn first_object(json: &str) -> Option<Value> {
-    let value: Value = serde_json::from_str(json.trim().trim_start_matches('\u{feff}')).ok()?;
-    match value {
-        Value::Array(items) => items.into_iter().next(),
-        other => Some(other),
+/// Parse a CIM/DMTF datetime such as `20261220153045.000000+000` as Unix
+/// seconds (UTC). WMI returns Defender's last signature update in this form.
+pub fn parse_cim_datetime_utc_secs(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 14 || !bytes[..14].iter().all(u8::is_ascii_digit) {
+        return None;
     }
-}
-
-fn json_number(value: &Value) -> Option<u32> {
-    if let Some(number) = value.as_u64() {
-        return Some(number.min(u32::MAX as u64) as u32);
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let year = number(0..4)?;
+    let month = number(4..6)?;
+    let day = number(6..8)?;
+    let hour = number(8..10)?;
+    let minute = number(10..12)?;
+    let second = number(12..14)?;
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
     }
-    value.as_str()?.trim().parse::<u32>().ok()
-}
-
-fn json_named_u32(value: &Value, names: &[(&str, u32)]) -> Option<u32> {
-    if let Some(number) = json_number(value) {
-        return Some(number);
+    let mut offset = &text[14..];
+    if let Some(rest) = offset.strip_prefix('.') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        offset = &rest[digits..];
     }
-    let text = value.as_str()?.trim();
-    names
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(text))
-        .map(|(_, number)| *number)
-}
-
-fn parse_utc_value(value: &Value) -> Option<u64> {
-    match value {
-        Value::String(text) => crate::util::parse_iso_utc_secs(text),
-        Value::Number(number) => {
-            let raw = number.as_u64()?;
-            if raw > 10_000_000_000 {
-                Some(raw / 1_000)
-            } else {
-                Some(raw)
-            }
+    let offset_minutes = if offset.is_empty() || offset == "Z" || offset == "z" {
+        0
+    } else {
+        let sign = match offset.as_bytes()[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let digits = &offset[1..];
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
         }
-        _ => None,
+        let value: i64 = digits.parse().ok()?;
+        match digits.len() {
+            3 => sign * value,
+            4 => sign * ((value / 100) * 60 + value % 100),
+            _ => return None,
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    u64::try_from(seconds).ok()
+}
+
+/// Convert an OLE Automation date (days since 1899-12-30, as carried by
+/// `VT_DATE`) to Unix seconds. Negative or non-finite values are rejected.
+pub fn ole_date_to_unix_secs(date: f64) -> Option<u64> {
+    if !date.is_finite() || date < 0.0 {
+        return None;
+    }
+    let seconds = ((date - 25_569.0) * 86_400.0).round();
+    if seconds < 0.0 || seconds > u64::MAX as f64 {
+        None
+    } else {
+        Some(seconds as u64)
     }
 }
 
-/// Parse the JSON printed by `Get-MpComputerStatus`.
-pub fn parse_defender_status(json: &str) -> Option<DefenderStatus> {
-    let value = first_object(json)?;
-    let object = value.as_object()?;
-    let flag = |name: &str| object.get(name).and_then(Value::as_bool);
-    let signature_version = object
-        .get("AntivirusSignatureVersion")
-        .and_then(Value::as_str)
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Normalize raw Defender readings from Windows. Trims and caps the signature
+/// version and returns `None` when Windows reported no Defender values at all.
+pub fn defender_status_from_readings(readings: DefenderStatus) -> Option<DefenderStatus> {
+    let signature_version = readings
+        .antivirus_signature_version
         .map(|text| text.trim().chars().take(64).collect::<String>())
         .filter(|text| !text.is_empty());
     let status = DefenderStatus {
-        antivirus_enabled: flag("AntivirusEnabled"),
-        realtime_enabled: flag("RealTimeProtectionEnabled"),
-        tamper_protected: flag("IsTamperProtected"),
-        antivirus_signature_age: object
-            .get("AntivirusSignatureAge")
-            .and_then(json_number),
-        antivirus_signature_last_updated: object
-            .get("AntivirusSignatureLastUpdated")
-            .and_then(parse_utc_value),
         antivirus_signature_version: signature_version,
+        ..readings
     };
-    if status.antivirus_enabled.is_none()
-        && status.realtime_enabled.is_none()
-        && status.tamper_protected.is_none()
-        && status.antivirus_signature_age.is_none()
-        && status.antivirus_signature_last_updated.is_none()
-        && status.antivirus_signature_version.is_none()
-    {
+    if status == DefenderStatus::default() {
         None
     } else {
         Some(status)
     }
 }
 
-fn bitlocker_protection_status(value: &Value) -> Option<u32> {
-    json_named_u32(value, &[("Off", 0), ("On", 1), ("Unknown", 2)])
-}
-
-fn bitlocker_volume_status(value: &Value) -> Option<u32> {
-    json_named_u32(
-        value,
-        &[
-            ("FullyDecrypted", 0),
-            ("FullyEncrypted", 1),
-            ("EncryptionInProgress", 2),
-            ("DecryptionInProgress", 3),
-            ("EncryptionPaused", 4),
-            ("DecryptionPaused", 5),
-        ],
-    )
-}
-
-/// Parse the JSON printed by `Get-BitLockerVolume` for the system drive.
-pub fn parse_bitlocker_status(json: &str) -> Option<BitLockerStatus> {
-    let value = first_object(json)?;
-    let object = value.as_object()?;
-    let status = BitLockerStatus {
-        protection_status: object
-            .get("ProtectionStatus")
-            .and_then(bitlocker_protection_status),
-        volume_status: object.get("VolumeStatus").and_then(bitlocker_volume_status),
-        encryption_percentage: object.get("EncryptionPercentage").and_then(json_number),
-    };
-    if status.protection_status.is_none() && status.volume_status.is_none() {
-        None
-    } else {
-        Some(status)
+/// Build a `BitLockerStatus` from the raw `Win32_EncryptableVolume` values.
+/// Returns `None` when neither protection nor conversion status was reported.
+pub fn bitlocker_status_from_readings(
+    protection_status: Option<u32>,
+    volume_status: Option<u32>,
+    encryption_percentage: Option<u32>,
+) -> Option<BitLockerStatus> {
+    if protection_status.is_none() && volume_status.is_none() {
+        return None;
     }
+    Some(BitLockerStatus {
+        protection_status,
+        volume_status,
+        encryption_percentage,
+    })
+}
+
+/// Split a Defender platform folder name such as `4.18.26110.10-0` into
+/// numeric parts so newer versions sort after older ones.
+pub fn version_sort_key(name: &str) -> Vec<u32> {
+    name.split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u32>().ok())
+        .collect()
+}
+
+/// Run `work` on a helper thread and wait at most `timeout` for its result.
+/// A timed-out helper thread is left to finish on its own and its result is
+/// dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_with_timeout<T: Send + 'static>(
+    timeout: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(timeout).ok()
 }
 
 fn make_check(
@@ -764,15 +795,12 @@ pub fn report_text(checks: &[SecurityCheck]) -> String {
     text
 }
 
-#[cfg(windows)]
-const DEFENDER_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureAge, AntivirusSignatureLastUpdated, AntivirusSignatureVersion | ConvertTo-Json -Compress } catch { exit 1 }";
-
 /// Outcome of an explicit Microsoft Defender quick scan started by the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickScanOutcome {
     Completed,
-    /// The user stopped waiting. PowerShell was closed; Defender may finish
-    /// the scan in the background.
+    /// The user stopped waiting. The scan process was closed; Defender may
+    /// finish the scan in the background.
     Cancelled,
     TimedOut,
     Failed(String),
@@ -784,118 +812,214 @@ pub fn describe_quick_scan_failure(detail: &str) -> String {
     let detail = crate::util::clean_inline(detail);
     let detail = crate::util::truncate_chars(&detail, 300);
     let lower = detail.to_lowercase();
-    let hint = if lower.contains("access is denied")
+    let unfinished = "Microsoft Defender did not finish the quick scan";
+    let (lead, hint) = if lower.contains("access is denied")
         || lower.contains("access denied")
         || lower.contains("0x80070005")
         || lower.contains("permission")
         || lower.contains("privilege")
         || lower.contains("administrator")
     {
-        "Run Ferrite as administrator, then try the quick scan again."
+        (
+            unfinished,
+            "Run Ferrite as administrator, then try the quick scan again.",
+        )
     } else if lower.contains("not recognized")
         || lower.contains("not found")
         || lower.contains("0x800704c6")
         || lower.contains("service")
         || lower.contains("antimalware")
     {
-        "Microsoft Defender may be turned off, replaced by another antivirus app, or its service is not running."
+        (
+            unfinished,
+            "Microsoft Defender may be turned off, replaced by another antivirus app, or its service is not running.",
+        )
+    } else if lower.contains("threat")
+        || lower.contains("code 2")
+        || lower.contains("remediation")
+        || lower.contains("unremediated")
+    {
+        (
+            "Microsoft Defender finished the quick scan with a result that needs your attention",
+            "Open Windows Security to review the scan result and finish any step it asks for.",
+        )
     } else {
-        "You can also start a quick scan from Windows Security."
+        (
+            unfinished,
+            "You can also start a quick scan from Windows Security.",
+        )
     };
     if detail.is_empty() {
-        format!("Microsoft Defender did not finish the quick scan. {hint}")
+        format!("{lead}. {hint}")
     } else {
-        format!("Microsoft Defender did not finish the quick scan: {detail} {hint}")
+        format!("{lead}: {detail} {hint}")
     }
 }
 
+/// Map a finished `MpCmdRun.exe` exit code and captured output to an outcome.
+/// Exit code 0 means no malware was found or found malware was remediated;
+/// exit code 2 means malware needs action or the scan failed.
+pub fn quick_scan_outcome_from_exit(
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> QuickScanOutcome {
+    if code == Some(0) {
+        return QuickScanOutcome::Completed;
+    }
+    let clean = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .to_string()
+    };
+    let stderr = clean(stderr);
+    let stdout = clean(stdout);
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else if code == Some(2) {
+        "MpCmdRun.exe returned code 2: a threat needs action or the scan failed.".to_string()
+    } else {
+        code.map(|code| format!("MpCmdRun.exe exited with code {code}."))
+            .unwrap_or_default()
+    };
+    QuickScanOutcome::Failed(describe_quick_scan_failure(&detail))
+}
+
+/// Time budget for each Defender and BitLocker status query.
 #[cfg(windows)]
-const QUICK_SCAN_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Start-MpScan -ScanType QuickScan; exit 0 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }";
+const STATUS_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(windows)]
 pub const QUICK_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// Pick the newest Defender platform `MpCmdRun.exe` under `platform`, or fall
+/// back to `legacy` (the `Windows Defender` folder under Program Files).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_mpcmdrun_in(
+    platform: Option<&std::path::Path>,
+    legacy: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    if let Some(platform) = platform {
+        if let Ok(entries) = std::fs::read_dir(platform) {
+            let mut folders: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.is_dir())
+                .collect();
+            folders.sort_by_key(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(version_sort_key)
+                    .unwrap_or_default()
+            });
+            for folder in folders.iter().rev() {
+                let candidate = folder.join("MpCmdRun.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let candidate = legacy?.join("MpCmdRun.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Find the newest Microsoft Defender platform `MpCmdRun.exe`, falling back to
+/// the legacy `%ProgramFiles%\Windows Defender` location. Uses Windows known
+/// folders so environment variables cannot redirect the elevated scan tool.
+#[cfg(windows)]
+fn find_mpcmdrun() -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles};
+
+    let platform = crate::winutil::known_folder(&FOLDERID_ProgramData).map(|base| {
+        base.join("Microsoft")
+            .join("Windows Defender")
+            .join("Platform")
+    });
+    let legacy = crate::winutil::known_folder(&FOLDERID_ProgramFiles)
+        .map(|base| base.join("Windows Defender"));
+    find_mpcmdrun_in(platform.as_deref(), legacy.as_deref())
+}
+
+#[cfg(windows)]
+fn read_pipe(pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
+}
+
 /// Ask Microsoft Defender to run a quick scan. This needs Administrator rights
-/// and returns only when `Start-MpScan` finishes. If `cancel` is set, the
-/// PowerShell process is ended and `Cancelled` is returned; Defender may still
-/// finish the scan in the background.
+/// and returns only when `MpCmdRun.exe -Scan -ScanType 1` finishes. If `cancel`
+/// is set, the scan process is ended and `Cancelled` is returned; Defender may
+/// still finish the scan in the background.
 #[cfg(windows)]
 pub fn run_quick_scan(cancel: &std::sync::atomic::AtomicBool) -> QuickScanOutcome {
-    use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let program = crate::winutil::system32_dir()
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    if !program.is_file() {
-        return QuickScanOutcome::Failed("Windows PowerShell was not found.".to_string());
-    }
-    let mut child = match Command::new(program)
-        .args(["-NoProfile", "-NonInteractive", "-Command", QUICK_SCAN_SCRIPT])
+    let Some(program) = find_mpcmdrun() else {
+        return QuickScanOutcome::Failed(describe_quick_scan_failure(
+            "MpCmdRun.exe was not found.",
+        ));
+    };
+    let mut child = match Command::new(&program)
+        .args(["-Scan", "-ScanType", "1"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
         Ok(child) => child,
         Err(error) => {
-            return QuickScanOutcome::Failed(format!("Could not start Windows PowerShell: {error}"))
+            return QuickScanOutcome::Failed(format!(
+                "Could not start Microsoft Defender's scan tool: {error}"
+            ))
         }
     };
-    let Some(mut stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return QuickScanOutcome::Failed("Could not read the quick scan output.".to_string());
-    };
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
+    let stdout_reader = child.stdout.take().map(read_pipe);
+    let stderr_reader = child.stderr.take().map(read_pipe);
     let deadline = Instant::now() + QUICK_SCAN_TIMEOUT;
-    let outcome = loop {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            break QuickScanOutcome::Cancelled;
+            return QuickScanOutcome::Cancelled;
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let bytes = reader.join().unwrap_or_default();
-                let message = String::from_utf8_lossy(&bytes)
-                    .trim_start_matches('\u{feff}')
-                    .trim()
-                    .to_string();
-                break if status.success() {
-                    QuickScanOutcome::Completed
-                } else {
-                    QuickScanOutcome::Failed(describe_quick_scan_failure(&message))
-                };
+                let stderr = stderr_reader
+                    .map(|reader| reader.join().unwrap_or_default())
+                    .unwrap_or_default();
+                let stdout = stdout_reader
+                    .map(|reader| reader.join().unwrap_or_default())
+                    .unwrap_or_default();
+                return quick_scan_outcome_from_exit(status.code(), &stderr, &stdout);
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break QuickScanOutcome::TimedOut;
+                return QuickScanOutcome::TimedOut;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break QuickScanOutcome::Failed(describe_quick_scan_failure(&error.to_string()));
+                return QuickScanOutcome::Failed(describe_quick_scan_failure(&error.to_string()));
             }
         }
-    };
-    outcome
+    }
 }
-
-#[cfg(windows)]
-const BITLOCKER_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Get-BitLockerVolume -MountPoint $env:SystemDrive | Select-Object ProtectionStatus, VolumeStatus, EncryptionPercentage | ConvertTo-Json -Compress } catch { exit 1 }";
 
 #[cfg(windows)]
 fn read_dword(path: &str, name: &str) -> Option<u32> {
@@ -940,85 +1064,304 @@ fn read_smb1_setting(path: &str, name: &str) -> Smb1Setting {
 }
 
 #[cfg(windows)]
-fn run_powershell(script: &str, timeout: std::time::Duration) -> Option<String> {
-    use std::io::Read;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+struct ComGuard;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let program = crate::winutil::system32_dir()
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    if !program.is_file() {
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        // SAFETY: `init_com` only returns a guard after successful COM
+        // initialization on this thread.
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+}
+
+#[cfg(windows)]
+fn init_com() -> Option<ComGuard> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    // SAFETY: no pointers are passed; COM is initialized for the current
+    // helper thread only and released by the guard on drop.
+    let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if result.is_ok() {
+        Some(ComGuard)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+use windows::core::{BSTR, PCWSTR, VARIANT};
+#[cfg(windows)]
+use windows::Win32::System::Wmi::{IWbemClassObject, IWbemServices};
+
+#[cfg(windows)]
+fn connect_wmi(namespace: &str) -> Option<IWbemServices> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Wmi::{IWbemContext, IWbemLocator, WbemLocator};
+
+    // SAFETY: WMI's locator is created in-process with no outer object; the
+    // returned interface is released by the caller.
+    let locator: IWbemLocator = unsafe {
+        CoCreateInstance(
+            &WbemLocator,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )
+    }
+    .ok()?;
+    // SAFETY: all strings are valid for the call and no credentials or context
+    // are used; the returned connection is released by the caller.
+    let services: IWbemServices = unsafe {
+        locator
+            .ConnectServer(
+                &BSTR::from(namespace),
+                None::<&BSTR>,
+                None::<&BSTR>,
+                None::<&BSTR>,
+                0,
+                None::<&BSTR>,
+                None::<&IWbemContext>,
+            )
+            .ok()?
+    };
+    // The Defender namespace denies COM callers with the default identify
+    // impersonation level. Set WinNT authentication with impersonation on the
+    // returned proxy; unlike process-wide COM security, this also works when
+    // another thread already initialized COM security for the UI.
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const RPC_C_AUTHZ_NONE: u32 = 0;
+    // SAFETY: `services` is a live proxy and all arguments are valid values.
+    unsafe {
+        CoSetProxyBlanket(
+            &services,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+    }
+    .ok()?;
+    Some(services)
+}
+
+#[cfg(windows)]
+fn query_first_object(
+    services: &IWbemServices,
+    query: &str,
+    deadline: std::time::Instant,
+) -> Option<IWbemClassObject> {
+    use windows::Win32::System::Wmi::{
+        IWbemContext, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
+    };
+
+    let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
+    // SAFETY: the WQL language and query are valid strings and the returned
+    // enumerator is released at the end of this function.
+    let enumerator = unsafe {
+        services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query),
+                flags,
+                None::<&IWbemContext>,
+            )
+            .ok()?
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
         return None;
     }
-    let mut child = Command::new(program)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .ok()?;
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let bytes = reader.join().ok()?;
-    if !status?.success() {
+    let wait_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+    let mut objects = [None];
+    let mut returned = 0u32;
+    // SAFETY: `objects` has one slot and WMI writes at most one object into it;
+    // the call waits only up to the remaining status timeout, so a hung
+    // provider cannot keep this helper thread blocked after the timeout.
+    let result = unsafe { enumerator.Next(wait_ms, &mut objects, &mut returned) };
+    if result.is_err() || returned == 0 {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes)
-        .trim_start_matches('\u{feff}')
-        .trim()
-        .to_string();
-    if text.is_empty() {
+    objects[0].take()
+}
+
+#[cfg(windows)]
+fn variant_tag(value: &VARIANT) -> u16 {
+    // SAFETY: reading the type tag of an initialized VARIANT is always valid.
+    unsafe { value.as_raw().Anonymous.Anonymous.vt }
+}
+
+#[cfg(windows)]
+fn wmi_property(object: &IWbemClassObject, name: PCWSTR) -> Option<VARIANT> {
+    let mut value = VARIANT::new();
+    // SAFETY: `object` is a live WMI object, `name` is a static NUL-terminated
+    // string, and `value` is a valid VARIANT that WMI fills or leaves empty.
+    // Its Drop implementation clears any value WMI stored.
+    unsafe {
+        object.Get(name, 0, &mut value, None, None).ok()?;
+    }
+    // WMI reports missing properties as VT_EMPTY or VT_NULL. Treat both as
+    // missing so they become Unknown instead of a coerced false or zero.
+    const VT_EMPTY_TAG: u16 = 0;
+    const VT_NULL_TAG: u16 = 1;
+    let tag = variant_tag(&value);
+    if tag == VT_EMPTY_TAG || tag == VT_NULL_TAG {
         None
     } else {
-        Some(text)
+        Some(value)
     }
+}
+
+#[cfg(windows)]
+fn wmi_bool(object: &IWbemClassObject, name: PCWSTR) -> Option<bool> {
+    const VT_BOOL_TAG: u16 = 11;
+    let value = wmi_property(object, name)?;
+    if variant_tag(&value) != VT_BOOL_TAG {
+        return None;
+    }
+    bool::try_from(&value).ok()
+}
+
+#[cfg(windows)]
+fn wmi_u32(object: &IWbemClassObject, name: PCWSTR) -> Option<u32> {
+    // VARENUM tags for signed and unsigned integer types.
+    let value = wmi_property(object, name)?;
+    match variant_tag(&value) {
+        2 | 3 | 16 | 17 | 18 | 19 | 22 | 23 => u32::try_from(&value).ok(),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn wmi_string(object: &IWbemClassObject, name: PCWSTR) -> Option<String> {
+    const VT_BSTR_TAG: u16 = 8;
+    let value = wmi_property(object, name)?;
+    if variant_tag(&value) != VT_BSTR_TAG {
+        return None;
+    }
+    BSTR::try_from(&value)
+        .ok()
+        .map(|text| text.to_string())
+        .filter(|text| !text.is_empty())
+}
+
+#[cfg(windows)]
+fn variant_timestamp_secs(value: &VARIANT) -> Option<u64> {
+    // VARENUM tags: VT_DATE = 7, VT_BSTR = 8.
+    const VT_DATE_TAG: u16 = 7;
+    const VT_BSTR_TAG: u16 = 8;
+    match variant_tag(value) {
+        VT_BSTR_TAG => {
+            let text = BSTR::try_from(value).ok()?.to_string();
+            parse_cim_datetime_utc_secs(&text)
+        }
+        VT_DATE_TAG => {
+            // SAFETY: for VT_DATE the union stores an OLE Automation date.
+            let date = unsafe { value.as_raw().Anonymous.Anonymous.Anonymous.date };
+            ole_date_to_unix_secs(date)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn read_defender_status() -> Option<DefenderStatus> {
+    use windows::core::w;
+
+    let deadline = std::time::Instant::now() + STATUS_QUERY_TIMEOUT;
+    let _com = init_com()?;
+    let services = connect_wmi(r"ROOT\Microsoft\Windows\Defender")?;
+    let object = query_first_object(
+        &services,
+        "SELECT AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureAge, AntivirusSignatureLastUpdated, AntivirusSignatureVersion FROM MSFT_MpComputerStatus",
+        deadline,
+    )?;
+    let last_updated = wmi_property(&object, w!("AntivirusSignatureLastUpdated"))
+        .and_then(|value| variant_timestamp_secs(&value));
+    defender_status_from_readings(DefenderStatus {
+        antivirus_enabled: wmi_bool(&object, w!("AntivirusEnabled")),
+        realtime_enabled: wmi_bool(&object, w!("RealTimeProtectionEnabled")),
+        tamper_protected: wmi_bool(&object, w!("IsTamperProtected")),
+        antivirus_signature_age: wmi_u32(&object, w!("AntivirusSignatureAge")),
+        antivirus_signature_last_updated: last_updated,
+        antivirus_signature_version: wmi_string(&object, w!("AntivirusSignatureVersion")),
+    })
+}
+
+#[cfg(windows)]
+fn system_drive_letter() -> Option<String> {
+    use windows::Win32::UI::Shell::FOLDERID_Windows;
+
+    let windows_dir = crate::winutil::known_folder(&FOLDERID_Windows)?;
+    let letter = windows_dir.to_string_lossy().chars().next()?;
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    Some(format!("{}:", letter.to_ascii_uppercase()))
+}
+
+#[cfg(windows)]
+fn wmi_conversion_percentage(services: &IWbemServices, object: &IWbemClassObject) -> Option<u32> {
+    use windows::core::w;
+    use windows::Win32::System::Wmi::{IWbemContext, WBEM_GENERIC_FLAG_TYPE};
+
+    let path = wmi_string(object, w!("__PATH"))?;
+    let mut out_params: Option<IWbemClassObject> = None;
+    // SAFETY: the object path names the queried volume instance, the method
+    // takes no input parameters, and WMI writes the output parameters into the
+    // initialized slot.
+    unsafe {
+        services
+            .ExecMethod(
+                &BSTR::from(path),
+                &BSTR::from("GetConversionStatus"),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None::<&IWbemContext>,
+                None::<&IWbemClassObject>,
+                Some(&mut out_params),
+                None,
+            )
+            .ok()?;
+    }
+    wmi_u32(&out_params?, w!("EncryptionPercentage"))
+}
+
+#[cfg(windows)]
+fn read_bitlocker_status() -> Option<BitLockerStatus> {
+    use windows::core::w;
+
+    let deadline = std::time::Instant::now() + STATUS_QUERY_TIMEOUT;
+    let _com = init_com()?;
+    let services = connect_wmi(r"ROOT\CIMV2\Security\MicrosoftVolumeEncryption")?;
+    let drive = system_drive_letter()?;
+    // `__PATH` is needed for GetConversionStatus and is only returned when it
+    // is named in the query.
+    let query = format!(
+        "SELECT __PATH, DriveLetter, ProtectionStatus, ConversionStatus FROM Win32_EncryptableVolume WHERE DriveLetter = '{drive}'"
+    );
+    let object = query_first_object(&services, &query, deadline)?;
+    let protection_status = wmi_u32(&object, w!("ProtectionStatus"));
+    let volume_status = wmi_u32(&object, w!("ConversionStatus"));
+    let encryption_percentage = wmi_conversion_percentage(&services, &object);
+    bitlocker_status_from_readings(protection_status, volume_status, encryption_percentage)
 }
 
 /// Read the local security settings and return the ordered checks.
 ///
-/// This starts a short-lived hidden PowerShell process for Defender status and,
-/// when elevated, for BitLocker status. It only reads settings. Run it on a
+/// Defender status comes from a read-only WMI query, and BitLocker status from
+/// a second WMI query when Ferrite is already elevated. Each query runs on a
+/// helper thread with a 10-second timeout. It only reads settings. Run it on a
 /// background thread.
 #[cfg(windows)]
 pub fn scan() -> Vec<SecurityCheck> {
-    const POWERSHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let elevated = crate::winutil::is_elevated();
-    let defender = run_powershell(DEFENDER_SCRIPT, POWERSHELL_TIMEOUT)
-        .and_then(|json| parse_defender_status(&json));
+    let defender = run_with_timeout(STATUS_QUERY_TIMEOUT, read_defender_status).flatten();
     let bitlocker = if elevated {
-        match run_powershell(BITLOCKER_SCRIPT, POWERSHELL_TIMEOUT)
-            .and_then(|json| parse_bitlocker_status(&json))
-        {
+        match run_with_timeout(STATUS_QUERY_TIMEOUT, read_bitlocker_status).flatten() {
             Some(status) => BitLockerReading::Status(status),
             None => BitLockerReading::Unavailable,
         }
@@ -1090,54 +1433,166 @@ mod tests {
     }
 
     #[test]
-    fn parses_defender_json_objects_and_arrays() {
-        let json = r#"{"AntivirusEnabled":true,"RealTimeProtectionEnabled":true,"IsTamperProtected":true}"#;
-        let status = parse_defender_status(json).expect("status");
+    fn defender_readings_trim_version_and_require_data() {
+        let status = defender_status_from_readings(DefenderStatus {
+            antivirus_enabled: Some(true),
+            realtime_enabled: Some(true),
+            tamper_protected: Some(true),
+            ..DefenderStatus::default()
+        })
+        .expect("status");
         assert_eq!(status.antivirus_enabled, Some(true));
         assert_eq!(status.realtime_enabled, Some(true));
         assert_eq!(status.tamper_protected, Some(true));
+        assert_eq!(status.antivirus_signature_age, None);
 
-        let signatures = r#"{"AntivirusSignatureAge":2,"AntivirusSignatureLastUpdated":"/Date(1797780645000)/","AntivirusSignatureVersion":" 1.437.123.0 "}"#;
-        let status = parse_defender_status(signatures).expect("signature status");
+        let long_version = format!("  {}  ", "9".repeat(80));
+        let status = defender_status_from_readings(DefenderStatus {
+            antivirus_signature_age: Some(2),
+            antivirus_signature_last_updated: Some(1_797_780_645),
+            antivirus_signature_version: Some(long_version),
+            ..DefenderStatus::default()
+        })
+        .expect("signature status");
         assert_eq!(status.antivirus_signature_age, Some(2));
         assert_eq!(status.antivirus_signature_last_updated, Some(1_797_780_645));
-        assert_eq!(status.antivirus_signature_version.as_deref(), Some("1.437.123.0"));
-        assert_eq!(status.antivirus_enabled, None);
-        let iso = r#"{"AntivirusSignatureLastUpdated":"2026-12-20T15:30:45.0000000Z"}"#;
         assert_eq!(
-            parse_defender_status(iso).and_then(|status| status.antivirus_signature_last_updated),
-            Some(1_797_780_645)
+            status.antivirus_signature_version.as_deref().map(str::len),
+            Some(64)
         );
+        assert_eq!(status.antivirus_enabled, None);
 
-        let array = r#"[{"AntivirusEnabled":false,"RealTimeProtectionEnabled":false}]"#;
-        let status = parse_defender_status(array).expect("status");
-        assert_eq!(status.antivirus_enabled, Some(false));
-        assert_eq!(status.realtime_enabled, Some(false));
-        assert_eq!(status.tamper_protected, None);
-        assert!(parse_defender_status("null").is_none());
-        assert!(parse_defender_status("{}").is_none());
-        assert!(parse_defender_status("not json").is_none());
-        assert!(parse_defender_status("\u{feff}{\"AntivirusEnabled\":true}").is_some());
+        let blank_version = defender_status_from_readings(DefenderStatus {
+            antivirus_signature_version: Some("   ".to_string()),
+            ..DefenderStatus::default()
+        });
+        assert!(blank_version.is_none());
+        assert!(defender_status_from_readings(DefenderStatus::default()).is_none());
     }
 
     #[test]
-    fn parses_bitlocker_json_numbers_and_names() {
-        let json = r#"{"ProtectionStatus":1,"VolumeStatus":1,"EncryptionPercentage":100}"#;
-        let status = parse_bitlocker_status(json).expect("status");
+    fn parses_cim_datetimes_and_ole_dates() {
+        assert_eq!(
+            parse_cim_datetime_utc_secs("20261220153045.000000+000"),
+            Some(1_797_780_645)
+        );
+        assert_eq!(
+            parse_cim_datetime_utc_secs(" 20261220103045.123456-300 "),
+            Some(1_797_780_645)
+        );
+        assert_eq!(
+            parse_cim_datetime_utc_secs("20261220153045+000"),
+            Some(1_797_780_645)
+        );
+        assert_eq!(
+            parse_cim_datetime_utc_secs("20261220153045.000000Z"),
+            Some(1_797_780_645)
+        );
+        assert_eq!(
+            parse_cim_datetime_utc_secs("19700101000000.000000+000"),
+            Some(0)
+        );
+        assert!(parse_cim_datetime_utc_secs("").is_none());
+        assert!(parse_cim_datetime_utc_secs("not a date").is_none());
+        assert!(parse_cim_datetime_utc_secs("20261320153045.000000+000").is_none());
+        assert!(parse_cim_datetime_utc_secs("20260231120000.000000+000").is_none());
+        assert!(parse_cim_datetime_utc_secs("20260229120000.000000+000").is_none());
+        assert!(parse_cim_datetime_utc_secs("20240229120000.000000+000").is_some());
+        assert!(parse_cim_datetime_utc_secs("20261220153045.000000+00").is_none());
+        assert!(parse_cim_datetime_utc_secs("19691231235959.000000+000").is_none());
+
+        // 2026-12-20 15:30:45 UTC as an OLE Automation date (days since 1899-12-30).
+        let ole = 25_569.0 + 20_807.0 + (15.0 * 3_600.0 + 30.0 * 60.0 + 45.0) / 86_400.0;
+        assert_eq!(ole_date_to_unix_secs(ole), Some(1_797_780_645));
+        assert_eq!(ole_date_to_unix_secs(25_569.0), Some(0));
+        assert!(ole_date_to_unix_secs(-1.0).is_none());
+        assert!(ole_date_to_unix_secs(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn bitlocker_readings_require_a_status() {
+        let status = bitlocker_status_from_readings(Some(1), Some(1), Some(100)).expect("status");
         assert_eq!(status.protection_status, Some(1));
         assert_eq!(status.volume_status, Some(1));
         assert_eq!(status.encryption_percentage, Some(100));
 
-        let named = r#"[{"ProtectionStatus":"On","VolumeStatus":"FullyEncrypted"}]"#;
-        let status = parse_bitlocker_status(named).expect("status");
-        assert_eq!(status.protection_status, Some(1));
-        assert_eq!(status.volume_status, Some(1));
-        let unknown = r#"{"ProtectionStatus":"Unknown","VolumeStatus":"Unknown"}"#;
-        let status = parse_bitlocker_status(unknown).expect("status");
-        assert_eq!(status.protection_status, Some(2));
-        assert_eq!(status.volume_status, None);
-        assert!(parse_bitlocker_status("[]").is_none());
-        assert!(parse_bitlocker_status("{}").is_none());
+        let partial = bitlocker_status_from_readings(None, Some(2), None).expect("volume status");
+        assert_eq!(partial.protection_status, None);
+        assert_eq!(partial.volume_status, Some(2));
+        assert_eq!(partial.encryption_percentage, None);
+
+        assert!(bitlocker_status_from_readings(None, None, Some(50)).is_none());
+        assert!(bitlocker_status_from_readings(None, None, None).is_none());
+    }
+
+    #[test]
+    fn find_mpcmdrun_prefers_newest_platform_folder_then_legacy() {
+        let root = std::env::temp_dir().join(format!(
+            "ferrite-security-test-mpcmdrun-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let platform = root.join("Platform");
+        let legacy = root.join("Windows Defender");
+        let older = platform.join("4.18.26100.4-0");
+        let newer = platform.join("4.18.26110.10-0");
+        let current = platform.join("CurrentVersion");
+        for folder in [&older, &newer, &current] {
+            std::fs::create_dir_all(folder).expect("create platform folder");
+            std::fs::write(folder.join("MpCmdRun.exe"), b"fake")
+                .expect("write platform tool");
+        }
+        std::fs::create_dir_all(&legacy).expect("create legacy folder");
+        let legacy_tool = legacy.join("MpCmdRun.exe");
+        std::fs::write(&legacy_tool, b"fake").expect("write legacy tool");
+
+        let newest = find_mpcmdrun_in(Some(&platform), Some(&legacy));
+        std::fs::remove_dir_all(&platform).expect("remove platform folder");
+        let fallback = find_mpcmdrun_in(Some(&platform), Some(&legacy));
+        std::fs::remove_file(&legacy_tool).expect("remove legacy tool");
+        let missing = find_mpcmdrun_in(Some(&platform), Some(&legacy));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let newest_expected = newer.join("MpCmdRun.exe");
+        let fallback_expected = legacy.join("MpCmdRun.exe");
+        assert_eq!(newest.as_deref(), Some(newest_expected.as_path()));
+        assert_eq!(fallback.as_deref(), Some(fallback_expected.as_path()));
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn version_sort_key_orders_defender_platform_folders() {
+        let mut folders = [
+            "4.18.26100.4-0",
+            "CurrentVersion",
+            "4.18.26110.10-0",
+            "4.18.9.1",
+        ];
+        folders.sort_by_key(|name| version_sort_key(name));
+        assert_eq!(
+            folders,
+            [
+                "CurrentVersion",
+                "4.18.9.1",
+                "4.18.26100.4-0",
+                "4.18.26110.10-0"
+            ]
+        );
+        assert!(version_sort_key("4.18.26110.10-0") > version_sort_key("4.18.26100.4-0"));
+    }
+
+    #[test]
+    fn timeout_helper_returns_fast_results_and_limits_slow_ones() {
+        let fast = run_with_timeout(std::time::Duration::from_secs(1), || Some(7));
+        assert_eq!(fast.flatten(), Some(7));
+
+        let started = std::time::Instant::now();
+        let slow = run_with_timeout(std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            1
+        });
+        assert_eq!(slow, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(450));
     }
 
     #[test]
@@ -1364,11 +1819,69 @@ mod tests {
         let denied = describe_quick_scan_failure("Access is denied. (0x80070005)");
         assert!(denied.contains("Access is denied"));
         assert!(denied.contains("Run Ferrite as administrator"));
-        let missing = describe_quick_scan_failure("Start-MpScan : The term 'Start-MpScan' is not recognized");
+        let missing = describe_quick_scan_failure("The antimalware service could not be started (0x800704c6)");
         assert!(missing.contains("another antivirus app"));
+        let tool_missing = describe_quick_scan_failure("MpCmdRun.exe was not found.");
+        assert!(tool_missing.contains("MpCmdRun.exe was not found."));
+        assert!(tool_missing.contains("another antivirus app"));
+        let threat = describe_quick_scan_failure(
+            "MpCmdRun.exe returned code 2: a threat needs action or the scan failed.",
+        );
+        assert!(threat.contains("needs your attention"));
+        assert!(!threat.contains("did not finish"));
+        assert!(threat.contains("Windows Security"));
+        assert!(threat.contains("finish any step"));
         let other = describe_quick_scan_failure("");
         assert!(other.contains("did not finish"));
         assert!(other.contains("Windows Security"));
+    }
+
+    #[test]
+    fn quick_scan_outcome_maps_exit_codes_and_output() {
+        assert_eq!(
+            quick_scan_outcome_from_exit(Some(0), b"warning text", b"scan output"),
+            QuickScanOutcome::Completed
+        );
+        match quick_scan_outcome_from_exit(Some(2), b"", b"") {
+            QuickScanOutcome::Failed(message) => {
+                assert!(message.contains("code 2"));
+                assert!(message.contains("needs your attention"));
+                assert!(message.contains("Windows Security"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match quick_scan_outcome_from_exit(
+            Some(2),
+            b"\xef\xbb\xbfAccess is denied. (0x80070005)\r\n",
+            b"",
+        ) {
+            QuickScanOutcome::Failed(message) => {
+                assert!(message.contains("Access is denied"));
+                assert!(message.contains("Run Ferrite as administrator"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match quick_scan_outcome_from_exit(Some(2), b"stderr detail", b"stdout detail") {
+            QuickScanOutcome::Failed(message) => {
+                assert!(message.contains("stderr detail"));
+                assert!(!message.contains("stdout detail"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match quick_scan_outcome_from_exit(Some(1), b"", b"Scan failed: no engine\r\n") {
+            QuickScanOutcome::Failed(message) => {
+                assert!(message.contains("Scan failed: no engine"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match quick_scan_outcome_from_exit(Some(1), b"", b"") {
+            QuickScanOutcome::Failed(message) => assert!(message.contains("exited with code 1")),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match quick_scan_outcome_from_exit(None, b"", b"") {
+            QuickScanOutcome::Failed(message) => assert!(message.contains("did not finish")),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]
