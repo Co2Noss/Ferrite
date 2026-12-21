@@ -611,13 +611,19 @@ class TestScanTests(unittest.TestCase):
                 "engine": "Trapmine",
                 "category": "malicious",
                 "result": "malicious.moderate.ml.score",
-            }
+            },
+            {
+                "engine": "Odd|Engine",
+                "category": "malicious",
+                "result": "Trojan|Test`Label",
+            },
         ]
         line = vt_scan.format_variant_result("no-strip", 1234, SHA, stats, engines)
         self.assertIn("variant no-strip: 1234 bytes", line)
         self.assertIn(f"SHA-256 {SHA}", line)
         self.assertIn("1 malicious / 0 suspicious of 74 engines", line)
         self.assertIn("Trapmine (malicious.moderate.ml.score)", line)
+        self.assertIn("Odd\\|Engine (Trojan\\|Test'Label)", line)
         self.assertIn(f"{vt.REPORT_BASE}{SHA}", line)
         self.assertIn("no engine flagged this file", vt_scan.flagged_summary([]))
         self.assertIn("unavailable", vt_scan.flagged_summary(None))

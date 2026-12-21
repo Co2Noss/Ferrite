@@ -24,6 +24,13 @@ jobs:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
 
+      - name: Check signing secrets
+        shell: pwsh
+        run: |
+          $hasPfx = $env:SIGNING_PFX_BASE64 -ne ''
+          $hasPassword = $env:SIGNING_PFX_PASSWORD -ne ''
+          if ($hasPfx -xor $hasPassword) { throw "Set both SIGNING_PFX_BASE64 and SIGNING_PFX_PASSWORD, or leave both empty for an unsigned build." }
+
       - name: Build release executable
         run: cargo build --release --locked
 
@@ -46,7 +53,8 @@ jobs:
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
           $signature = Get-AuthenticodeSignature target/release/ferrite.exe
-          if ($signature.Status -eq 'NotSigned') { throw "ferrite.exe has no signature after signing." }
+          if ($signature.Status -ne 'Valid') { throw "ferrite.exe signature check failed: $($signature.Status)" }
+          if (-not $signature.TimeStamperCertificate) { throw "ferrite.exe has no signature timestamp." }
           Write-Output "Signature status: $($signature.Status)"
 
       - name: Upload ferrite.exe

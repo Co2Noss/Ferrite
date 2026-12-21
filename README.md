@@ -276,7 +276,7 @@ cargo build --release
 .\target\release\ferrite.exe
 ```
 
-For development, run `cargo run --release`. Release builds use the Windows GUI subsystem, so no console window appears. Debug builds keep a console for panic output. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico`, file details from `Cargo.toml` (product name, description, company, original filename, copyright, file version, and product version), and an application manifest that requests the standard-user level (`asInvoker`) and declares Windows 10/11 support. Release builds use thin LTO, one codegen unit, and `strip = false`. VirusTotal test scans in December 2026 flagged the stripped build by more engines than the unstripped build.
+For development, run `cargo run --release`. Release builds use the Windows GUI subsystem, so no console window appears. Debug builds keep a console for panic output. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico`, file details from `Cargo.toml` (product name, description, company, original filename, copyright, file version, and product version), and an application manifest that requests the standard-user level (`asInvoker`) and declares Windows 10/11 support. Release builds use thin LTO, one codegen unit, and `strip = false` (keeping symbols). In December 2026 VirusTotal test scans, the stripped test build drew more detections than the unstripped test build, but the unstripped v0.4.3 release still drew two (Microsoft and Trapmine).
 
 ### GitHub Actions build and releases
 
@@ -294,7 +294,7 @@ Uploaded release executables are shared with VirusTotal and its partners. Ferrit
 
 ### Test build scans
 
-To compare release profile settings and metadata changes, start the **Test build scans** workflow from the **Actions** tab on `main`. It builds release-profile variants (`baseline`, `no-strip`, and `no-lto`), uploads each `ferrite.exe` to VirusTotal with the same `VT_API_KEY` secret, and prints the detection counts, flagging engines, and SHA-256 hashes in the run log and step summary. It does not publish a release and does not change this README.
+To compare release profile settings and metadata changes, start the **Test build scans** workflow from the **Actions** tab on `main`. It builds release-profile variants (`stripped`, `no-strip`, and `no-lto`), uploads each `ferrite.exe` to VirusTotal with the same `VT_API_KEY` secret, and prints the detection counts, flagging engines, and SHA-256 hashes in the run log and step summary. It does not publish a release and does not change this README.
 
 ## 🌐 Website
 

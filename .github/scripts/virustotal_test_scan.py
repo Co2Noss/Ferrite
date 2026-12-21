@@ -39,8 +39,9 @@ def flagged_summary(engine_results: list[dict[str, str]] | None) -> str:
         return "no engine flagged this file"
     items = []
     for item in engine_results:
-        label = item.get("result") or "no label"
-        items.append(f"{item.get('engine', 'unknown engine')} ({label})")
+        engine = vt.markdown_cell(item.get("engine"), 60) or "unknown engine"
+        label = vt.markdown_cell(item.get("result"), 140) or "no label"
+        items.append(f"{engine} ({label})")
     return "; ".join(items)
 
 

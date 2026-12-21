@@ -15,14 +15,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: baseline
+          - name: stripped
             strip: "true"
             lto: "thin"
           - name: no-strip
             strip: "false"
             lto: "thin"
           - name: no-lto
-            strip: "true"
+            strip: "false"
             lto: "off"
     steps:
       - name: Check out repository
