@@ -51,6 +51,7 @@ CHART_LABELS = {
     "type-unsupported": "Type unsupported",
 }
 MAX_ENGINE_ROWS = 15
+MAX_FLAGGED_ENGINES = 64
 
 
 class VirusTotalError(Exception):
@@ -189,13 +190,24 @@ def markdown_cell(value: object, limit: int) -> str:
     return text[:limit]
 
 
-def format_engine_section(engine_results: list[dict[str, str]] | None) -> str:
+def format_engine_section(
+    engine_results: list[dict[str, str]] | None, stats: dict | None = None
+) -> str:
     if engine_results is None:
         return (
             "VirusTotal did not return the engine breakdown for this scan. "
             "Open the report for the per-engine list."
         )
     if not engine_results:
+        flagged = 0
+        if isinstance(stats, dict):
+            flagged = sum(stat_value(stats, key) for key in ("malicious", "suspicious"))
+        if flagged > 0:
+            return (
+                f"VirusTotal counted {flagged} flagged engine report"
+                f"{'s' if flagged != 1 else ''} for this file, but it did not return "
+                "their names. Open the report for the per-engine list."
+            )
         return "No engine flagged this file."
 
     lines = ["| Engine | Verdict | Finding label |", "| --- | --- | --- |"]
@@ -209,10 +221,12 @@ def format_engine_section(engine_results: list[dict[str, str]] | None) -> str:
     table = "\n".join(lines)
     remaining = len(engine_results) - MAX_ENGINE_ROWS
     if remaining > 0:
-        table += (
-            f"\n\n{remaining} more engine{'s' if remaining != 1 else ''} flagged this file. "
-            "Open the full report for every engine."
-        )
+        engine_word = "engine" if remaining == 1 else "engines"
+        if len(engine_results) >= MAX_FLAGGED_ENGINES:
+            more = f"At least {remaining} more {engine_word} flagged this file."
+        else:
+            more = f"{remaining} more {engine_word} flagged this file."
+        table += f"\n\n{more} Open the full report for every engine."
     table += (
         "\n\nFinding labels are copied from VirusTotal. A label is that engine's own "
         "finding name, not a confirmed malware family."
@@ -248,7 +262,7 @@ def parse_engine_results(payload: object) -> list[dict[str, str]] | None:
             item["engine"].casefold(),
         )
     )
-    return findings[:64]
+    return findings[:MAX_FLAGGED_ENGINES]
 
 
 def fetch_engine_results(sha256: str, api_key: str) -> list[dict[str, str]] | None:
@@ -279,7 +293,7 @@ def format_result(
     chart = format_chart(stats)
     if chart:
         parts.append(chart)
-    parts.append(format_engine_section(engine_results))
+    parts.append(format_engine_section(engine_results, stats))
     return "\n\n".join(parts)
 
 

@@ -141,6 +141,21 @@ class ReadmeUpdateTests(unittest.TestCase):
         self.assertIn("2 more engines flagged this file", result)
         self.assertNotIn("Engine|0`", result)
 
+    def test_counted_flagged_engines_without_names_are_not_called_clean(self) -> None:
+        stats = {"malicious": 2, "suspicious": 1, "undetected": 60}
+        result = vt.format_result("v1.2.3", SHA, stats, SCAN_TIME, [])
+        self.assertIn("counted 3 flagged engine reports", result)
+        self.assertNotIn("No engine flagged this file.", result)
+
+    def test_capped_engine_list_reports_at_least_the_remaining_count(self) -> None:
+        engines = [
+            {"engine": f"Engine {index}", "category": "malicious", "result": "Trojan"}
+            for index in range(vt.MAX_FLAGGED_ENGINES)
+        ]
+        result = vt.format_result("v1.2.3", SHA, CLEAN_STATS, SCAN_TIME, engines)
+        expected = vt.MAX_FLAGGED_ENGINES - vt.MAX_ENGINE_ROWS
+        self.assertIn(f"At least {expected} more engines flagged this file", result)
+
     def test_parse_engine_results_skips_clean_and_sorts_malicious_first(self) -> None:
         payload = {
             "data": {
