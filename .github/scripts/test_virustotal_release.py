@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import threading
 import unittest
@@ -582,6 +583,131 @@ class MainAndApiTests(unittest.TestCase):
         self.assertIn(b'mock-release-exe', upload_body)
         self.assertIn(b'name="file"; filename="ferrite.exe"', upload_body)
         self.assertIn("/api/v3/analyses/analysis%2Ftest%2B1", captured.get("poll_paths", []))
+
+
+SCRIPTS_DIR = str(SCRIPT.parent)
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+import virustotal_test_scan as vt_scan
+
+
+class TestScanTests(unittest.TestCase):
+    def test_collect_variants_sorts_and_skips_incomplete_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "no-lto").mkdir()
+            (root / "no-lto" / "ferrite.exe").write_bytes(b"b")
+            (root / "baseline").mkdir()
+            (root / "baseline" / "ferrite.exe").write_bytes(b"a")
+            (root / "empty").mkdir()
+            (root / "stray.txt").write_text("x", encoding="utf-8")
+            variants = vt_scan.collect_variants(root)
+        self.assertEqual([name for name, _ in variants], ["baseline", "no-lto"])
+
+    def test_format_variant_result_lists_counts_and_engines(self) -> None:
+        stats = {"malicious": 1, "suspicious": 0, "undetected": 70, "timeout": 3}
+        engines = [
+            {
+                "engine": "Trapmine",
+                "category": "malicious",
+                "result": "malicious.moderate.ml.score",
+            }
+        ]
+        line = vt_scan.format_variant_result("no-strip", 1234, SHA, stats, engines)
+        self.assertIn("variant no-strip: 1234 bytes", line)
+        self.assertIn(f"SHA-256 {SHA}", line)
+        self.assertIn("1 malicious / 0 suspicious of 74 engines", line)
+        self.assertIn("Trapmine (malicious.moderate.ml.score)", line)
+        self.assertIn(f"{vt.REPORT_BASE}{SHA}", line)
+        self.assertIn("no engine flagged this file", vt_scan.flagged_summary([]))
+        self.assertIn("unavailable", vt_scan.flagged_summary(None))
+
+    def test_main_uploads_each_variant_and_writes_summary(self) -> None:
+        captured: dict[str, list[bytes]] = {"uploads": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _json(self, payload: dict) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                captured["uploads"].append(self.rfile.read(length))
+                self._json({"data": {"id": "analysis/test-1"}})
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/v3/files/"):
+                    self._json(
+                        {
+                            "data": {
+                                "attributes": {
+                                    "last_analysis_results": {
+                                        "Trapmine": {
+                                            "category": "malicious",
+                                            "result": "malicious.moderate.ml.score",
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    )
+                else:
+                    self._json(
+                        {
+                            "data": {
+                                "attributes": {
+                                    "status": "completed",
+                                    "stats": {"malicious": 1, "undetected": 73},
+                                    "date": SCAN_TIME,
+                                }
+                            }
+                        }
+                    )
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                root = pathlib.Path(temp)
+                artifacts = root / "artifacts"
+                for name in ("baseline", "no-strip"):
+                    (artifacts / name).mkdir(parents=True)
+                    (artifacts / name / "ferrite.exe").write_bytes(f"exe-{name}".encode())
+                summary = root / "summary.md"
+                base = f"http://127.0.0.1:{server.server_address[1]}/api/v3"
+                output = io.StringIO()
+                with mock.patch.object(vt_scan.vt, "API_BASE", base), mock.patch.object(
+                    vt_scan.vt, "POLL_INTERVAL_SECONDS", 0
+                ), mock.patch.object(vt_scan, "BETWEEN_UPLOAD_SECONDS", 0), mock.patch.dict(
+                    os.environ, {"VT_API_KEY": "test-secret-key"}
+                ), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    code = vt_scan.main(
+                        ["--artifacts", str(artifacts), "--summary", str(summary)]
+                    )
+                text = summary.read_text(encoding="utf-8")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(captured["uploads"]), 2)
+        self.assertIn(b"exe-baseline", captured["uploads"][0])
+        self.assertIn(b"exe-no-strip", captured["uploads"][1])
+        self.assertIn("- variant baseline:", text)
+        self.assertIn("- variant no-strip:", text)
+        self.assertIn("1 malicious / 0 suspicious of 74 engines", text)
+        self.assertIn("Trapmine (malicious.moderate.ml.score)", text)
+        self.assertNotIn("test-secret-key", output.getvalue())
+        self.assertNotIn("test-secret-key", text)
 
 
 if __name__ == "__main__":

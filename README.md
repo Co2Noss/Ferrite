@@ -278,7 +278,7 @@ cargo build --release
 .\target\release\ferrite.exe
 ```
 
-For development, run `cargo run --release`. Release builds use the Windows GUI subsystem, so no console window appears. Debug builds keep a console for panic output. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico` in the executable.
+For development, run `cargo run --release`. Release builds use the Windows GUI subsystem, so no console window appears. Debug builds keep a console for panic output. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico`, file details from `Cargo.toml` (product name, description, company, original filename, copyright, file version, and product version), and an application manifest that requests the standard-user level (`asInvoker`) and declares Windows 10/11 support.
 
 ### GitHub Actions build and releases
 
@@ -286,11 +286,17 @@ Every push runs `.github/workflows/windows-build.yml` on a Windows runner. It in
 
 The workflow publishes releases from `main`. After the build, it reads the version from `Cargo.toml`, creates tag `v<version>`, and publishes a GitHub Release titled `Ferrite v<version>` with `ferrite.exe` attached. If the release exists, it skips it. To publish a new version, update `version` in `Cargo.toml`, commit, and push to `main`. The workflow uses the built-in `GITHUB_TOKEN` with `contents: write` permission.
 
+The build job can also sign `ferrite.exe` before upload. Add a code-signing certificate as a base64 PFX in the repository secret `SIGNING_PFX_BASE64` and its password in `SIGNING_PFX_PASSWORD`. When both are set, the workflow signs the executable with `signtool.exe` and a timestamp before it goes into the release. Without both secrets, releases stay unsigned and the signing step is skipped.
+
 ### VirusTotal release scans
 
 After the GitHub Release is published, a separate workflow job downloads `ferrite.exe`, uploads it to VirusTotal, waits for the analysis, and updates the VirusTotal section, chart, and engine table in this README. To turn this on, add a repository secret named `VT_API_KEY` under Settings → Secrets and variables → Actions. Use a VirusTotal API key from <https://www.virustotal.com/gui/my-apikey>. Public API keys allow 4 requests per minute and 500 per day. The job uploads once per executable hash and keeps the recorded result when the hash is already in the README.
 
 Uploaded release executables are shared with VirusTotal and its partners. Ferrite itself still sends only SHA-256 hashes when you check processes. If the secret is missing or the scan fails, the GitHub Release still goes out and the README keeps its previous result. Add the secret and re-run the workflow. The job commits the README update as `github-actions[bot]` and pushes it with `GITHUB_TOKEN`. Pushes made with `GITHUB_TOKEN` do not start another workflow run. If branch protection blocks that push, the README update fails while the release stays published.
+
+### Test build scans
+
+To compare release profile settings and metadata changes, start the **Test build scans** workflow from the **Actions** tab on `main`. It builds release-profile variants (`baseline`, `no-strip`, and `no-lto`), uploads each `ferrite.exe` to VirusTotal with the same `VT_API_KEY` secret, and prints the detection counts, flagging engines, and SHA-256 hashes in the run log and step summary. It does not publish a release and does not change this README.
 
 ## 🌐 Website
 
@@ -334,7 +340,7 @@ Cleanup is permanent and cannot be undone from Ferrite. Always scan first and re
 
 ```text
 Cargo.toml, Cargo.lock     Package metadata and locked dependencies
-build.rs                   Embeds assets/ferrite.ico with the Windows SDK resource compiler
+build.rs                   Embeds the icon, version details, and manifest with the Windows SDK resource compiler
 assets/                    Logo, raw RGBA app marks, and ferrite.ico
 docs/screenshots/          Sanitized screenshots for the README and website
 site/                      Website source: build.mjs, test_readme.mjs, content.json, lib/, static/, media/
@@ -377,7 +383,7 @@ cargo check --all-targets
 cargo build --release
 ```
 
-The library tests are offline and use synthetic data and isolated temp folders. Windows-only code needs a Windows host with the MSVC toolchain. The release workflow also runs the offline tests in `.github/scripts/test_virustotal_release.py` with Python 3 before it uploads a release to VirusTotal.
+The library tests are offline and use synthetic data and isolated temp folders. Windows-only code needs a Windows host with the MSVC toolchain. The release and test-build scan workflows also run the offline tests in `.github/scripts/test_virustotal_release.py` with Python 3 before they upload an executable to VirusTotal.
 
 ## 📝 License
 
