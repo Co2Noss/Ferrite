@@ -4,7 +4,7 @@
   "links": {
     "sponsor": "https://github.com/sponsors/Co2Noss"
   },
-  "screenshotsOrder": ["overview", "security-checks", "repair-diagnostics", "cleaner"],
+  "screenshotsOrder": ["overview", "security-checks", "repair-diagnostics", "cleaner", "disk-tools", "ram-booster"],
   "screenshots": {
     "overview": {
       "title": "Overview",
@@ -21,6 +21,14 @@
     "cleaner": {
       "title": "Smart cleanup",
       "caption": "Pick what to clean, measure it first, and check the size before you delete anything. The user folder path is blurred."
+    },
+    "disk-tools": {
+      "title": "Disk tools",
+      "caption": "Drive health, S.M.A.R.T. data, and the Defragment and Trim controls. This standard-user session shows them disabled. Drive model names are blurred."
+    },
+    "ram-booster": {
+      "title": "RAM booster",
+      "caption": "Clear cached RAM on demand, or save background booster settings for your Windows account."
     }
   },
   "features": {
@@ -38,7 +46,7 @@
     },
     "Security checks": {
       "icon": "shield",
-      "summary": "Check selected Windows security settings on this PC. Ferrite only reads them and never changes them."
+      "summary": "Check selected Windows security settings on this PC, see Defender definition age, and start a Defender quick scan only when you click it."
     },
     "BSOD analyzer": {
       "icon": "alert",
@@ -46,36 +54,45 @@
     },
     "Disk tools": {
       "icon": "hard-drive",
-      "summary": "Check drive health, temperature, power-on hours, and S.M.A.R.T. or NVMe data for the drives Windows reports."
+      "summary": "Check drive health, temperature, power-on hours, S.M.A.R.T. or NVMe data, and a health history chart. Then defragment an HDD or trim an SSD with Windows' own defrag.exe."
     },
     "Smart temp and cache cleanup": {
       "icon": "sparkles",
-      "summary": "Measure temp files and caches first. Then delete only the contents you picked, with locked files skipped."
+      "summary": "Measure temp files and caches first. Then delete only the contents you picked, with locked files skipped. Ferrite remembers your picks."
     },
     "Files, duplicates, and app caches": {
       "icon": "folder",
-      "summary": "Map folder sizes, find big files and duplicates, clear app caches, and clean browser and app data."
+      "summary": "Map folder sizes, find big files and duplicates, clear app caches, and clean browser and app data, including Brave, Vivaldi, Opera, Epic, Ubisoft, and Battle.net caches."
     },
     "Startup apps": {
       "icon": "power",
-      "summary": "See what starts with Windows and switch entries on or off without deleting anything."
+      "summary": "See what starts with Windows, how much delay Windows logged for each app, and switch entries on or off without deleting anything."
     },
     "RAM booster": {
       "icon": "cpu",
-      "summary": "Clear cached RAM when you click, or let the booster trim it while Ferrite is open and free memory runs low."
+      "summary": "Clear cached RAM when you click, or let the booster trim it while Ferrite is open and free memory runs low. Your settings are saved."
     },
     "Network optimizer": {
       "icon": "globe",
-      "summary": "Change TCP settings, flush DNS, and run a Speedtest.net test against Auto or a server you pick."
+      "summary": "Change TCP settings and flush DNS."
     },
     "Process auditor and VirusTotal integration": {
       "icon": "activity",
-      "summary": "Watch CPU, memory, disk, and network use per app, end tasks, and check file hashes with VirusTotal."
+      "summary": "Watch CPU, memory, disk, and network use per app or in a process tree, end tasks, and check file hashes with VirusTotal. Reports show a verdict chart and the engines that flagged the file."
     },
     "Application uninstaller": {
       "icon": "package",
       "summary": "Browse installed apps from every registry view and start the official uninstaller for the one you pick."
     }
   },
-  "media": {}
+  "media": {
+    "cleaner-demo.mp4": {
+      "title": "Cleaner walkthrough",
+      "caption": "A slow zoom over the sanitized Cleaner screenshot. The user folder path stays blurred. This clip uses the saved screenshot, not a live recording."
+    },
+    "processes-virustotal-walkthrough.mp4": {
+      "title": "Processes and VirusTotal walkthrough",
+      "caption": "A text walkthrough of the process tree, per-process network, and VirusTotal steps."
+    }
+  }
 }

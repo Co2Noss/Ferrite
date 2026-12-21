@@ -46,6 +46,9 @@ jobs:
         with:
           node-version: 24
 
+      - name: Test README parsing
+        run: node site/test_readme.mjs
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 

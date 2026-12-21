@@ -12,6 +12,7 @@
 .env.*
 /reports/
 /docs/screenshots/raw/
+__pycache__/
 
 # Local workspace folders (never commit)
 .cloud-attachments/

@@ -3,7 +3,7 @@
 //
 // Inputs:
 //   Cargo.toml              package version
-//   README.md               About sections and feature list under "## Features"
+//   README.md               About sections and feature list under the Features heading
 //   docs/screenshots/       sanitized screenshots (auto-discovered)
 //   site/media/             optional GIFs and short videos (auto-discovered)
 //   site/content.json       links, summaries, icons, captions, order
@@ -21,6 +21,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { deriveSummary, escapeHtml, renderBlocks, slugify } from './lib/markdown.mjs';
+import { parseFeatureSections, parseTopLevelSections } from './lib/readme.mjs';
 import { icon, pickIcon } from './lib/icons.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -132,38 +133,6 @@ const previousTag = tags[1] || null;
 
 const readme = readText('README.md').replace(/\r\n?/g, '\n');
 
-function parseFeatureSections(markdown) {
-  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
-  const start = lines.findIndex((line) => /^##\s+Features\s*$/.test(line));
-  if (start === -1) return [];
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^##\s+/.test(lines[i])) {
-      end = i;
-      break;
-    }
-  }
-  const sections = [];
-  let current = null;
-  for (const line of lines.slice(start + 1, end)) {
-    const heading = line.match(/^###\s+(.+?)\s*$/);
-    if (heading) {
-      if (current) sections.push(current);
-      current = { title: heading[1].trim(), lines: [] };
-    } else if (current) {
-      current.lines.push(line);
-    }
-  }
-  if (current) sections.push(current);
-  return sections
-    .map((section) => ({
-      title: section.title,
-      id: slugify(section.title),
-      markdown: section.lines.join('\n').trim(),
-    }))
-    .filter((section) => section.title && section.markdown);
-}
-
 function diffFeatureLists(oldList, newList) {
   const normalize = (value) => String(value ?? '').replace(/[ \t]+$/gm, '').trim();
   const oldMap = new Map((oldList || []).map((feature) => [feature.title, normalize(feature.markdown)]));
@@ -195,25 +164,6 @@ function featuresAtTag(tag) {
   return tagFeatureCache.get(tag);
 }
 
-function parseTopLevelSections(markdown) {
-  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
-  const sections = new Map();
-  let current = null;
-  for (const line of lines) {
-    const heading = line.match(/^##\s+(.+?)\s*$/);
-    if (heading) {
-      current = heading[1].trim();
-      if (!sections.has(current)) sections.set(current, []);
-      continue;
-    }
-    if (current) sections.get(current).push(line);
-  }
-  for (const [title, body] of sections) {
-    sections.set(title, body.join('\n').trim());
-  }
-  return sections;
-}
-
 const readmeSections = parseTopLevelSections(readme);
 const nameStory = readmeSections.get('Why the Name Ferrite?') || '';
 const swissStory = readmeSections.get('The Swiss Army Knife for Windows 11') || '';
@@ -228,7 +178,7 @@ for (const title of Object.keys(content.features || {})) {
 }
 
 // Badges describe feature changes, so compare only the feature sections. A
-// README edit outside "## Features" must not clear the latest release badges.
+// README edit outside the Features section must not clear the latest release badges.
 const latestTagFeatures = latestTag ? featuresAtTag(latestTag) : null;
 const featureContentMatchesLatest = Boolean(latestTag && featureListsEqual(latestTagFeatures, currentFeatures));
 
@@ -879,7 +829,7 @@ const jsonLd = JSON.stringify({
   '@type': 'SoftwareApplication',
   name: 'Ferrite',
   description:
-    'A free Rust toolkit for Windows 11: DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.',
+    'A free Rust toolkit for Windows 11: DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and startup tools in one small .exe.',
   operatingSystem: 'Windows 11',
   applicationCategory: 'UtilitiesApplication',
   softwareVersion: appVersion,
@@ -893,7 +843,7 @@ const jsonLd = JSON.stringify({
 const title = 'Ferrite';
 const tagline = 'The Swiss Army knife for Windows 11.';
 const description =
-  'Ferrite is a free Rust toolkit for Windows 11 with DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.';
+  'Ferrite is a free Rust toolkit for Windows 11 with DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and startup tools in one small .exe.';
 
 const html = `<!doctype html>
 <html lang="en">
