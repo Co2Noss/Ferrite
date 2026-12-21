@@ -82,12 +82,12 @@ Or grab the latest `ferrite.exe` from the [Releases page](https://github.com/Co2
 The release workflow uploads each new `ferrite.exe` to VirusTotal and updates the result, chart, and engine table below. If the executable hash has not changed, it keeps the recorded result and only updates the release tag.
 
 <!-- virustotal:start -->
-Latest release **v0.4.0**: VirusTotal reports **1 malicious and 0 suspicious detections out of 73 engines** for `ferrite.exe` (68 undetected, 4 type-unsupported; scanned 2026-12-21). [View the VirusTotal report](https://www.virustotal.com/gui/file/9f562e5dbe51dea710049f3c1af31497654d908d3fe59eb6c545496f4bff43bc).
+Latest release **v0.4.1**: VirusTotal reports **1 malicious and 0 suspicious detections out of 74 engines** for `ferrite.exe` (69 undetected, 4 type-unsupported; scanned 2026-12-21). [View the VirusTotal report](https://www.virustotal.com/gui/file/8b7e0fc6e623ac85ccf4400b793603d90a17d1ae8a743f5b3c5b6b7dd077cefa).
 
 ```mermaid
 pie showData
     title VirusTotal engine results
-    "Undetected" : 68
+    "Undetected" : 69
     "Type unsupported" : 4
     "Malicious" : 1
 ```
