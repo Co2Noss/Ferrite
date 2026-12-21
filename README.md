@@ -42,7 +42,7 @@ Grab the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Nos
 Each new GitHub Release is uploaded to VirusTotal by the release workflow. If the executable hash has not changed, the workflow reuses the recorded result. The result below updates after the scan finishes.
 
 <!-- virustotal:start -->
-No VirusTotal result has been recorded yet. Add a `VT_API_KEY` repository secret to enable release scans and fill in this section automatically.
+Latest release **v0.3.0**: VirusTotal reports **1 malicious and 0 suspicious detections out of 73 engines** for `ferrite.exe` (68 undetected, 4 type-unsupported; scanned 2026-12-21). [View the VirusTotal report](https://www.virustotal.com/gui/file/e76d1d1f00cc2365d41648a96ed6602e5271a7794dc51b39cfd9d19a633677d3).
 <!-- virustotal:end -->
 
 ## Screenshots
