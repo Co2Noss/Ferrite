@@ -111,6 +111,29 @@ pub fn shell_execute(
     result.map_err(map_shell_error)
 }
 
+/// Command-line marker added to every elevated relaunch. Its presence stops
+/// the new process from asking for elevation again if it still starts as a
+/// standard user.
+pub const ELEVATION_ATTEMPT_ARG: &str = "--elevation-attempt";
+
+/// Build the argument string for the elevated copy of Ferrite.
+pub fn elevated_launch_args(task: Option<&str>) -> String {
+    match task {
+        Some(id) => format!("--task={id} {ELEVATION_ATTEMPT_ARG}"),
+        None => ELEVATION_ATTEMPT_ARG.to_string(),
+    }
+}
+
+/// True when this process was started by Ferrite's own elevation request.
+pub fn has_elevation_attempt_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .any(|arg| arg.as_ref() == std::ffi::OsStr::new(ELEVATION_ATTEMPT_ARG))
+}
+
 /// Relaunch Ferrite elevated via UAC. When `task` is supplied, the elevated
 /// instance starts that diagnostic automatically (`--task=<id>`).
 pub fn request_elevation(task: Option<&str>) -> Result<(), String> {
@@ -120,13 +143,30 @@ pub fn request_elevation(task: Option<&str>) -> Result<(), String> {
     let directory = exe
         .parent()
         .map(|parent| parent.to_string_lossy().into_owned());
-    let params = task.map(|id| format!("--task={id}"));
-    shell_execute("runas", &exe_string, params.as_deref(), directory.as_deref())
+    let params = elevated_launch_args(task);
+    shell_execute("runas", &exe_string, Some(&params), directory.as_deref())
 }
 
 /// Open a file, report, or folder with its default Windows handler.
 pub fn open_path(path: &Path) -> Result<(), String> {
     shell_execute("open", &path.to_string_lossy(), None, None)
+}
+
+/// Resolve a Windows known folder (for example `FOLDERID_Downloads`).
+/// Returns `None` when Windows cannot resolve it.
+pub fn known_folder(folder: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+    // SAFETY: `folder` points to a valid GUID for the call; Windows returns a
+    // newly allocated UTF-16 string that is freed with `CoTaskMemFree`.
+    unsafe {
+        let raw = SHGetKnownFolderPath(folder, KNOWN_FOLDER_FLAG(0), HANDLE::default()).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let path = raw.to_string().ok().map(PathBuf::from);
+        windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as *const c_void));
+        path
+    }
 }
 
 /// Windows installation directory (`%SystemRoot%`, usually `C:\Windows`).
@@ -220,5 +260,29 @@ pub fn system_summary() -> SystemSummary {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "User".to_string()),
         uptime_secs: unsafe { GetTickCount64() / 1000 },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_launch_args_include_task_and_attempt_marker() {
+        assert_eq!(elevated_launch_args(None), "--elevation-attempt");
+        assert_eq!(
+            elevated_launch_args(Some("sfc")),
+            "--task=sfc --elevation-attempt"
+        );
+    }
+
+    #[test]
+    fn detects_only_the_exact_elevation_attempt_marker() {
+        assert!(has_elevation_attempt_arg([
+            "--task=sfc",
+            "--elevation-attempt"
+        ]));
+        assert!(!has_elevation_attempt_arg(["--task=sfc"]));
+        assert!(!has_elevation_attempt_arg(["--elevation-attempt=1"]));
     }
 }

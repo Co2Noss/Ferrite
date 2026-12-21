@@ -8,6 +8,11 @@
 .env
 .env.*
 /reports/
+/docs/screenshots/raw/
+
+# Local workspace folders (never commit)
+.cloud-attachments/
+.freebuff/
 
 # Editor and IDE folders
 .idea/

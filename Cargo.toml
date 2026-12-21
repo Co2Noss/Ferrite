@@ -1,9 +1,9 @@
 [package]
 name = "ferrite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Native Windows 11 system tuner, cleaner, and diagnostic toolkit"
+description = "The one-stop shop for everything Windows 11: a native system tuner, cleaner, and diagnostic toolkit"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Co2Noss/Ferrite"
 publish = false
@@ -21,7 +21,15 @@ windows = { version = "0.58.0", features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_IscsiDisc",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Time",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

@@ -154,6 +154,82 @@ pub fn rewrite_msi_args(args: &str) -> String {
     args.to_string()
 }
 
+fn valid_msi_guid(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else {
+        return false;
+    };
+    if inner.len() != 36 {
+        return false;
+    }
+    inner.chars().enumerate().all(|(index, ch)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            ch == '-'
+        } else {
+            ch.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// Extract the `{GUID}` product code from an expanded `msiexec` command line.
+///
+/// Returns `None` for other programs, missing switches, and malformed codes.
+pub fn msi_product_code_from_command(expanded_command: &str) -> Option<String> {
+    let (exe, args) = split_command_line(expanded_command.trim(), &|_| false).ok()?;
+    if !is_msiexec(&exe) {
+        return None;
+    }
+    let start = args.find('{')?;
+    let end = start + args[start..].find('}')?;
+    let has_switch = args[..start].split_whitespace().any(|token| {
+        let lower = token.trim_matches('"').to_ascii_lowercase();
+        lower.starts_with("/i") || lower.starts_with("/x") || lower.starts_with("/f")
+    });
+    if !has_switch {
+        return None;
+    }
+    let code = &args[start..=end];
+    if valid_msi_guid(code) {
+        Some(code.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolve an MSI maintenance command into `(program, "/I{ProductCode}")`.
+fn msi_maintenance_parts(raw: &str) -> Result<(String, String), String> {
+    let expanded = expand_environment_variables(raw.trim());
+    if expanded.is_empty() {
+        return Err("This entry has no registered uninstall command.".to_string());
+    }
+    let (exe, _) = split_command_line(&expanded, &|candidate| {
+        std::path::Path::new(candidate).is_file()
+    })?;
+    if !is_msiexec(&exe) {
+        return Err(
+            "Change or repair is available only for Windows Installer (MSI) packages."
+                .to_string(),
+        );
+    }
+    let code = msi_product_code_from_command(&expanded).ok_or_else(|| {
+        "This Windows Installer command has no product code for change or repair.".to_string()
+    })?;
+    Ok((exe, format!("/I{code}")))
+}
+
+/// Build the Windows Installer maintenance arguments for an MSI app.
+///
+/// `msiexec.exe /I{ProductCode}` opens the official Windows Installer
+/// maintenance dialog for an installed product, where the user can change or
+/// repair it. Other apps and commands without a product code are rejected.
+pub fn msi_maintenance_args(raw: &str) -> Result<String, String> {
+    msi_maintenance_parts(raw).map(|(_, args)| args)
+}
+
+/// True when Ferrite can open the Windows Installer maintenance dialog.
+pub fn msi_maintenance_available(app: &InstalledApp) -> bool {
+    msi_maintenance_args(app.effective_uninstall_string()).is_ok()
+}
+
 /// Expand `%NAME%` environment-variable references using the supplied lookup.
 /// Unknown variables and literal percent signs are preserved.
 pub fn expand_percent_variables<F>(input: &str, lookup: &F) -> String
@@ -329,6 +405,29 @@ pub fn launch_uninstaller(app: &InstalledApp) -> Result<(), String> {
         directory.as_deref(),
     )
     .map_err(|err| format!("Could not start the uninstaller: {err}"))
+}
+
+/// Open the Windows Installer maintenance dialog for an MSI app.
+///
+/// This starts `msiexec.exe /I{ProductCode}` with the product code from the
+/// app's registered MSI command. The user can then change or repair the app in
+/// the official Windows Installer UI. Ferrite does not change files itself.
+#[cfg(windows)]
+pub fn launch_msi_maintenance(app: &InstalledApp) -> Result<(), String> {
+    let raw = app.effective_uninstall_string();
+    let (exe, args) = msi_maintenance_parts(raw)?;
+    let exe = if !exe.contains('\\') && !exe.contains('/') {
+        let system_msiexec = winutil::system32_dir().join("msiexec.exe");
+        if system_msiexec.is_file() {
+            system_msiexec.to_string_lossy().into_owned()
+        } else {
+            exe
+        }
+    } else {
+        exe
+    };
+    winutil::shell_execute("open", &exe, Some(args.as_str()), None)
+        .map_err(|err| format!("Could not start Windows Installer: {err}"))
 }
 
 #[cfg(windows)]
@@ -712,5 +811,55 @@ mod tests {
         quiet_only.uninstall_string.clear();
         quiet_only.quiet_uninstall_string = "msiexec /x {GUID} /qn".into();
         assert_eq!(quiet_only.effective_uninstall_string(), "msiexec /x {GUID} /qn");
+    }
+
+    #[test]
+    fn msi_product_code_parses_installer_commands_only() {
+        let guid = "{90160000-008C-0000-1000-0000000FF1CE}";
+        assert_eq!(
+            msi_product_code_from_command(&format!("MsiExec.exe /I{guid}")).as_deref(),
+            Some(guid)
+        );
+        assert_eq!(
+            msi_product_code_from_command(&format!("msiexec.exe /x {guid} /qn")).as_deref(),
+            Some(guid)
+        );
+        assert_eq!(
+            msi_product_code_from_command(&format!(
+                r#""C:\Windows\System32\msiexec.exe" /I"{guid}""#
+            ))
+            .as_deref(),
+            Some(guid)
+        );
+        assert_eq!(
+            msi_product_code_from_command(&format!("MsiExec.exe /I{guid} /qb")).as_deref(),
+            Some(guid)
+        );
+        assert_eq!(
+            msi_product_code_from_command(&format!(r#"C:\Tools\unins.exe /I{guid}"#)),
+            None,
+            "non-msiexec programs are rejected"
+        );
+        assert_eq!(
+            msi_product_code_from_command("MsiExec.exe /I{not-a-guid}"),
+            None
+        );
+        assert_eq!(
+            msi_product_code_from_command(&format!("MsiExec.exe {guid}")),
+            None,
+            "a product code without an install, repair, or uninstall switch is rejected"
+        );
+    }
+
+    #[test]
+    fn msi_maintenance_args_uses_official_install_switch() {
+        let guid = "{90160000-008C-0000-1000-0000000FF1CE}";
+        assert_eq!(
+            msi_maintenance_args(&format!("MsiExec.exe /X{guid}")).as_deref(),
+            Ok(format!("/I{guid}").as_str())
+        );
+        assert!(msi_maintenance_args(r#""C:\Program Files\Demo\unins000.exe" /S"#).is_err());
+        assert!(msi_maintenance_args("MsiExec.exe /I{broken}").is_err());
+        assert!(msi_maintenance_args("").is_err());
     }
 }

@@ -44,6 +44,66 @@ pub struct ProcessInfo {
     pub hash: HashState,
 }
 
+/// Live resource usage for one process, sampled on a background worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResourceUsage {
+    /// Share of total CPU capacity (all logical processors), in percent.
+    pub cpu_percent: Option<f32>,
+    /// Working set as a share of total physical memory, in percent.
+    pub memory_percent: Option<f32>,
+    /// Combined read and write I/O rate in bytes per second.
+    pub disk_bytes_per_sec: Option<f64>,
+    /// Combined send and receive rate in bytes per second. Filled by the
+    /// network sampler; `None` when network tracking is unavailable.
+    pub network_bytes_per_sec: Option<f64>,
+}
+
+/// CPU percent from a CPU-time delta (100 ns units) over elapsed wall time.
+pub fn cpu_percent(delta_cpu_100ns: u64, elapsed_secs: f64, logical_cpus: u32) -> f32 {
+    if elapsed_secs <= 0.0 || logical_cpus == 0 {
+        return 0.0;
+    }
+    let cpu_secs = delta_cpu_100ns as f64 / 10_000_000.0;
+    let percent = cpu_secs / (elapsed_secs * logical_cpus as f64) * 100.0;
+    percent.clamp(0.0, 100.0) as f32
+}
+
+/// Working set as a share of total physical memory, in percent.
+pub fn memory_percent(working_set_bytes: u64, total_physical_bytes: u64) -> f32 {
+    if total_physical_bytes == 0 {
+        return 0.0;
+    }
+    ((working_set_bytes as f64 / total_physical_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// Bytes per second from a byte delta over elapsed wall time.
+pub fn bytes_per_sec(delta_bytes: u64, elapsed_secs: f64) -> f64 {
+    if elapsed_secs <= 0.0 {
+        0.0
+    } else {
+        delta_bytes as f64 / elapsed_secs
+    }
+}
+
+/// Format an I/O rate for the process table.
+pub fn format_io_rate(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    if bytes_per_sec >= GB {
+        format!("{:.1} GB/s", bytes_per_sec / GB)
+    } else if bytes_per_sec >= MB {
+        format!("{:.1} MB/s", bytes_per_sec / MB)
+    } else if bytes_per_sec >= KB {
+        format!("{:.1} KB/s", bytes_per_sec / KB)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
 /// Events emitted by [`hash_processes`] for a background worker to forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HashEvent {
@@ -130,34 +190,11 @@ where
 #[cfg(windows)]
 pub fn enumerate_processes() -> Result<Vec<ProcessInfo>, String> {
     use std::mem::size_of;
-    use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    unsafe fn image_path(pid: u32) -> Option<PathBuf> {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buffer = vec![0u16; 32_768];
-        let mut length = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        );
-        let _ = CloseHandle(handle);
-        if result.is_ok() && length > 0 {
-            buffer.truncate(length as usize);
-            Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
-        } else {
-            None
-        }
-    }
 
     let processes = unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
@@ -176,7 +213,7 @@ pub fn enumerate_processes() -> Result<Vec<ProcessInfo>, String> {
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]);
             let pid = entry.th32ProcessID;
-            let path = image_path(pid);
+            let path = process_image_path(pid);
             let hash = match &path {
                 Some(_) => HashState::Pending,
                 None => HashState::Unavailable(
@@ -207,6 +244,178 @@ pub fn enumerate_processes() -> Result<Vec<ProcessInfo>, String> {
     Ok(processes)
 }
 
+/// Per-process CPU, memory, and disk sampler. Keeps the previous counters so
+/// each call reports the rate of change since the previous call.
+#[cfg(windows)]
+pub struct ResourceSampler {
+    previous: HashMap<u32, PreviousCounters>,
+    logical_cpus: u32,
+    total_physical_bytes: u64,
+    last_sample: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PreviousCounters {
+    cpu: Option<u64>,
+    io: Option<u64>,
+}
+
+#[cfg(windows)]
+impl ResourceSampler {
+    pub fn new() -> Self {
+        use std::mem::size_of;
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `memory` is a valid, correctly sized MEMORYSTATUSEX for the call.
+        let total_physical_bytes = unsafe { GlobalMemoryStatusEx(&mut memory) }
+            .map(|_| memory.ullTotalPhys)
+            .unwrap_or(0);
+        Self {
+            previous: HashMap::new(),
+            logical_cpus: std::thread::available_parallelism()
+                .map(|count| count.get() as u32)
+                .unwrap_or(1),
+            total_physical_bytes,
+            last_sample: None,
+        }
+    }
+
+    /// Sample every PID in `pids`. Processes that cannot be opened are
+    /// returned with all values set to `None`.
+    pub fn sample(&mut self, pids: &[u32]) -> HashMap<u32, ResourceUsage> {
+        use std::mem::size_of;
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows::Win32::System::Threading::{
+            GetProcessIoCounters, GetProcessTimes, OpenProcess, IO_COUNTERS,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        fn filetime_to_u64(value: &FILETIME) -> u64 {
+            ((value.dwHighDateTime as u64) << 32) | value.dwLowDateTime as u64
+        }
+
+        let now = std::time::Instant::now();
+        let elapsed = self
+            .last_sample
+            .map(|previous| now.duration_since(previous).as_secs_f64())
+            .unwrap_or(0.0);
+        self.last_sample = Some(now);
+
+        let mut results = HashMap::with_capacity(pids.len());
+        let mut next_previous = HashMap::with_capacity(pids.len());
+        for &pid in pids {
+            // SAFETY: every handle opened here is closed below on the same
+            // path, and all out-pointers refer to initialized local structs.
+            let usage = unsafe {
+                let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                else {
+                    results.insert(pid, ResourceUsage::default());
+                    continue;
+                };
+
+                let mut creation = FILETIME::default();
+                let mut exit = FILETIME::default();
+                let mut kernel = FILETIME::default();
+                let mut user = FILETIME::default();
+                let cpu_ok = GetProcessTimes(
+                    handle,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+                .is_ok();
+                let cpu_100ns = if cpu_ok {
+                    filetime_to_u64(&kernel).saturating_add(filetime_to_u64(&user))
+                } else {
+                    0
+                };
+
+                let mut counters = PROCESS_MEMORY_COUNTERS {
+                    cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                    ..Default::default()
+                };
+                let memory_ok =
+                    GetProcessMemoryInfo(handle, &mut counters, counters.cb).is_ok();
+
+                let mut io = IO_COUNTERS::default();
+                let io_ok = GetProcessIoCounters(handle, &mut io).is_ok();
+                let io_bytes = io.ReadTransferCount.saturating_add(io.WriteTransferCount);
+
+                let _ = CloseHandle(handle);
+
+                let previous = self.previous.get(&pid).copied();
+                let cpu_percent_value = if cpu_ok {
+                    Some(
+                        previous
+                            .and_then(|previous| previous.cpu)
+                            .filter(|_| elapsed > 0.0)
+                            .map(|previous_cpu| {
+                                cpu_percent(
+                                    cpu_100ns.saturating_sub(previous_cpu),
+                                    elapsed,
+                                    self.logical_cpus,
+                                )
+                            })
+                            .unwrap_or(0.0),
+                    )
+                } else {
+                    None
+                };
+                let memory_percent_value = if memory_ok {
+                    Some(memory_percent(
+                        counters.WorkingSetSize as u64,
+                        self.total_physical_bytes,
+                    ))
+                } else {
+                    None
+                };
+                let disk_value = if io_ok {
+                    Some(
+                        previous
+                            .and_then(|previous| previous.io)
+                            .filter(|_| elapsed > 0.0)
+                            .map(|previous_io| {
+                                bytes_per_sec(io_bytes.saturating_sub(previous_io), elapsed)
+                            })
+                            .unwrap_or(0.0),
+                    )
+                } else {
+                    None
+                };
+
+                if cpu_ok || io_ok {
+                    next_previous.insert(
+                        pid,
+                        PreviousCounters {
+                            cpu: cpu_ok.then_some(cpu_100ns),
+                            io: io_ok.then_some(io_bytes),
+                        },
+                    );
+                }
+
+                ResourceUsage {
+                    cpu_percent: cpu_percent_value,
+                    memory_percent: memory_percent_value,
+                    disk_bytes_per_sec: disk_value,
+                    network_bytes_per_sec: None,
+                }
+            };
+            results.insert(pid, usage);
+        }
+        self.previous = next_previous;
+        results
+    }
+}
+
 /// Human-readable table value for a process hash state.
 pub fn hash_display(hash: &HashState) -> String {
     match hash {
@@ -234,6 +443,176 @@ pub(crate) fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|err| format!("Could not create {}: {err}", path.display()))?;
     file.write_all(text.as_bytes())
         .map_err(|err| format!("Could not write {}: {err}", path.display()))
+}
+
+/// Outcome of asking Windows to end a set of processes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminateReport {
+    /// Processes that Windows terminated.
+    pub ended: Vec<u32>,
+    /// PIDs that were already gone before the request.
+    pub already_gone: Vec<u32>,
+    /// PIDs that could not be ended, with a short reason.
+    pub failed: Vec<(u32, String)>,
+}
+
+/// One process that the user confirmed ending.
+///
+/// `path` is the executable path when Windows provided one, and `name` is the
+/// executable file name. Ferrite checks this identity again before ending the
+/// PID, so a PID reused by a different app is not ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessTarget {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+fn image_path_from_handle(handle: windows::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    if result.is_ok() && length > 0 {
+        buffer.truncate(length as usize);
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
+    } else {
+        None
+    }
+}
+
+/// Image path of a running process, when Windows allows querying it.
+#[cfg(windows)]
+pub fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let path = image_path_from_handle(handle);
+    let _ = unsafe { CloseHandle(handle) };
+    path
+}
+
+#[cfg(windows)]
+fn snapshot_process_name(pid: u32) -> Option<String> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = None;
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while has_entry {
+        if entry.th32ProcessID == pid {
+            let name_end = entry
+                .szExeFile
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            found = Some(String::from_utf16_lossy(&entry.szExeFile[..name_end]));
+            break;
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    found
+}
+
+/// End each process in `targets` after checking that its PID still belongs to
+/// the same executable.
+///
+/// This opens each process with `PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION`
+/// and calls `TerminateProcess`, like Task Manager's End task. Before ending a
+/// process, Ferrite compares its current image path (or process name for
+/// protected processes) with the confirmed target. A PID that is already gone
+/// or now belongs to another app is not ended. PID 0 is never opened.
+#[cfg(windows)]
+pub fn terminate_processes(targets: &[ProcessTarget]) -> TerminateReport {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    fn end_reason(err: windows::core::Error) -> String {
+        if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            "Access denied. Run Ferrite as administrator, or the process is protected by Windows."
+                .to_string()
+        } else {
+            format!("{err}")
+        }
+    }
+
+    const MISMATCH: &str = "PID now belongs to a different process. Ferrite did not end it.";
+    const UNVERIFIED: &str = "Could not verify this PID before ending it. Ferrite did not end it.";
+
+    let mut report = TerminateReport::default();
+    for target in targets {
+        let pid = target.pid;
+        if pid == 0 {
+            report
+                .failed
+                .push((pid, "The System Idle Process cannot be ended.".to_string()));
+            continue;
+        }
+        let handle = match unsafe {
+            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+        } {
+            Ok(handle) => handle,
+            Err(err) => {
+                if err.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                    report.already_gone.push(pid);
+                } else {
+                    report.failed.push((pid, end_reason(err)));
+                }
+                continue;
+            }
+        };
+        let identity = match &target.path {
+            Some(expected) => match image_path_from_handle(handle) {
+                Some(current) => {
+                    let current = current.to_string_lossy().to_lowercase();
+                    let expected = expected.to_string_lossy().to_lowercase();
+                    if current == expected {
+                        Ok(())
+                    } else {
+                        Err(MISMATCH)
+                    }
+                }
+                None => Err(UNVERIFIED),
+            },
+            None => match snapshot_process_name(pid) {
+                Some(current) if current.eq_ignore_ascii_case(&target.name) => Ok(()),
+                Some(_) => Err(MISMATCH),
+                None => Err(UNVERIFIED),
+            },
+        };
+        if let Err(reason) = identity {
+            let _ = unsafe { CloseHandle(handle) };
+            report.failed.push((pid, reason.to_string()));
+            continue;
+        }
+        let result = unsafe { TerminateProcess(handle, 1) };
+        let _ = unsafe { CloseHandle(handle) };
+        match result {
+            Ok(()) => report.ended.push(pid),
+            Err(err) => report.failed.push((pid, end_reason(err))),
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -386,6 +765,32 @@ mod tests {
     }
 
     #[test]
+    fn computes_live_resource_percentages() {
+        // One full CPU second spread over 10 seconds on 4 logical CPUs is 2.5%.
+        assert!((cpu_percent(10_000_000, 10.0, 4) - 2.5).abs() < 0.001);
+        assert_eq!(cpu_percent(10_000_000, 0.0, 4), 0.0);
+        assert_eq!(cpu_percent(10_000_000, 10.0, 0), 0.0);
+        assert_eq!(cpu_percent(u64::MAX, 0.001, 1), 100.0);
+
+        assert!((memory_percent(512, 4096) - 12.5).abs() < 0.001);
+        assert_eq!(memory_percent(512, 0), 0.0);
+        assert_eq!(memory_percent(u64::MAX, 1), 100.0);
+
+        assert!((bytes_per_sec(2048, 2.0) - 1024.0).abs() < 0.001);
+        assert_eq!(bytes_per_sec(2048, 0.0), 0.0);
+    }
+
+    #[test]
+    fn formats_io_rates() {
+        assert_eq!(format_io_rate(0.0), "0 B/s");
+        assert_eq!(format_io_rate(f64::NAN), "0 B/s");
+        assert_eq!(format_io_rate(512.0), "512 B/s");
+        assert_eq!(format_io_rate(1536.0), "1.5 KB/s");
+        assert_eq!(format_io_rate(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
+        assert_eq!(format_io_rate(3.0 * 1024.0 * 1024.0 * 1024.0), "3.0 GB/s");
+    }
+
+    #[test]
     fn hash_display_abbreviates_full_digest() {
         let full = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(
@@ -398,5 +803,98 @@ mod tests {
             hash_display(&HashState::Unavailable("no".into())),
             "Unavailable"
         );
+    }
+
+    #[cfg(windows)]
+    fn spawn_ping() -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn ping child")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_processes_ends_matching_targets_only() {
+        let mut child = spawn_ping();
+        let pid = child.id();
+        let real_path = process_image_path(pid);
+        assert!(real_path.is_some(), "spawned child path must be readable");
+
+        // A target with another executable path must not end the PID.
+        let wrong = terminate_processes(&[ProcessTarget {
+            pid,
+            name: "ping.exe".into(),
+            path: Some(PathBuf::from(r"C:\Windows\System32\notepad.exe")),
+        }]);
+        assert!(wrong.ended.is_empty());
+        assert_eq!(wrong.failed.len(), 1);
+        assert!(wrong.failed[0].1.contains("different process"));
+        assert!(child.try_wait().expect("check child").is_none());
+
+        // A name-only target with another name must not end the PID.
+        let wrong_name = terminate_processes(&[ProcessTarget {
+            pid,
+            name: "notepad.exe".into(),
+            path: None,
+        }]);
+        assert!(wrong_name.ended.is_empty());
+        assert_eq!(wrong_name.failed.len(), 1);
+        assert!(child.try_wait().expect("check child").is_none());
+
+        // The confirmed executable path ends the child.
+        let report = terminate_processes(&[ProcessTarget {
+            pid,
+            name: "ping.exe".into(),
+            path: real_path,
+        }]);
+        assert_eq!(report.ended, vec![pid]);
+        assert!(report.failed.is_empty());
+        let status = child.wait().expect("wait for terminated child");
+        assert!(!status.success(), "the child must not exit normally");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_processes_ends_name_only_targets() {
+        let mut child = spawn_ping();
+        let pid = child.id();
+        let report = terminate_processes(&[ProcessTarget {
+            pid,
+            name: "PING.EXE".into(),
+            path: None,
+        }]);
+        assert_eq!(report.ended, vec![pid]);
+        assert!(report.failed.is_empty());
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_processes_skips_system_idle_and_missing_pids() {
+        let zero = terminate_processes(&[ProcessTarget {
+            pid: 0,
+            name: "System Idle Process".into(),
+            path: None,
+        }]);
+        assert!(zero.ended.is_empty());
+        assert!(zero.already_gone.is_empty());
+        assert_eq!(zero.failed.len(), 1);
+        assert_eq!(zero.failed[0].0, 0);
+
+        let missing = terminate_processes(&[ProcessTarget {
+            pid: u32::MAX - 1,
+            name: "missing.exe".into(),
+            path: Some(PathBuf::from(r"C:\Windows\missing.exe")),
+        }]);
+        assert!(missing.ended.is_empty());
+        assert!(missing.failed.is_empty());
+        assert_eq!(missing.already_gone, vec![u32::MAX - 1]);
     }
 }

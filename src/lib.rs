@@ -1,17 +1,35 @@
-//! Ferrite: a native Windows 11 system tuner, cleaner, and diagnostic toolkit.
+//! Ferrite: the one-stop shop for everything Windows 11.
 //!
 //! Platform-independent logic (cleanup, command parsing, hashing, VirusTotal
 //! response handling, and formatting) is always compiled so it can be tested
 //! on any host. Windows-only modules are gated with `cfg(windows)`.
 
+pub mod appcache;
+#[cfg(windows)]
+pub mod bsod;
 pub mod cleaner;
 #[cfg(windows)]
 pub mod diagnostics;
+#[cfg(windows)]
+pub mod disk;
+pub mod filestools;
+#[cfg(windows)]
+pub mod netusage;
+#[cfg(windows)]
+pub mod nic;
+pub mod privacy;
 pub mod processes;
 #[cfg(windows)]
+pub mod ram;
+#[cfg(windows)]
 pub mod secrets;
+#[cfg(windows)]
+pub mod startup;
 pub mod uninstaller;
 pub mod util;
+pub mod savings;
+pub mod security;
+pub mod speedtest;
 pub mod virustotal;
 #[cfg(windows)]
 pub mod ui;

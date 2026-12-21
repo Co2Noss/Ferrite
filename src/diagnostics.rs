@@ -175,6 +175,9 @@ pub enum DiagEvent {
     Status(String),
     /// One line of command output (stdout or stderr).
     Output(String),
+    /// A partial output line that redraws the previous line in place. System
+    /// tools use a carriage return (`\r`) for live progress updates.
+    OutputUpdate(String),
     /// The task reached a final state. Sent exactly once.
     Finished(DiagOutcome),
 }
@@ -379,9 +382,17 @@ fn launch_mdsched(tx: &Sender<DiagEvent>) -> DiagOutcome {
     }
 }
 
+/// One piece of decoded console output. `overwrite` is true when a carriage
+/// return (`\r`) asks the console to redraw the current line in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConsoleLine {
+    text: String,
+    overwrite: bool,
+}
+
 fn spawn_console_reader<R: Read + Send + 'static>(
     reader: Option<R>,
-    line_tx: Sender<String>,
+    line_tx: Sender<ConsoleLine>,
     done_tx: Sender<()>,
 ) {
     thread::spawn(move || {
@@ -400,16 +411,25 @@ fn spawn_console_reader<R: Read + Send + 'static>(
 }
 
 fn forward_lines(
-    line_rx: &Receiver<String>,
+    line_rx: &Receiver<ConsoleLine>,
     tx: &Sender<DiagEvent>,
     recent: &mut VecDeque<String>,
 ) {
     while let Ok(line) = line_rx.try_recv() {
-        if recent.len() >= 160 {
-            recent.pop_front();
+        if line.overwrite {
+            if let Some(last) = recent.back_mut() {
+                *last = line.text.clone();
+            } else {
+                recent.push_back(line.text.clone());
+            }
+            let _ = tx.send(DiagEvent::OutputUpdate(line.text));
+        } else {
+            if recent.len() >= 160 {
+                recent.pop_front();
+            }
+            recent.push_back(line.text.clone());
+            let _ = tx.send(DiagEvent::Output(line.text));
         }
-        recent.push_back(line.clone());
-        let _ = tx.send(DiagEvent::Output(line));
     }
 }
 
@@ -454,7 +474,7 @@ fn run_streaming(
         }
     };
 
-    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let (line_tx, line_rx) = mpsc::channel::<ConsoleLine>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     spawn_console_reader(child.stdout.take(), line_tx.clone(), done_tx.clone());
     spawn_console_reader(child.stderr.take(), line_tx.clone(), done_tx.clone());
@@ -649,6 +669,9 @@ struct ConsoleDecoder<R: Read> {
     raw: Vec<u8>,
     text: String,
     finished: bool,
+    /// True while the current line was last drawn with a carriage-return
+    /// overwrite, so the next line break finalizes it instead of adding a line.
+    line_overwritten: bool,
 }
 
 impl<R: Read> ConsoleDecoder<R> {
@@ -659,6 +682,7 @@ impl<R: Read> ConsoleDecoder<R> {
             raw: Vec::new(),
             text: String::new(),
             finished: false,
+            line_overwritten: false,
         }
     }
 
@@ -693,7 +717,7 @@ impl<R: Read> ConsoleDecoder<R> {
         (TextEncoding::Utf8OrOem, 0)
     }
 
-    fn read_lines(&mut self) -> Vec<String> {
+    fn read_lines(&mut self) -> Vec<ConsoleLine> {
         if self.finished {
             return Vec::new();
         }
@@ -807,30 +831,67 @@ impl<R: Read> ConsoleDecoder<R> {
         }
     }
 
-    fn take_lines(&mut self) -> Vec<String> {
+    fn push_line(&mut self, lines: &mut Vec<ConsoleLine>, line: String) {
+        if line.is_empty() {
+            self.line_overwritten = false;
+            return;
+        }
+        let overwrite = self.line_overwritten;
+        self.line_overwritten = false;
+        lines.push(ConsoleLine {
+            text: line,
+            overwrite,
+        });
+    }
+
+    fn take_lines(&mut self) -> Vec<ConsoleLine> {
         let mut lines = Vec::new();
-        while let Some(position) = self
-            .text
-            .char_indices()
-            .find(|(_, ch)| *ch == '\n' || *ch == '\r')
-            .map(|(index, _)| index)
-        {
-            let line: String = self.text.drain(..position).collect();
-            // Collapse CRLF (and repeated) line breaks into one separator.
-            let break_len = self
+        loop {
+            let Some((position, ch)) = self
                 .text
-                .chars()
-                .take_while(|ch| *ch == '\n' || *ch == '\r')
-                .map(char::len_utf8)
-                .sum::<usize>();
-            self.text.drain(..break_len);
-            if !line.is_empty() {
-                lines.push(line);
+                .char_indices()
+                .find(|(_, ch)| *ch == '\n' || *ch == '\r')
+            else {
+                break;
+            };
+            if ch == '\r' {
+                let after = position + 1;
+                if after >= self.text.len() && !self.finished {
+                    // Wait for the next chunk to see whether a '\n' follows.
+                    break;
+                }
+                let next = self.text[after..].chars().next();
+                if next == Some('\n') {
+                    // CRLF is a normal line break.
+                    let line: String = self.text.drain(..position).collect();
+                    self.text.drain(..2);
+                    self.push_line(&mut lines, line);
+                } else if next.is_none() {
+                    // Trailing carriage return at end of output.
+                    let line: String = self.text.drain(..position).collect();
+                    self.text.drain(..1);
+                    self.push_line(&mut lines, line);
+                } else {
+                    // Carriage return without newline: redraw the current line.
+                    let line: String = self.text.drain(..position).collect();
+                    self.text.drain(..1);
+                    if !line.is_empty() {
+                        self.line_overwritten = true;
+                        lines.push(ConsoleLine {
+                            text: line,
+                            overwrite: true,
+                        });
+                    }
+                }
+            } else {
+                let line: String = self.text.drain(..position).collect();
+                self.text.drain(..1);
+                self.push_line(&mut lines, line);
             }
         }
         if self.finished && !self.text.is_empty() {
             let line = std::mem::take(&mut self.text);
-            lines.push(line);
+            self.push_line(&mut lines, line);
         }
         lines
     }
@@ -899,7 +960,35 @@ mod tests {
         while !decoder.finished() {
             lines.extend(decoder.read_lines());
         }
-        assert_eq!(lines, vec!["DISM".to_string(), "Line two".to_string()]);
+        assert_eq!(lines, vec![plain("DISM"), plain("Line two")]);
+    }
+
+    fn plain(text: &str) -> ConsoleLine {
+        ConsoleLine {
+            text: text.to_string(),
+            overwrite: false,
+        }
+    }
+
+    fn update(text: &str) -> ConsoleLine {
+        ConsoleLine {
+            text: text.to_string(),
+            overwrite: true,
+        }
+    }
+
+    #[test]
+    fn carriage_return_redraws_the_current_line() {
+        let bytes = b"Progress: 10%\rProgress: 20%\r\nDone\n";
+        let mut decoder = ConsoleDecoder::new(std::io::Cursor::new(bytes.to_vec()));
+        let mut lines = Vec::new();
+        while !decoder.finished() {
+            lines.extend(decoder.read_lines());
+        }
+        assert_eq!(
+            lines,
+            vec![update("Progress: 10%"), update("Progress: 20%"), plain("Done")]
+        );
     }
 
     #[test]
@@ -910,7 +999,7 @@ mod tests {
         while !decoder.finished() {
             lines.extend(decoder.read_lines());
         }
-        assert_eq!(lines, vec!["first", "second", "last without newline"]);
+        assert_eq!(lines, vec![plain("first"), plain("second"), plain("last without newline")]);
     }
 
     #[test]
@@ -924,7 +1013,7 @@ mod tests {
         while !decoder.finished() {
             lines.extend(decoder.read_lines());
         }
-        assert_eq!(lines, vec!["The component store is repairable."]);
+        assert_eq!(lines, vec![plain("The component store is repairable.")]);
     }
 
     #[test]

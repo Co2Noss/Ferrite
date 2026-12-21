@@ -60,6 +60,23 @@ impl VirusTotalStatus {
     }
 }
 
+/// True when a run of lookups must stop after this status.
+///
+/// A rate limit, a key problem, or a network/server failure would repeat for
+/// every remaining hash, so the run stops instead of retrying or pushing past
+/// the quota.
+pub fn stops_run(status: VirusTotalStatus) -> bool {
+    matches!(
+        status,
+        VirusTotalStatus::RateLimited
+            | VirusTotalStatus::MissingApiKey
+            | VirusTotalStatus::InvalidApiKey
+            | VirusTotalStatus::Forbidden
+            | VirusTotalStatus::ServerError
+            | VirusTotalStatus::NetworkError
+    )
+}
+
 /// Parsed lookup result shown in the process details panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirusTotalReport {
@@ -242,8 +259,21 @@ pub fn lookup_hash(api_key: &str, sha256: &str) -> VirusTotalReport {
         );
     }
 
+    // ureq only uses native-tls when the agent gets an explicit connector.
+    let tls = match ureq::native_tls::TlsConnector::new() {
+        Ok(connector) => std::sync::Arc::new(connector),
+        Err(error) => {
+            return VirusTotalReport::new(
+                VirusTotalStatus::NetworkError,
+                &hash,
+                format!("Could not start HTTPS for VirusTotal: {error}. Check your internet connection and try again."),
+            );
+        }
+    };
+
     let url = format!("{VT_API_BASE}{hash}");
     let agent = ureq::AgentBuilder::new()
+        .tls_connector(tls)
         .timeout(Duration::from_secs(30))
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
@@ -403,6 +433,28 @@ mod tests {
             interpret_response(200, no_verdicts, HASH).status,
             VirusTotalStatus::InvalidResponse
         );
+    }
+
+    #[test]
+    fn run_stops_on_quota_key_and_network_failures() {
+        for status in [
+            VirusTotalStatus::RateLimited,
+            VirusTotalStatus::MissingApiKey,
+            VirusTotalStatus::InvalidApiKey,
+            VirusTotalStatus::Forbidden,
+            VirusTotalStatus::ServerError,
+            VirusTotalStatus::NetworkError,
+        ] {
+            assert!(stops_run(status), "{status:?} should stop a run");
+        }
+        for status in [
+            VirusTotalStatus::Clean,
+            VirusTotalStatus::Flagged,
+            VirusTotalStatus::NotFound,
+            VirusTotalStatus::InvalidResponse,
+        ] {
+            assert!(!stops_run(status), "{status:?} should not stop a run");
+        }
     }
 
     #[test]

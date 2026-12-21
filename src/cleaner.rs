@@ -6,6 +6,7 @@
 //! any subfolder of them that is not a built-in cleanup location), and skip
 //! locked or inaccessible items instead of failing.
 
+#[cfg(not(windows))]
 use std::env;
 use std::fs;
 use std::io;
@@ -113,7 +114,16 @@ impl CleanCategory {
     /// Resolve the root folder for this category from the current environment.
     pub fn root(self) -> Option<PathBuf> {
         match self {
-            CleanCategory::UserTemp => Some(env::temp_dir()),
+            CleanCategory::UserTemp => {
+                #[cfg(windows)]
+                {
+                    local_app_data().map(|d| d.join("Temp"))
+                }
+                #[cfg(not(windows))]
+                {
+                    Some(env::temp_dir())
+                }
+            }
             CleanCategory::WindowsTemp => windows_directory().map(|d| d.join("Temp")),
             CleanCategory::WindowsUpdateCache => {
                 windows_directory().map(|d| d.join("SoftwareDistribution").join("Download"))
@@ -124,28 +134,71 @@ impl CleanCategory {
     }
 }
 
+#[cfg(not(windows))]
 fn non_empty_env(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-fn windows_directory() -> Option<PathBuf> {
-    non_empty_env("SystemRoot")
-        .or_else(|| non_empty_env("WINDIR"))
-        .or_else(|| {
-            if cfg!(windows) {
-                Some(PathBuf::from(r"C:\Windows"))
-            } else {
-                None
-            }
-        })
+/// Resolve a Windows known folder through the shell. Environment variables
+/// are not consulted, so a corrupted environment cannot redirect cleanup.
+#[cfg(windows)]
+fn known_folder(folder: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+
+    // SAFETY: `folder` is a valid known-folder ID. The call returns an
+    // allocated, null-terminated UTF-16 string that is copied before
+    // CoTaskMemFree releases it on the same path.
+    let path = unsafe {
+        let raw = SHGetKnownFolderPath(folder, KNOWN_FOLDER_FLAG(0), HANDLE::default()).ok()?;
+        let text = if raw.is_null() {
+            None
+        } else {
+            raw.to_string().ok()
+        };
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        text
+    }?;
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
 }
 
+#[cfg(windows)]
+fn windows_directory() -> Option<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows)
+}
+
+#[cfg(not(windows))]
+fn windows_directory() -> Option<PathBuf> {
+    non_empty_env("SystemRoot").or_else(|| non_empty_env("WINDIR"))
+}
+
+#[cfg(windows)]
+fn local_app_data() -> Option<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)
+}
+
+#[cfg(not(windows))]
 fn local_app_data() -> Option<PathBuf> {
     non_empty_env("LOCALAPPDATA").or_else(|| {
         non_empty_env("USERPROFILE").map(|p| p.join("AppData").join("Local"))
     })
+}
+
+#[cfg(windows)]
+fn user_profile() -> Option<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
+}
+
+#[cfg(not(windows))]
+fn user_profile() -> Option<PathBuf> {
+    non_empty_env("USERPROFILE")
 }
 
 /// Result of measuring one cleanup location. Nothing is modified by a scan.
@@ -511,14 +564,14 @@ fn remove_link(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn is_link_like(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link_like(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 #[cfg(not(windows))]
-fn is_link_like(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link_like(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
@@ -607,7 +660,7 @@ fn allowed_cleanup_roots() -> Vec<PathBuf> {
         add(local.join("Temp"));
         add(local.join("D3DSCache"));
     }
-    if let Some(profile) = non_empty_env("USERPROFILE") {
+    if let Some(profile) = user_profile() {
         let local = profile.join("AppData").join("Local");
         add(local.join("Temp"));
         add(local.join("D3DSCache"));
@@ -618,17 +671,69 @@ fn allowed_cleanup_roots() -> Vec<PathBuf> {
         add(windows.join("Prefetch"));
     }
 
+    // Test-only: allow unique test folders created under the system temp
+    // directory. This hook does not exist in production builds.
+    #[cfg(test)]
+    for test_root in test_extra_allowed_roots() {
+        if !roots.iter().any(|root| same_path(root, &test_root)) {
+            roots.push(test_root);
+        }
+    }
+
     roots
 }
 
-fn protected_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut add = |path: PathBuf| {
-        if let Ok(canonical) = fs::canonicalize(&path) {
-            roots.push(canonical);
-        }
+/// Folder paths that must never be cleaned, resolved from OS-known folders on
+/// Windows and from environment variables on other hosts (for unit tests).
+#[cfg(windows)]
+fn protected_folder_paths() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+        FOLDERID_Music, FOLDERID_Pictures, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86, FOLDERID_Profile, FOLDERID_Public, FOLDERID_RoamingAppData,
+        FOLDERID_Videos, FOLDERID_Windows,
     };
 
+    let mut paths = Vec::new();
+    for folder in [
+        &FOLDERID_Windows,
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_ProgramData,
+        &FOLDERID_Profile,
+        &FOLDERID_Public,
+        &FOLDERID_LocalAppData,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_Desktop,
+        &FOLDERID_Documents,
+        &FOLDERID_Downloads,
+        &FOLDERID_Pictures,
+        &FOLDERID_Music,
+        &FOLDERID_Videos,
+    ] {
+        if let Some(path) = known_folder(folder) {
+            paths.push(path);
+        }
+    }
+    if let Some(profile) = user_profile() {
+        paths.push(profile.join("AppData"));
+        paths.push(profile.join("AppData").join("Local"));
+        paths.push(profile.join("AppData").join("Roaming"));
+        if let Some(parent) = profile.parent() {
+            paths.push(parent.to_path_buf());
+        }
+    }
+    if let Some(windows) = windows_directory() {
+        paths.push(windows.join("System32"));
+        paths.push(windows.join("SysWOW64"));
+        paths.push(windows.join("SoftwareDistribution"));
+    }
+    paths
+}
+
+#[cfg(not(windows))]
+fn protected_folder_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     for variable in [
         "SystemRoot",
         "WINDIR",
@@ -642,11 +747,11 @@ fn protected_roots() -> Vec<PathBuf> {
         "APPDATA",
     ] {
         if let Some(value) = non_empty_env(variable) {
-            add(value.clone());
+            paths.push(value.clone());
             if variable == "USERPROFILE" {
-                add(value.join("AppData"));
-                add(value.join("AppData").join("Local"));
-                add(value.join("AppData").join("Roaming"));
+                paths.push(value.join("AppData"));
+                paths.push(value.join("AppData").join("Local"));
+                paths.push(value.join("AppData").join("Roaming"));
                 for child in [
                     "Desktop",
                     "Documents",
@@ -655,22 +760,73 @@ fn protected_roots() -> Vec<PathBuf> {
                     "Music",
                     "Videos",
                 ] {
-                    add(value.join(child));
+                    paths.push(value.join(child));
                 }
                 if let Some(parent) = value.parent() {
-                    add(parent.to_path_buf());
+                    paths.push(parent.to_path_buf());
                 }
             }
         }
     }
 
     if let Some(windows) = windows_directory() {
-        add(windows.join("System32"));
-        add(windows.join("SysWOW64"));
-        add(windows.join("SoftwareDistribution"));
+        paths.push(windows.join("System32"));
+        paths.push(windows.join("SysWOW64"));
+        paths.push(windows.join("SoftwareDistribution"));
     }
+    paths
+}
 
-    roots
+fn protected_roots() -> Vec<PathBuf> {
+    protected_folder_paths()
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ALLOWED_ROOTS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn test_extra_allowed_roots() -> Vec<PathBuf> {
+    TEST_ALLOWED_ROOTS.with(|roots| roots.borrow().clone())
+}
+
+#[cfg(test)]
+struct TestRootAllowance;
+
+#[cfg(test)]
+impl Drop for TestRootAllowance {
+    fn drop(&mut self) {
+        TEST_ALLOWED_ROOTS.with(|roots| roots.borrow_mut().clear());
+    }
+}
+
+/// Test-only: let one unique `ferrite-cleaner-test-*` folder created directly
+/// under the system temp directory pass the root guard for this thread. The
+/// production guard has no such hook.
+#[cfg(test)]
+fn allow_test_root(root: &Path) -> TestRootAllowance {
+    let canonical = fs::canonicalize(root).expect("canonicalize test root");
+    let name = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert!(
+        name.starts_with("ferrite-cleaner-test-"),
+        "test root must be a unique Ferrite test folder"
+    );
+    let temp = fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp dir");
+    assert_eq!(
+        canonical.parent(),
+        Some(temp.as_path()),
+        "test root must sit directly under the system temp directory"
+    );
+    TEST_ALLOWED_ROOTS.with(|roots| roots.borrow_mut().push(canonical));
+    TestRootAllowance
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -715,7 +871,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "ferrite-cleaner-test-{}-{}-{}",
             label,
             std::process::id(),
@@ -736,6 +892,7 @@ mod tests {
     #[test]
     fn scan_measures_then_clean_removes_contents_and_keeps_root() {
         let root = temp_test_dir("basic");
+        let _allow = allow_test_root(&root);
         write_file(&root.join("a.tmp"), 100);
         write_file(&root.join("nested").join("b.log"), 250);
         fs::create_dir_all(root.join("empty")).expect("create empty dir");
@@ -810,6 +967,7 @@ mod tests {
     #[test]
     fn readonly_files_are_removed() {
         let root = temp_test_dir("readonly");
+        let _allow = allow_test_root(&root);
         let file = root.join("readonly.tmp");
         write_file(&file, 64);
         let mut perms = fs::metadata(&file).expect("metadata").permissions();
