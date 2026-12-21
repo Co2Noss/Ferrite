@@ -1062,6 +1062,220 @@ pub fn all_disks_report_text(disks: &[DiskInfo]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Volume maintenance: defragmentation (HDD) and TRIM (SSD)
+// ---------------------------------------------------------------------------
+
+/// A drive maintenance operation Ferrite can start through Windows `defrag.exe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeAction {
+    /// Traditional defragmentation for hard disk drives.
+    Defragment,
+    /// TRIM (retrim) for solid-state drives.
+    Trim,
+}
+
+impl VolumeAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            VolumeAction::Defragment => "Defragment",
+            VolumeAction::Trim => "Trim",
+        }
+    }
+
+    /// The only `defrag.exe` operation switch used for this action.
+    fn operation_switch(self) -> &'static str {
+        match self {
+            VolumeAction::Defragment => "/D",
+            VolumeAction::Trim => "/L",
+        }
+    }
+
+    /// Progress text shown while the operation runs.
+    pub fn progress_label(self, letter: &str) -> String {
+        match self {
+            VolumeAction::Defragment => format!("Defragmenting {letter}…"),
+            VolumeAction::Trim => format!("Trimming {letter}…"),
+        }
+    }
+
+    /// Verb used in messages, such as "defragment" or "trim".
+    fn verb(self) -> &'static str {
+        match self {
+            VolumeAction::Defragment => "defragment",
+            VolumeAction::Trim => "trim",
+        }
+    }
+}
+
+/// The maintenance action that fits a drive, based on its reported media type.
+///
+/// Hard disk drives are defragmented. Solid-state drives are trimmed. USB and
+/// SD drives, and drives whose media type Windows does not report, get none.
+pub fn volume_action(disk: &DiskInfo) -> Option<VolumeAction> {
+    if action_allowed(disk.bus, disk.media, VolumeAction::Defragment) {
+        Some(VolumeAction::Defragment)
+    } else if action_allowed(disk.bus, disk.media, VolumeAction::Trim) {
+        Some(VolumeAction::Trim)
+    } else {
+        None
+    }
+}
+
+/// True when `action` is the right job for a drive with this bus label and
+/// media type. USB and SD drives are always left out.
+pub fn action_allowed(bus: &str, media: MediaKind, action: VolumeAction) -> bool {
+    if matches!(bus, "USB" | "SD") {
+        return false;
+    }
+    matches!(
+        (action, media),
+        (VolumeAction::Defragment, MediaKind::Hdd) | (VolumeAction::Trim, MediaKind::Ssd)
+    )
+}
+
+/// Media type from a drive's bus code and seek-penalty flag.
+pub fn media_kind(bus_code: i32, seek_penalty: Option<bool>) -> MediaKind {
+    if bus_code == BUS_NVME {
+        MediaKind::Ssd
+    } else {
+        match seek_penalty {
+            Some(true) => MediaKind::Hdd,
+            Some(false) => MediaKind::Ssd,
+            None => MediaKind::Unknown,
+        }
+    }
+}
+
+/// Windows' TRIM switch for NTFS, from the `DisableDeleteNotification`
+/// registry value. A missing value uses the Windows default, which allows TRIM.
+pub fn trim_allowed(registry_value: Option<u32>) -> bool {
+    match registry_value {
+        Some(value) => value == 0,
+        None => true,
+    }
+}
+
+/// Why [`volume_action`] returned `None` for this drive.
+pub fn volume_action_hint(disk: &DiskInfo) -> &'static str {
+    if matches!(disk.bus, "USB" | "SD") {
+        "USB and SD drives are not changed from Ferrite. Use Optimize Drives to check them."
+    } else {
+        "Windows did not report whether this drive is an SSD or an HDD, so Ferrite cannot pick a safe job for it. Use Optimize Drives instead."
+    }
+}
+
+/// Accept only one ASCII drive letter followed by a colon, like `C:`.
+pub fn normalize_drive_letter(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || chars.next()? != ':' || chars.next().is_some() {
+        return None;
+    }
+    Some(format!("{}:", letter.to_ascii_uppercase()))
+}
+
+/// Fixed `defrag.exe` arguments for one volume and action.
+///
+/// The switches are fixed: the operation, progress output, and verbose
+/// output. Returns `None` for an invalid drive letter.
+pub fn defrag_args(letter: &str, action: VolumeAction) -> Option<Vec<String>> {
+    let letter = normalize_drive_letter(letter)?;
+    Some(vec![
+        letter,
+        action.operation_switch().to_string(),
+        "/U".to_string(),
+        "/V".to_string(),
+    ])
+}
+
+/// Exact command line shown in the UI and the confirmation dialog.
+pub fn defrag_command_preview(letter: &str, action: VolumeAction) -> Option<String> {
+    defrag_args(letter, action).map(|args| format!("defrag.exe {}", args.join(" ")))
+}
+
+/// Final result of a defrag or TRIM run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskMaintenanceOutcome {
+    pub letter: String,
+    pub action: VolumeAction,
+    pub success: bool,
+    pub cancelled: bool,
+    pub exit_code: Option<i32>,
+    pub summary: String,
+}
+
+impl DiskMaintenanceOutcome {
+    fn failure(letter: &str, action: VolumeAction, message: impl Into<String>) -> Self {
+        Self {
+            letter: letter.to_string(),
+            action,
+            success: false,
+            cancelled: false,
+            exit_code: None,
+            summary: message.into(),
+        }
+    }
+}
+
+/// Build the final result for a finished `defrag.exe` run.
+pub fn maintenance_outcome(
+    letter: &str,
+    action: VolumeAction,
+    cancelled: bool,
+    exit_code: Option<i32>,
+) -> DiskMaintenanceOutcome {
+    let letter = normalize_drive_letter(letter).unwrap_or_else(|| letter.to_string());
+    let (success, summary) = if cancelled {
+        (
+            false,
+            match action {
+                VolumeAction::Defragment => format!("Defragmentation of {letter} was stopped."),
+                VolumeAction::Trim => format!("TRIM of {letter} was stopped."),
+            },
+        )
+    } else {
+        match exit_code {
+            Some(0) => (
+                true,
+                match action {
+                    VolumeAction::Defragment => format!("Defragmentation finished on {letter}."),
+                    VolumeAction::Trim => format!("TRIM finished on {letter}."),
+                },
+            ),
+            Some(code) => (
+                false,
+                format!(
+                    "defrag.exe exited with code {code} while working on {letter}. Read the output for details."
+                ),
+            ),
+            None => (
+                false,
+                format!("defrag.exe ended without an exit code while working on {letter}."),
+            ),
+        }
+    };
+    DiskMaintenanceOutcome {
+        letter,
+        action,
+        success,
+        cancelled,
+        exit_code,
+        summary,
+    }
+}
+
+/// Messages streamed from a running `defrag.exe` job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiskMaintenanceEvent {
+    /// One line of command output. `overwrite` replaces the previous line
+    /// when the tool used a carriage return for in-place progress.
+    Output { text: String, overwrite: bool },
+    /// The job reached a final state. Sent exactly once.
+    Finished(DiskMaintenanceOutcome),
+}
+
+// ---------------------------------------------------------------------------
 // Windows device access
 // ---------------------------------------------------------------------------
 
@@ -1070,11 +1284,46 @@ pub fn scan_disks() -> Vec<DiskInfo> {
     win::scan_disks()
 }
 
+/// Run `defrag.exe` for one volume and stream its output through `tx`.
+///
+/// The caller runs this on a background thread. `cancel` stops the child
+/// process tree. `pid` receives the child process ID while it runs, so the
+/// UI can stop it when Ferrite closes. Only fixed arguments built by
+/// [`defrag_args`] are used, after the drive letter is checked again against
+/// the scanned disk and its media type.
+#[cfg(windows)]
+pub fn run_volume_maintenance(
+    letter: &str,
+    disk_number: u32,
+    action: VolumeAction,
+    tx: &std::sync::mpsc::Sender<DiskMaintenanceEvent>,
+    cancel: &std::sync::atomic::AtomicBool,
+    pid: &std::sync::atomic::AtomicU32,
+) {
+    win::run_volume_maintenance(letter, disk_number, action, tx, cancel, pid)
+}
+
+/// End a running `defrag.exe` process tree by PID (used when Ferrite closes).
+#[cfg(windows)]
+pub fn stop_volume_maintenance(pid: u32) {
+    win::stop_defrag_process(pid)
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::collections::HashMap;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
+    use crate::diagnostics::{spawn_console_reader, terminate_process_tree, ConsoleLine};
+    use crate::winutil;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+    use winreg::RegKey;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Storage::FileSystem::{
@@ -1381,15 +1630,7 @@ mod win {
         let mut model = combine_model(&descriptor.vendor, &descriptor.product, number);
         let mut serial = descriptor.serial.clone();
         let mut firmware = descriptor.revision.clone();
-        let media = if is_nvme {
-            MediaKind::Ssd
-        } else {
-            match seek_penalty {
-                Some(true) => MediaKind::Hdd,
-                Some(false) => MediaKind::Ssd,
-                None => MediaKind::Unknown,
-            }
-        };
+        let media = media_kind(descriptor.bus_code, seek_penalty);
 
         let mut attributes: Vec<SmartAttribute> = Vec::new();
         let mut predict_failure = None;
@@ -1534,6 +1775,676 @@ mod win {
         }
         disks.sort_by_key(|disk| disk.number);
         disks
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const READER_GRACE: Duration = Duration::from_millis(1_200);
+
+    /// Run `defrag.exe` for one volume and stream its output through `tx`.
+    pub(super) fn run_volume_maintenance(
+        letter: &str,
+        disk_number: u32,
+        action: VolumeAction,
+        tx: &Sender<DiskMaintenanceEvent>,
+        cancel: &AtomicBool,
+        pid: &AtomicU32,
+    ) {
+        let finish = |outcome: DiskMaintenanceOutcome| {
+            let _ = tx.send(DiskMaintenanceEvent::Finished(outcome));
+        };
+        let Some(letter) = normalize_drive_letter(letter) else {
+            finish(DiskMaintenanceOutcome::failure(
+                letter,
+                action,
+                "The drive letter is not valid. Refresh the drive list and try again.",
+            ));
+            return;
+        };
+        if !winutil::is_elevated() {
+            finish(DiskMaintenanceOutcome::failure(
+                &letter,
+                action,
+                "Administrator rights are required. Restart Ferrite as administrator and try again.",
+            ));
+            return;
+        }
+        let Some(args) = defrag_args(&letter, action) else {
+            finish(DiskMaintenanceOutcome::failure(
+                &letter,
+                action,
+                "The drive letter is not valid. Refresh the drive list and try again.",
+            ));
+            return;
+        };
+        if let Err(message) = verify_target(&letter, disk_number, action) {
+            finish(DiskMaintenanceOutcome::failure(&letter, action, message));
+            return;
+        }
+        if action == VolumeAction::Trim {
+            match trim_enabled_in_windows() {
+                Ok(true) => {}
+                Ok(false) => {
+                    finish(DiskMaintenanceOutcome::failure(
+                        &letter,
+                        action,
+                        "TRIM is turned off in Windows (delete notifications are disabled), so Trim would not reach the drive. To turn it on, run fsutil behavior set DisableDeleteNotify 0 in an administrator terminal, then try again.",
+                    ));
+                    return;
+                }
+                Err(message) => {
+                    finish(DiskMaintenanceOutcome::failure(&letter, action, message));
+                    return;
+                }
+            }
+        }
+        let program = winutil::system32_dir().join("defrag.exe");
+        if !program.is_file() {
+            finish(DiskMaintenanceOutcome::failure(
+                &letter,
+                action,
+                format!("Could not find defrag.exe at {}.", program.display()),
+            ));
+            return;
+        }
+        let mut command = Command::new(&program);
+        command
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                finish(DiskMaintenanceOutcome::failure(
+                    &letter,
+                    action,
+                    format!("Could not start defrag.exe: {error}"),
+                ));
+                return;
+            }
+        };
+
+        pid.store(child.id(), Ordering::Relaxed);
+        let (line_tx, line_rx) = mpsc::channel::<ConsoleLine>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        spawn_console_reader(child.stdout.take(), line_tx.clone(), done_tx.clone());
+        spawn_console_reader(child.stderr.take(), line_tx.clone(), done_tx.clone());
+        drop(line_tx);
+        drop(done_tx);
+
+        let mut cancelled = false;
+        let mut exit_status = None;
+        loop {
+            forward_maintenance_lines(&line_rx, tx);
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                terminate_process_tree(&mut child);
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(60)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    pid.store(0, Ordering::Relaxed);
+                    finish(DiskMaintenanceOutcome::failure(
+                        &letter,
+                        action,
+                        format!("Failed while waiting for defrag.exe: {error}"),
+                    ));
+                    return;
+                }
+            }
+        }
+
+        // The child has ended or was stopped, so clear the PID before the
+        // close handler could ever see a reused process ID.
+        pid.store(0, Ordering::Relaxed);
+
+        // Give both pipe readers a short grace period to deliver the final
+        // lines. If a descendant kept a pipe open, stop waiting.
+        let deadline = Instant::now() + READER_GRACE;
+        let mut readers_done = 0usize;
+        while readers_done < 2 {
+            forward_maintenance_lines(&line_rx, tx);
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
+            match done_rx.recv_timeout(wait) {
+                Ok(()) => readers_done += 1,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        forward_maintenance_lines(&line_rx, tx);
+
+        let outcome = if cancelled {
+            maintenance_outcome(&letter, action, true, None)
+        } else {
+            maintenance_outcome(
+                &letter,
+                action,
+                false,
+                exit_status.and_then(|status| status.code()),
+            )
+        };
+        finish(outcome);
+    }
+
+    fn forward_maintenance_lines(line_rx: &Receiver<ConsoleLine>, tx: &Sender<DiskMaintenanceEvent>) {
+        while let Ok(line) = line_rx.try_recv() {
+            let _ = tx.send(DiskMaintenanceEvent::Output {
+                text: line.text,
+                overwrite: line.overwrite,
+            });
+        }
+    }
+
+    /// Re-check the volume right before running `defrag.exe`: the drive letter
+    /// must still belong to the scanned disk, and its reported bus and media
+    /// type must still match the action.
+    fn verify_target(letter: &str, disk_number: u32, action: VolumeAction) -> Result<(), String> {
+        let volume_map = volume_letters_by_disk();
+        let on_disk = volume_map
+            .get(&disk_number)
+            .is_some_and(|letters| {
+                letters
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(letter))
+            });
+        if !on_disk {
+            return Err(format!(
+                "Windows no longer lists {letter} on Disk {disk_number}. Refresh the drive list and check the drive again."
+            ));
+        }
+        let path = format!(r"\\.\PhysicalDrive{disk_number}");
+        let unreadable = || {
+            format!(
+                "Could not read Disk {disk_number} before starting. Refresh the drive list and try again."
+            )
+        };
+        let handle = open_device(&path, 0).ok_or_else(unreadable)?;
+        let descriptor = query_device_descriptor(&handle).ok_or_else(unreadable)?;
+        let media = media_kind(descriptor.bus_code, query_seek_penalty(&handle));
+        if !action_allowed(bus_label(descriptor.bus_code), media, action) {
+            return Err(format!(
+                "Windows no longer reports {letter} on Disk {disk_number} as a drive that Ferrite can {}. Refresh the drive list and check the drive again.",
+                action.verb()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read Windows' TRIM switch without changing it.
+    fn trim_enabled_in_windows() -> Result<bool, String> {
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                r"SYSTEM\CurrentControlSet\Control\FileSystem",
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .map_err(|error| format!("Could not read the Windows TRIM setting: {error}"))?;
+        let value = match key.get_value::<u32, _>("DisableDeleteNotification") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(format!("Could not read the Windows TRIM setting: {error}"));
+            }
+        };
+        Ok(trim_allowed(value))
+    }
+
+    /// End a running `defrag.exe` process tree by PID when Ferrite closes.
+    pub(super) fn stop_defrag_process(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let pid_text = pid.to_string();
+        let _ = Command::new(winutil::system32_dir().join("taskkill.exe"))
+            .args(["/PID", pid_text.as_str(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health history
+// ---------------------------------------------------------------------------
+
+/// Maximum history points kept for one drive.
+pub const MAX_DISK_HISTORY_POINTS: usize = 200;
+const MAX_DISK_HISTORY_DRIVES: usize = 32;
+const MAX_HISTORY_MODEL_CHARS: usize = 120;
+
+/// One saved reading for a drive. Optional fields are `None` when the drive
+/// or Windows did not report that value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskHistoryPoint {
+    /// Unix time in seconds (UTC).
+    pub timestamp: u64,
+    pub temperature_c: Option<i32>,
+    pub health: HealthRating,
+    pub life_remaining_percent: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub reallocated_sectors: Option<u64>,
+    pub pending_sectors: Option<u64>,
+    pub uncorrectable_sectors: Option<u64>,
+    pub crc_errors: Option<u64>,
+    pub nvme_percentage_used: Option<u8>,
+    pub nvme_available_spare: Option<u8>,
+    pub nvme_media_errors: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskHistoryEntry {
+    pub disk_number: u32,
+    pub model: String,
+    /// Oldest first, at most `MAX_DISK_HISTORY_POINTS`.
+    pub points: Vec<DiskHistoryPoint>,
+}
+
+fn history_text(value: &str, max_chars: usize) -> String {
+    let words: Vec<&str> = value.split_whitespace().collect();
+    words.join(" ").chars().take(max_chars).collect()
+}
+
+fn smart_raw(disk: &DiskInfo, id: u8) -> Option<u64> {
+    disk.smart_attributes
+        .iter()
+        .find(|attribute| attribute.id == id)
+        .map(|attribute| attribute.raw)
+}
+
+/// Build one history reading from a live drive scan.
+pub fn history_point(timestamp: u64, disk: &DiskInfo) -> DiskHistoryPoint {
+    let nvme = disk.nvme.as_ref();
+    DiskHistoryPoint {
+        timestamp,
+        temperature_c: disk.temperature_c,
+        health: disk.health,
+        life_remaining_percent: disk.life_remaining_percent,
+        power_on_hours: disk.power_on_hours,
+        reallocated_sectors: smart_raw(disk, 5),
+        pending_sectors: smart_raw(disk, 197),
+        uncorrectable_sectors: smart_raw(disk, 198),
+        crc_errors: smart_raw(disk, 199),
+        nvme_percentage_used: nvme.map(|health| health.percentage_used),
+        nvme_available_spare: nvme.map(|health| health.available_spare),
+        nvme_media_errors: nvme.map(|health| health.media_errors.min(u64::MAX as u128) as u64),
+    }
+}
+
+fn normalize_points(mut points: Vec<DiskHistoryPoint>) -> Vec<DiskHistoryPoint> {
+    points.retain(|point| point.timestamp > 0);
+    points.sort_by_key(|point| point.timestamp);
+    // Keep the last reading when two points share the same second.
+    let mut deduped: Vec<DiskHistoryPoint> = Vec::with_capacity(points.len());
+    for point in points {
+        if deduped.last().is_some_and(|last| last.timestamp == point.timestamp) {
+            deduped.pop();
+        }
+        deduped.push(point);
+    }
+    if deduped.len() > MAX_DISK_HISTORY_POINTS {
+        deduped.drain(0..deduped.len() - MAX_DISK_HISTORY_POINTS);
+    }
+    deduped
+}
+
+/// Append one reading per drive. Keeps at most 200 points per drive, newest
+/// last, and replaces a point with the same timestamp.
+pub fn record_disk_snapshot(history: &mut Vec<DiskHistoryEntry>, disks: &[DiskInfo], timestamp: u64) {
+    if timestamp == 0 {
+        return;
+    }
+    for disk in disks {
+        let model = history_text(&disk.model, MAX_HISTORY_MODEL_CHARS);
+        let point = history_point(timestamp, disk);
+        if let Some(entry) = history
+            .iter_mut()
+            .find(|entry| entry.disk_number == disk.number)
+        {
+            entry.model = model;
+            entry.points.push(point);
+            entry.points = normalize_points(std::mem::take(&mut entry.points));
+        } else {
+            history.push(DiskHistoryEntry {
+                disk_number: disk.number,
+                model,
+                points: vec![point],
+            });
+        }
+    }
+    history.sort_by_key(|entry| entry.disk_number);
+    if history.len() > MAX_DISK_HISTORY_DRIVES {
+        history.truncate(MAX_DISK_HISTORY_DRIVES);
+    }
+}
+
+/// Saved history for one drive number.
+pub fn history_for_disk(history: &[DiskHistoryEntry], disk_number: u32) -> Option<&DiskHistoryEntry> {
+    history.iter().find(|entry| entry.disk_number == disk_number)
+}
+
+fn health_token(health: HealthRating) -> &'static str {
+    match health {
+        HealthRating::Good => "good",
+        HealthRating::Caution => "caution",
+        HealthRating::Bad => "bad",
+        HealthRating::Unknown => "unknown",
+    }
+}
+
+fn parse_health_token(value: Option<&serde_json::Value>) -> HealthRating {
+    match value.and_then(serde_json::Value::as_str).unwrap_or("") {
+        "good" => HealthRating::Good,
+        "caution" => HealthRating::Caution,
+        "bad" => HealthRating::Bad,
+        _ => HealthRating::Unknown,
+    }
+}
+
+fn point_json(point: &DiskHistoryPoint) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": point.timestamp,
+        "temperature_c": point.temperature_c,
+        "health": health_token(point.health),
+        "life_remaining_percent": point.life_remaining_percent,
+        "power_on_hours": point.power_on_hours,
+        "reallocated_sectors": point.reallocated_sectors,
+        "pending_sectors": point.pending_sectors,
+        "uncorrectable_sectors": point.uncorrectable_sectors,
+        "crc_errors": point.crc_errors,
+        "nvme_percentage_used": point.nvme_percentage_used,
+        "nvme_available_spare": point.nvme_available_spare,
+        "nvme_media_errors": point.nvme_media_errors,
+    })
+}
+
+/// Serialize disk health history.
+pub fn encode_disk_history(history: &[DiskHistoryEntry]) -> String {
+    let drives: Vec<serde_json::Value> = history
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "disk_number": entry.disk_number,
+                "model": entry.model,
+                "points": entry.points.iter().map(point_json).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut text = serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "drives": drives,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    text.push('\n');
+    text
+}
+
+/// Parse saved disk history. Returns `None` when the root is not an object.
+pub fn parse_disk_history(text: &str) -> Option<Vec<DiskHistoryEntry>> {
+    let value: serde_json::Value =
+        serde_json::from_str(text.trim().trim_start_matches('\u{feff}')).ok()?;
+    let object = value.as_object()?;
+    let drives = object.get("drives")?.as_array()?;
+    let mut history: Vec<DiskHistoryEntry> = Vec::new();
+    for drive in drives {
+        let Some(drive) = drive.as_object() else {
+            continue;
+        };
+        let Some(disk_number) = drive.get("disk_number").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Ok(disk_number) = u32::try_from(disk_number) else {
+            continue;
+        };
+        let model = history_text(
+            drive.get("model").and_then(serde_json::Value::as_str).unwrap_or(""),
+            MAX_HISTORY_MODEL_CHARS,
+        );
+        let Some(items) = drive.get("points").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut points = Vec::new();
+        for item in items {
+            let Some(item) = item.as_object() else {
+                continue;
+            };
+            let Some(timestamp) = item.get("timestamp").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let small = |name: &str| -> Option<u8> {
+                let value = item.get(name)?.as_u64()?;
+                u8::try_from(value).ok()
+            };
+            let temperature = item
+                .get("temperature_c")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|value| (-60..=200).contains(value))
+                .map(|value| value as i32);
+            points.push(DiskHistoryPoint {
+                timestamp,
+                temperature_c: temperature,
+                health: parse_health_token(item.get("health")),
+                life_remaining_percent: small("life_remaining_percent").filter(|value| *value <= 100),
+                power_on_hours: item.get("power_on_hours").and_then(serde_json::Value::as_u64),
+                reallocated_sectors: item.get("reallocated_sectors").and_then(serde_json::Value::as_u64),
+                pending_sectors: item.get("pending_sectors").and_then(serde_json::Value::as_u64),
+                uncorrectable_sectors: item.get("uncorrectable_sectors").and_then(serde_json::Value::as_u64),
+                crc_errors: item.get("crc_errors").and_then(serde_json::Value::as_u64),
+                nvme_percentage_used: small("nvme_percentage_used").filter(|value| *value <= 100),
+                nvme_available_spare: small("nvme_available_spare").filter(|value| *value <= 100),
+                nvme_media_errors: item.get("nvme_media_errors").and_then(serde_json::Value::as_u64),
+            });
+        }
+        let points = normalize_points(points);
+        if points.is_empty() {
+            continue;
+        }
+        if let Some(existing) = history.iter_mut().find(|entry| entry.disk_number == disk_number) {
+            existing.model = model;
+            let mut combined = std::mem::take(&mut existing.points);
+            combined.extend(points);
+            existing.points = normalize_points(combined);
+        } else {
+            history.push(DiskHistoryEntry {
+                disk_number,
+                model,
+                points,
+            });
+        }
+    }
+    history.sort_by_key(|entry| entry.disk_number);
+    history.truncate(MAX_DISK_HISTORY_DRIVES);
+    Some(history)
+}
+
+/// Local path for disk health history.
+#[cfg(windows)]
+pub fn default_history_path() -> Result<std::path::PathBuf, String> {
+    crate::winutil::local_app_data_dir()
+        .map(|base| base.join("Ferrite").join("disk-history.json"))
+        .ok_or_else(|| "Could not find the local app data folder for drive history.".to_string())
+}
+
+/// Load drive history. A missing file means no saved readings.
+pub fn load_disk_history(path: &std::path::Path) -> Result<Vec<DiskHistoryEntry>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_disk_history(&text).ok_or_else(|| {
+            format!(
+                "The saved drive history in {} could not be read. New scans will start a new history.",
+                path.display()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "Could not read the saved drive history in {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Save drive history, replacing the previous file.
+pub fn save_disk_history(path: &std::path::Path, history: &[DiskHistoryEntry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "Could not create the folder for drive history ({}): {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&temp, encode_disk_history(history)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "Could not write drive history to {}: {error}",
+            temp.display()
+        ));
+    }
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!(
+            "Could not update drive history in {}: {error}",
+            path.display()
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskHistoryMetric {
+    Temperature,
+    Health,
+    LifeRemaining,
+    ReallocatedSectors,
+    PendingSectors,
+    UncorrectableSectors,
+    CrcErrors,
+    NvmePercentageUsed,
+    NvmeAvailableSpare,
+    NvmeMediaErrors,
+    PowerOnHours,
+}
+
+impl DiskHistoryMetric {
+    pub const ALL: [DiskHistoryMetric; 11] = [
+        DiskHistoryMetric::Temperature,
+        DiskHistoryMetric::Health,
+        DiskHistoryMetric::LifeRemaining,
+        DiskHistoryMetric::ReallocatedSectors,
+        DiskHistoryMetric::PendingSectors,
+        DiskHistoryMetric::UncorrectableSectors,
+        DiskHistoryMetric::CrcErrors,
+        DiskHistoryMetric::NvmePercentageUsed,
+        DiskHistoryMetric::NvmeAvailableSpare,
+        DiskHistoryMetric::NvmeMediaErrors,
+        DiskHistoryMetric::PowerOnHours,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DiskHistoryMetric::Temperature => "Temperature",
+            DiskHistoryMetric::Health => "Health rating",
+            DiskHistoryMetric::LifeRemaining => "Life remaining",
+            DiskHistoryMetric::ReallocatedSectors => "Reallocated sectors",
+            DiskHistoryMetric::PendingSectors => "Pending sectors",
+            DiskHistoryMetric::UncorrectableSectors => "Uncorrectable sectors",
+            DiskHistoryMetric::CrcErrors => "CRC errors",
+            DiskHistoryMetric::NvmePercentageUsed => "NVMe lifetime used",
+            DiskHistoryMetric::NvmeAvailableSpare => "NVMe available spare",
+            DiskHistoryMetric::NvmeMediaErrors => "NVMe media errors",
+            DiskHistoryMetric::PowerOnHours => "Power-on hours",
+        }
+    }
+
+    pub fn value(self, point: &DiskHistoryPoint) -> Option<f64> {
+        let number = |value: Option<u64>| value.map(|value| value as f64);
+        let small = |value: Option<u8>| value.map(f64::from);
+        match self {
+            DiskHistoryMetric::Temperature => point.temperature_c.map(f64::from),
+            DiskHistoryMetric::Health => match point.health {
+                HealthRating::Bad => Some(0.0),
+                HealthRating::Caution => Some(1.0),
+                HealthRating::Good => Some(2.0),
+                HealthRating::Unknown => None,
+            },
+            DiskHistoryMetric::LifeRemaining => small(point.life_remaining_percent),
+            DiskHistoryMetric::ReallocatedSectors => number(point.reallocated_sectors),
+            DiskHistoryMetric::PendingSectors => number(point.pending_sectors),
+            DiskHistoryMetric::UncorrectableSectors => number(point.uncorrectable_sectors),
+            DiskHistoryMetric::CrcErrors => number(point.crc_errors),
+            DiskHistoryMetric::NvmePercentageUsed => small(point.nvme_percentage_used),
+            DiskHistoryMetric::NvmeAvailableSpare => small(point.nvme_available_spare),
+            DiskHistoryMetric::NvmeMediaErrors => number(point.nvme_media_errors),
+            DiskHistoryMetric::PowerOnHours => number(point.power_on_hours),
+        }
+    }
+
+    pub fn has_data(self, points: &[DiskHistoryPoint]) -> bool {
+        points.iter().any(|point| self.value(point).is_some())
+    }
+
+    /// Human-readable value with its unit.
+    pub fn format_value(self, value: f64) -> String {
+        match self {
+            DiskHistoryMetric::Health => match value.round() as i32 {
+                2 => "Good".to_string(),
+                1 => "Caution".to_string(),
+                0 => "Bad".to_string(),
+                _ => "Unknown".to_string(),
+            },
+            DiskHistoryMetric::Temperature => format!("{} °C", value.round() as i64),
+            DiskHistoryMetric::LifeRemaining | DiskHistoryMetric::NvmePercentageUsed | DiskHistoryMetric::NvmeAvailableSpare => {
+                format!("{}%", value.round() as i64)
+            }
+            DiskHistoryMetric::PowerOnHours => format!("{} h", value.round() as u64),
+            _ => format!("{}", value.round() as u64),
+        }
+    }
+}
+
+/// Summary of one metric over a drive's saved points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiskHistoryStats {
+    pub count: usize,
+    pub latest: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub average: Option<f64>,
+}
+
+pub fn metric_stats(points: &[DiskHistoryPoint], metric: DiskHistoryMetric) -> DiskHistoryStats {
+    let values: Vec<f64> = points
+        .iter()
+        .filter_map(|point| metric.value(point))
+        .collect();
+    if values.is_empty() {
+        return DiskHistoryStats::default();
+    }
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut sum = 0.0;
+    for value in &values {
+        min = min.min(*value);
+        max = max.max(*value);
+        sum += *value;
+    }
+    DiskHistoryStats {
+        count: values.len(),
+        latest: values.last().copied(),
+        min: Some(min),
+        max: Some(max),
+        average: Some(sum / values.len() as f64),
     }
 }
 
@@ -2077,6 +2988,90 @@ mod tests {
     }
 
     #[test]
+    fn records_history_points_and_caps_them() {
+        let mut disk = sample_disk();
+        let mut history = Vec::new();
+        for step in 1..=250u64 {
+            disk.temperature_c = Some(30 + (step % 5) as i32);
+            record_disk_snapshot(&mut history, &[disk.clone()], step);
+        }
+        let entry = history_for_disk(&history, disk.number).expect("history");
+        assert_eq!(entry.points.len(), MAX_DISK_HISTORY_POINTS);
+        assert_eq!(entry.points.first().map(|point| point.timestamp), Some(51));
+        assert_eq!(entry.points.last().map(|point| point.timestamp), Some(250));
+        let point = &entry.points[0];
+        assert_eq!(point.reallocated_sectors, Some(2));
+        assert_eq!(point.crc_errors, Some(7));
+        assert_eq!(point.health, HealthRating::Caution);
+        assert_eq!(point.temperature_c, Some(31));
+    }
+
+    #[test]
+    fn history_metrics_and_stats_are_honest_about_missing_data() {
+        let disk = sample_disk();
+        let point = history_point(1_797_780_645, &disk);
+        let points = vec![point.clone()];
+        let stats = metric_stats(&points, DiskHistoryMetric::Temperature);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.latest, Some(35.0));
+        assert_eq!(stats.min, Some(35.0));
+        assert_eq!(stats.max, Some(35.0));
+        assert_eq!(stats.average, Some(35.0));
+        assert_eq!(DiskHistoryMetric::Temperature.format_value(35.0), "35 °C");
+        assert_eq!(DiskHistoryMetric::Health.format_value(2.0), "Good");
+        assert_eq!(DiskHistoryMetric::Health.format_value(1.0), "Caution");
+        assert_eq!(DiskHistoryMetric::LifeRemaining.format_value(98.0), "98%");
+        assert_eq!(DiskHistoryMetric::PowerOnHours.format_value(1234.0), "1234 h");
+        assert!(DiskHistoryMetric::Temperature.has_data(&points));
+        assert!(!DiskHistoryMetric::NvmeMediaErrors.has_data(&points));
+        let empty = metric_stats(&points, DiskHistoryMetric::NvmeMediaErrors);
+        assert_eq!(empty, DiskHistoryStats::default());
+    }
+
+    #[test]
+    fn disk_history_json_round_trips_and_rejects_garbage() {
+        let disk = sample_disk();
+        let mut history = Vec::new();
+        record_disk_snapshot(&mut history, &[disk], 1_000);
+        let parsed = parse_disk_history(&encode_disk_history(&history)).expect("history");
+        assert_eq!(parsed, history);
+        assert_eq!(parse_disk_history("not json"), None);
+        assert_eq!(parse_disk_history("{}"), None);
+        assert_eq!(parse_disk_history(r#"{"drives":[]}"#), Some(Vec::new()));
+        let bad_values = r#"{"drives":[{"disk_number":0,"model":"X","points":[
+            {"timestamp":10,"health":"good","temperature_c":999,"nvme_percentage_used":300},
+            {"timestamp":10,"health":"caution","temperature_c":40},
+            {"timestamp":0,"health":"good"}
+        ]}]}"#;
+        let parsed = parse_disk_history(bad_values).expect("history");
+        assert_eq!(parsed[0].points.len(), 1);
+        assert_eq!(parsed[0].points[0].health, HealthRating::Caution);
+        assert_eq!(parsed[0].points[0].temperature_c, Some(40));
+        assert_eq!(parsed[0].points[0].nvme_percentage_used, None);
+    }
+
+    #[test]
+    fn disk_history_load_missing_is_empty_and_save_round_trips() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-disk-history-test-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = dir.join("Ferrite").join("disk-history.json");
+        assert_eq!(load_disk_history(&path), Ok(Vec::new()));
+        let mut history = Vec::new();
+        record_disk_snapshot(&mut history, &[sample_disk()], 42);
+        assert_eq!(save_disk_history(&path, &history), Ok(()));
+        assert_eq!(load_disk_history(&path), Ok(history));
+        std::fs::write(&path, "not json").expect("write corrupt history");
+        assert!(load_disk_history(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn builds_copyable_disk_report() {
         let disk = sample_disk();
         let text = disk_report_text(&disk);
@@ -2100,5 +3095,116 @@ mod tests {
         let all = all_disks_report_text(&[disk]);
         assert!(all.contains("Demo SSD 500GB"));
         assert_eq!(all_disks_report_text(&[]), "No drives were found.");
+    }
+
+    #[test]
+    fn normalizes_drive_letters() {
+        assert_eq!(normalize_drive_letter("c:"), Some("C:".to_string()));
+        assert_eq!(normalize_drive_letter(" D: "), Some("D:".to_string()));
+        assert_eq!(normalize_drive_letter("C"), None);
+        assert_eq!(normalize_drive_letter("C:\\"), None);
+        assert_eq!(normalize_drive_letter("CD:"), None);
+        assert_eq!(normalize_drive_letter("1:"), None);
+        assert_eq!(normalize_drive_letter(""), None);
+        assert_eq!(normalize_drive_letter("C: /C"), None);
+    }
+
+    #[test]
+    fn builds_fixed_defrag_arguments_per_action() {
+        assert_eq!(
+            defrag_args("c:", VolumeAction::Defragment),
+            Some(vec![
+                "C:".to_string(),
+                "/D".to_string(),
+                "/U".to_string(),
+                "/V".to_string()
+            ])
+        );
+        assert_eq!(
+            defrag_args("D:", VolumeAction::Trim),
+            Some(vec![
+                "D:".to_string(),
+                "/L".to_string(),
+                "/U".to_string(),
+                "/V".to_string()
+            ])
+        );
+        assert!(defrag_args("all", VolumeAction::Defragment).is_none());
+        assert!(defrag_args("/C", VolumeAction::Trim).is_none());
+        assert_eq!(
+            defrag_command_preview("c:", VolumeAction::Trim).as_deref(),
+            Some("defrag.exe C: /L /U /V")
+        );
+        assert_eq!(defrag_command_preview("bad", VolumeAction::Defragment), None);
+    }
+
+    #[test]
+    fn picks_maintenance_action_by_media_and_bus() {
+        let mut disk = sample_disk();
+        assert_eq!(volume_action(&disk), Some(VolumeAction::Trim));
+        disk.media = MediaKind::Hdd;
+        assert_eq!(volume_action(&disk), Some(VolumeAction::Defragment));
+        disk.media = MediaKind::Unknown;
+        assert_eq!(volume_action(&disk), None);
+        assert!(volume_action_hint(&disk).contains("SSD or an HDD"));
+        disk.media = MediaKind::Ssd;
+        disk.bus = "USB";
+        assert_eq!(volume_action(&disk), None);
+        assert!(volume_action_hint(&disk).contains("USB and SD"));
+        disk.bus = "SD";
+        assert_eq!(volume_action(&disk), None);
+    }
+
+    #[test]
+    fn summarizes_maintenance_outcomes() {
+        let ok = maintenance_outcome("c:", VolumeAction::Defragment, false, Some(0));
+        assert!(ok.success);
+        assert!(!ok.cancelled);
+        assert_eq!(ok.letter, "C:");
+        assert_eq!(ok.summary, "Defragmentation finished on C:.");
+
+        let trimmed = maintenance_outcome("C:", VolumeAction::Trim, false, Some(0));
+        assert!(trimmed.success);
+        assert_eq!(trimmed.summary, "TRIM finished on C:.");
+
+        let stopped = maintenance_outcome("C:", VolumeAction::Trim, true, None);
+        assert!(!stopped.success);
+        assert!(stopped.cancelled);
+        assert_eq!(stopped.summary, "TRIM of C: was stopped.");
+
+        let failed = maintenance_outcome("C:", VolumeAction::Defragment, false, Some(7));
+        assert!(!failed.success);
+        assert!(failed.summary.contains("code 7"));
+
+        let no_code = maintenance_outcome("C:", VolumeAction::Defragment, false, None);
+        assert!(!no_code.success);
+        assert!(no_code.summary.contains("without an exit code"));
+    }
+
+    #[test]
+    fn maps_media_kind_from_bus_and_seek_penalty() {
+        assert_eq!(media_kind(BUS_NVME, Some(true)), MediaKind::Ssd);
+        assert_eq!(media_kind(11, Some(true)), MediaKind::Hdd);
+        assert_eq!(media_kind(11, Some(false)), MediaKind::Ssd);
+        assert_eq!(media_kind(11, None), MediaKind::Unknown);
+    }
+
+    #[test]
+    fn allows_actions_only_for_matching_media_and_internal_buses() {
+        assert!(action_allowed("SATA", MediaKind::Hdd, VolumeAction::Defragment));
+        assert!(action_allowed("NVMe", MediaKind::Ssd, VolumeAction::Trim));
+        assert!(!action_allowed("SATA", MediaKind::Hdd, VolumeAction::Trim));
+        assert!(!action_allowed("SATA", MediaKind::Ssd, VolumeAction::Defragment));
+        assert!(!action_allowed("SATA", MediaKind::Unknown, VolumeAction::Defragment));
+        assert!(!action_allowed("USB", MediaKind::Hdd, VolumeAction::Defragment));
+        assert!(!action_allowed("SD", MediaKind::Ssd, VolumeAction::Trim));
+    }
+
+    #[test]
+    fn trim_setting_defaults_to_allowed_and_requires_zero() {
+        assert!(trim_allowed(None));
+        assert!(trim_allowed(Some(0)));
+        assert!(!trim_allowed(Some(1)));
+        assert!(!trim_allowed(Some(2)));
     }
 }

@@ -3,16 +3,23 @@
 //! The page inspects Microsoft Defender, Windows Firewall, Remote Desktop,
 //! SMBv1, User Account Control, Secure Boot, Windows Update, and BitLocker.
 //! Every check only reads local state. It never changes a setting and never
-//! uses the network. Pure parsing and evaluation stay host-tested; registry
-//! and PowerShell collection are Windows-only.
+//! uses the network. The only action that changes system activity is the
+//! explicit **Run quick scan** button, which asks Microsoft Defender to scan
+//! when the user clicks it. Pure parsing and evaluation stay host-tested;
+//! registry and PowerShell collection are Windows-only.
 
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefenderStatus {
     pub antivirus_enabled: Option<bool>,
     pub realtime_enabled: Option<bool>,
     pub tamper_protected: Option<bool>,
+    /// Age of the antivirus definitions in days, as reported by Windows.
+    pub antivirus_signature_age: Option<u32>,
+    /// Unix time (UTC) when the definitions were last updated.
+    pub antivirus_signature_last_updated: Option<u64>,
+    pub antivirus_signature_version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,19 +134,49 @@ fn json_named_u32(value: &Value, names: &[(&str, u32)]) -> Option<u32> {
         .map(|(_, number)| *number)
 }
 
+fn parse_utc_value(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(text) => crate::util::parse_iso_utc_secs(text),
+        Value::Number(number) => {
+            let raw = number.as_u64()?;
+            if raw > 10_000_000_000 {
+                Some(raw / 1_000)
+            } else {
+                Some(raw)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parse the JSON printed by `Get-MpComputerStatus`.
 pub fn parse_defender_status(json: &str) -> Option<DefenderStatus> {
     let value = first_object(json)?;
     let object = value.as_object()?;
     let flag = |name: &str| object.get(name).and_then(Value::as_bool);
+    let signature_version = object
+        .get("AntivirusSignatureVersion")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().chars().take(64).collect::<String>())
+        .filter(|text| !text.is_empty());
     let status = DefenderStatus {
         antivirus_enabled: flag("AntivirusEnabled"),
         realtime_enabled: flag("RealTimeProtectionEnabled"),
         tamper_protected: flag("IsTamperProtected"),
+        antivirus_signature_age: object
+            .get("AntivirusSignatureAge")
+            .and_then(json_number),
+        antivirus_signature_last_updated: object
+            .get("AntivirusSignatureLastUpdated")
+            .and_then(parse_utc_value),
+        antivirus_signature_version: signature_version,
     };
     if status.antivirus_enabled.is_none()
         && status.realtime_enabled.is_none()
         && status.tamper_protected.is_none()
+        && status.antivirus_signature_age.is_none()
+        && status.antivirus_signature_last_updated.is_none()
+        && status.antivirus_signature_version.is_none()
     {
         None
     } else {
@@ -337,11 +374,87 @@ fn bitlocker_check(reading: BitLockerReading) -> SecurityCheck {
     }
 }
 
+fn defender_definitions_check(defender: Option<&DefenderStatus>) -> SecurityCheck {
+    let category = SecurityCategory::Antivirus;
+    let title = "Defender definitions";
+    let Some(status) = defender else {
+        return make_check(
+            category,
+            title,
+            "Not available",
+            CheckState::Unknown,
+            "Could not read Microsoft Defender definition age. Another antivirus app may manage this PC.",
+        );
+    };
+    let details = |age: Option<u32>| {
+        let mut parts = Vec::new();
+        if let Some(age) = age {
+            parts.push(format!(
+                "Definition age: {age} {}.",
+                if age == 1 { "day" } else { "days" }
+            ));
+        }
+        if let Some(updated) = status.antivirus_signature_last_updated {
+            parts.push(format!(
+                "Last updated {}.",
+                crate::util::display_timestamp_for_secs(updated)
+            ));
+        }
+        if let Some(version) = &status.antivirus_signature_version {
+            parts.push(format!("Version {version}."));
+        }
+        parts.join(" ")
+    };
+    match status.antivirus_signature_age {
+        Some(age) if age <= 3 => make_check(
+            category,
+            title,
+            "Up to date",
+            CheckState::Good,
+            format!("{} Defender definitions are current.", details(Some(age))),
+        ),
+        Some(age) if age <= 7 => make_check(
+            category,
+            title,
+            "Update recommended",
+            CheckState::Attention,
+            format!(
+                "{} Definitions are a few days old. Update them in Windows Security or Windows Update.",
+                details(Some(age))
+            ),
+        ),
+        Some(age) => make_check(
+            category,
+            title,
+            "Out of date",
+            CheckState::Attention,
+            format!(
+                "{} Definitions are more than a week old. Update them in Windows Security or Windows Update.",
+                details(Some(age))
+            ),
+        ),
+        None => {
+            let detail = details(None);
+            make_check(
+                category,
+                title,
+                "Age not reported",
+                CheckState::Unknown,
+                if detail.is_empty() {
+                    "Windows did not report Microsoft Defender definition age or version.".to_string()
+                } else {
+                    format!("Windows did not report the definition age. {detail}")
+                },
+            )
+        }
+    }
+}
+
 /// Turn a raw snapshot into the ordered list of checks shown on the page.
 pub fn evaluate(snapshot: &SecuritySnapshot) -> Vec<SecurityCheck> {
-    let mut checks = Vec::with_capacity(12);
+    let mut checks = Vec::with_capacity(13);
 
-    let defender = snapshot.defender;
+    let defender = snapshot.defender.as_ref();
     checks.push(defender_check(
         "Microsoft Defender antivirus",
         defender.and_then(|status| status.antivirus_enabled),
@@ -363,6 +476,7 @@ pub fn evaluate(snapshot: &SecuritySnapshot) -> Vec<SecurityCheck> {
         "Tamper protection is off. Malware or other apps could change Defender settings.",
         "Could not read tamper protection status. Another antivirus app may manage this PC, or the Defender service is off.",
     ));
+    checks.push(defender_definitions_check(defender));
 
     checks.push(firewall_check(
         "Domain",
@@ -645,13 +759,140 @@ pub fn report_text(checks: &[SecurityCheck]) -> String {
         text.push('\n');
     }
     text.push_str(
-        "Read-only checks of selected local Windows settings. Ferrite does not change these settings. This is not a full security audit.\n",
+        "Read-only checks of selected local Windows settings. Ferrite does not change these settings. A quick scan runs only when you click Run quick scan. This is not a full security audit.\n",
     );
     text
 }
 
 #[cfg(windows)]
-const DEFENDER_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected | ConvertTo-Json -Compress } catch { exit 1 }";
+const DEFENDER_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureAge, AntivirusSignatureLastUpdated, AntivirusSignatureVersion | ConvertTo-Json -Compress } catch { exit 1 }";
+
+/// Outcome of an explicit Microsoft Defender quick scan started by the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickScanOutcome {
+    Completed,
+    /// The user stopped waiting. PowerShell was closed; Defender may finish
+    /// the scan in the background.
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+/// Turn a raw Defender quick scan failure into a useful hint while keeping
+/// the original message.
+pub fn describe_quick_scan_failure(detail: &str) -> String {
+    let detail = crate::util::clean_inline(detail);
+    let detail = crate::util::truncate_chars(&detail, 300);
+    let lower = detail.to_lowercase();
+    let hint = if lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("0x80070005")
+        || lower.contains("permission")
+        || lower.contains("privilege")
+        || lower.contains("administrator")
+    {
+        "Run Ferrite as administrator, then try the quick scan again."
+    } else if lower.contains("not recognized")
+        || lower.contains("not found")
+        || lower.contains("0x800704c6")
+        || lower.contains("service")
+        || lower.contains("antimalware")
+    {
+        "Microsoft Defender may be turned off, replaced by another antivirus app, or its service is not running."
+    } else {
+        "You can also start a quick scan from Windows Security."
+    };
+    if detail.is_empty() {
+        format!("Microsoft Defender did not finish the quick scan. {hint}")
+    } else {
+        format!("Microsoft Defender did not finish the quick scan: {detail} {hint}")
+    }
+}
+
+#[cfg(windows)]
+const QUICK_SCAN_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Start-MpScan -ScanType QuickScan; exit 0 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }";
+
+#[cfg(windows)]
+pub const QUICK_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Ask Microsoft Defender to run a quick scan. This needs Administrator rights
+/// and returns only when `Start-MpScan` finishes. If `cancel` is set, the
+/// PowerShell process is ended and `Cancelled` is returned; Defender may still
+/// finish the scan in the background.
+#[cfg(windows)]
+pub fn run_quick_scan(cancel: &std::sync::atomic::AtomicBool) -> QuickScanOutcome {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let program = crate::winutil::system32_dir()
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !program.is_file() {
+        return QuickScanOutcome::Failed("Windows PowerShell was not found.".to_string());
+    }
+    let mut child = match Command::new(program)
+        .args(["-NoProfile", "-NonInteractive", "-Command", QUICK_SCAN_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return QuickScanOutcome::Failed(format!("Could not start Windows PowerShell: {error}"))
+        }
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return QuickScanOutcome::Failed("Could not read the quick scan output.".to_string());
+    };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + QUICK_SCAN_TIMEOUT;
+    let outcome = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break QuickScanOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                let message = String::from_utf8_lossy(&bytes)
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .to_string();
+                break if status.success() {
+                    QuickScanOutcome::Completed
+                } else {
+                    QuickScanOutcome::Failed(describe_quick_scan_failure(&message))
+                };
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break QuickScanOutcome::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break QuickScanOutcome::Failed(describe_quick_scan_failure(&error.to_string()));
+            }
+        }
+    };
+    outcome
+}
 
 #[cfg(windows)]
 const BITLOCKER_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; try { Get-BitLockerVolume -MountPoint $env:SystemDrive | Select-Object ProtectionStatus, VolumeStatus, EncryptionPercentage | ConvertTo-Json -Compress } catch { exit 1 }";
@@ -826,6 +1067,9 @@ mod tests {
                 antivirus_enabled: Some(true),
                 realtime_enabled: Some(true),
                 tamper_protected: Some(true),
+                antivirus_signature_age: Some(0),
+                antivirus_signature_last_updated: Some(1_797_780_645),
+                antivirus_signature_version: Some("1.437.123.0".to_string()),
             }),
             firewall_domain: Some(true),
             firewall_private: Some(true),
@@ -852,6 +1096,18 @@ mod tests {
         assert_eq!(status.antivirus_enabled, Some(true));
         assert_eq!(status.realtime_enabled, Some(true));
         assert_eq!(status.tamper_protected, Some(true));
+
+        let signatures = r#"{"AntivirusSignatureAge":2,"AntivirusSignatureLastUpdated":"/Date(1797780645000)/","AntivirusSignatureVersion":" 1.437.123.0 "}"#;
+        let status = parse_defender_status(signatures).expect("signature status");
+        assert_eq!(status.antivirus_signature_age, Some(2));
+        assert_eq!(status.antivirus_signature_last_updated, Some(1_797_780_645));
+        assert_eq!(status.antivirus_signature_version.as_deref(), Some("1.437.123.0"));
+        assert_eq!(status.antivirus_enabled, None);
+        let iso = r#"{"AntivirusSignatureLastUpdated":"2026-12-20T15:30:45.0000000Z"}"#;
+        assert_eq!(
+            parse_defender_status(iso).and_then(|status| status.antivirus_signature_last_updated),
+            Some(1_797_780_645)
+        );
 
         let array = r#"[{"AntivirusEnabled":false,"RealTimeProtectionEnabled":false}]"#;
         let status = parse_defender_status(array).expect("status");
@@ -887,9 +1143,17 @@ mod tests {
     #[test]
     fn healthy_snapshot_marks_all_checks_good() {
         let checks = evaluate(&healthy_snapshot());
-        assert_eq!(checks.len(), 12);
+        assert_eq!(checks.len(), 13);
         let (good, attention, unknown) = counts(&checks);
-        assert_eq!((good, attention, unknown), (12, 0, 0));
+        assert_eq!((good, attention, unknown), (13, 0, 0));
+        let definitions = checks
+            .iter()
+            .find(|check| check.title == "Defender definitions")
+            .expect("definitions check");
+        assert_eq!(definitions.value, "Up to date");
+        assert!(definitions.detail.contains("0 days"));
+        assert!(definitions.detail.contains("2026-12-20 15:30:45 UTC"));
+        assert!(definitions.detail.contains("1.437.123.0"));
         assert!(checks
             .iter()
             .all(|check| check.state == CheckState::Good && !check.detail.is_empty()));
@@ -905,6 +1169,9 @@ mod tests {
             antivirus_enabled: Some(false),
             realtime_enabled: Some(false),
             tamper_protected: Some(false),
+            antivirus_signature_age: Some(0),
+            antivirus_signature_last_updated: Some(1_797_780_645),
+            antivirus_signature_version: Some("1.437.123.0".to_string()),
         });
         snapshot.firewall_public = Some(false);
         snapshot.remote_desktop_deny = Some(0);
@@ -919,7 +1186,7 @@ mod tests {
         });
         let checks = evaluate(&snapshot);
         let (good, attention, unknown) = counts(&checks);
-        assert_eq!((good, attention, unknown), (2, 10, 0));
+        assert_eq!((good, attention, unknown), (3, 10, 0));
         let find = |title: &str| checks
             .iter()
             .find(|check| check.title == title)
@@ -955,7 +1222,7 @@ mod tests {
         };
         let checks = evaluate(&snapshot);
         let (good, attention, unknown) = counts(&checks);
-        assert_eq!((good, attention, unknown), (0, 0, 12));
+        assert_eq!((good, attention, unknown), (0, 0, 13));
         let smb = checks
             .iter()
             .find(|check| check.title == "SMBv1")
@@ -1056,10 +1323,59 @@ mod tests {
     }
 
     #[test]
+    fn defender_definitions_age_sets_state() {
+        let mut snapshot = healthy_snapshot();
+        let set_age = |snapshot: &mut SecuritySnapshot, age: Option<u32>| {
+            snapshot.defender.as_mut().expect("defender").antivirus_signature_age = age;
+        };
+        set_age(&mut snapshot, Some(5));
+        let check = evaluate(&snapshot)
+            .into_iter()
+            .find(|check| check.title == "Defender definitions")
+            .expect("check");
+        assert_eq!(check.value, "Update recommended");
+        assert_eq!(check.state, CheckState::Attention);
+        set_age(&mut snapshot, Some(10));
+        let check = evaluate(&snapshot)
+            .into_iter()
+            .find(|check| check.title == "Defender definitions")
+            .expect("check");
+        assert_eq!(check.value, "Out of date");
+        assert_eq!(check.state, CheckState::Attention);
+        set_age(&mut snapshot, None);
+        snapshot.defender.as_mut().expect("defender").antivirus_signature_last_updated = None;
+        snapshot.defender.as_mut().expect("defender").antivirus_signature_version = None;
+        let check = evaluate(&snapshot)
+            .into_iter()
+            .find(|check| check.title == "Defender definitions")
+            .expect("check");
+        assert_eq!(check.value, "Age not reported");
+        assert_eq!(check.state, CheckState::Unknown);
+        snapshot.defender = None;
+        let check = evaluate(&snapshot)
+            .into_iter()
+            .find(|check| check.title == "Defender definitions")
+            .expect("check");
+        assert_eq!(check.state, CheckState::Unknown);
+    }
+
+    #[test]
+    fn quick_scan_failures_get_actionable_hints() {
+        let denied = describe_quick_scan_failure("Access is denied. (0x80070005)");
+        assert!(denied.contains("Access is denied"));
+        assert!(denied.contains("Run Ferrite as administrator"));
+        let missing = describe_quick_scan_failure("Start-MpScan : The term 'Start-MpScan' is not recognized");
+        assert!(missing.contains("another antivirus app"));
+        let other = describe_quick_scan_failure("");
+        assert!(other.contains("did not finish"));
+        assert!(other.contains("Windows Security"));
+    }
+
+    #[test]
     fn report_lists_every_check_and_categories() {
         let checks = evaluate(&healthy_snapshot());
         let report = report_text(&checks);
-        assert!(report.starts_with("Ferrite security checks\n12 checks: 12 good, 0 need attention, 0 unknown"));
+        assert!(report.starts_with("Ferrite security checks\n13 checks: 13 good, 0 need attention, 0 unknown"));
         for category in SecurityCategory::ALL {
             assert!(report.contains(category.label()));
         }

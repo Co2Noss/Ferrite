@@ -19,6 +19,7 @@ pub mod netusage;
 pub mod nic;
 pub mod privacy;
 pub mod processes;
+pub mod profile;
 #[cfg(windows)]
 pub mod ram;
 #[cfg(windows)]
@@ -29,7 +30,6 @@ pub mod uninstaller;
 pub mod util;
 pub mod savings;
 pub mod security;
-pub mod speedtest;
 pub mod virustotal;
 #[cfg(windows)]
 pub mod ui;

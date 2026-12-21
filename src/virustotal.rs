@@ -77,6 +77,30 @@ pub fn stops_run(status: VirusTotalStatus) -> bool {
     )
 }
 
+/// One engine that marked the file as malicious or suspicious.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EngineVerdict {
+    Suspicious,
+    Malicious,
+}
+
+impl EngineVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineVerdict::Malicious => "Malicious",
+            EngineVerdict::Suspicious => "Suspicious",
+        }
+    }
+}
+
+/// A single flagging engine and the finding label VirusTotal returned for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineFinding {
+    pub engine: String,
+    pub verdict: EngineVerdict,
+    pub result: String,
+}
+
 /// Parsed lookup result shown in the process details panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirusTotalReport {
@@ -87,6 +111,10 @@ pub struct VirusTotalReport {
     pub undetected: u32,
     pub harmless: u32,
     pub timeout: u32,
+    pub confirmed_timeout: u32,
+    pub failure: u32,
+    pub type_unsupported: u32,
+    pub flagged_engines: Vec<EngineFinding>,
     pub message: String,
     pub report_url: String,
 }
@@ -103,6 +131,10 @@ impl VirusTotalReport {
             undetected: 0,
             harmless: 0,
             timeout: 0,
+            confirmed_timeout: 0,
+            failure: 0,
+            type_unsupported: 0,
+            flagged_engines: Vec::new(),
             message: message.into(),
         }
     }
@@ -113,6 +145,15 @@ impl VirusTotalReport {
             .saturating_add(self.suspicious)
             .saturating_add(self.undetected)
             .saturating_add(self.harmless)
+    }
+
+    /// Every engine report in the VirusTotal stats, including engines with no verdict.
+    pub fn reported_total(&self) -> u32 {
+        self.engines_total()
+            .saturating_add(self.timeout)
+            .saturating_add(self.confirmed_timeout)
+            .saturating_add(self.failure)
+            .saturating_add(self.type_unsupported)
     }
 
     /// Engines that flagged the file (malicious + suspicious).
@@ -136,6 +177,58 @@ fn json_u32(value: Option<&Value>) -> u32 {
         .and_then(Value::as_u64)
         .map(|n| n.min(u32::MAX as u64) as u32)
         .unwrap_or(0)
+}
+
+/// Read the engines that flagged the file from `last_analysis_results`.
+///
+/// Engine names and finding labels are untrusted text. They are trimmed and
+/// length-capped, and malformed entries are skipped without failing the report.
+pub fn parse_engine_findings(root: &Value) -> Vec<EngineFinding> {
+    let Some(results) = root
+        .get("data")
+        .and_then(|data| data.get("attributes"))
+        .and_then(|attributes| attributes.get("last_analysis_results"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for (engine, entry) in results {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        let verdict = match entry
+            .get("category")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("malicious") => EngineVerdict::Malicious,
+            Some("suspicious") => EngineVerdict::Suspicious,
+            _ => continue,
+        };
+        let engine = engine.trim();
+        if engine.is_empty() {
+            continue;
+        }
+        let result = entry
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        findings.push(EngineFinding {
+            engine: engine.chars().take(80).collect(),
+            verdict,
+            result: result.chars().take(160).collect(),
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.verdict
+            .cmp(&a.verdict)
+            .then_with(|| a.engine.to_ascii_lowercase().cmp(&b.engine.to_ascii_lowercase()))
+    });
+    findings.truncate(64);
+    findings
 }
 
 /// Turn a raw VirusTotal HTTP status and response body into a report.
@@ -175,6 +268,10 @@ pub fn interpret_response(http_status: u16, body: &str, sha256: &str) -> VirusTo
             report.undetected = json_u32(stats.get("undetected"));
             report.harmless = json_u32(stats.get("harmless"));
             report.timeout = json_u32(stats.get("timeout"));
+            report.confirmed_timeout = json_u32(stats.get("confirmed-timeout"));
+            report.failure = json_u32(stats.get("failure"));
+            report.type_unsupported = json_u32(stats.get("type-unsupported"));
+            report.flagged_engines = parse_engine_findings(&root);
 
             if report.engines_total() == 0 {
                 report.status = VirusTotalStatus::InvalidResponse;
@@ -455,6 +552,54 @@ mod tests {
         ] {
             assert!(!stops_run(status), "{status:?} should not stop a run");
         }
+    }
+
+    #[test]
+    fn parses_flagged_engines_and_finding_labels() {
+        let body = r#"{
+            "data": {
+                "attributes": {
+                    "last_analysis_stats": {
+                        "malicious": 1, "suspicious": 1, "undetected": 68,
+                        "harmless": 0, "timeout": 0, "confirmed-timeout": 0,
+                        "failure": 0, "type-unsupported": 4
+                    },
+                    "last_analysis_results": {
+                        "Trapmine": {"category": "malicious", "result": "Malicious.moderate.ml.score"},
+                        "Alpha": {"category": "suspicious", "result": "Suspicious heuristic"},
+                        "CleanEngine": {"category": "undetected", "result": null},
+                        "Broken": "not an object",
+                        "": {"category": "malicious", "result": "ignored"},
+                        "LongLabel": {"category": "malicious", "result": ""}
+                    }
+                }
+            }
+        }"#;
+        let report = interpret_response(200, body, HASH);
+        assert_eq!(report.status, VirusTotalStatus::Flagged);
+        assert_eq!(report.reported_total(), 74);
+        assert_eq!(report.engines_total(), 70);
+        assert_eq!(report.type_unsupported, 4);
+        assert_eq!(report.flagged_engines.len(), 3);
+        assert_eq!(report.flagged_engines[0].engine, "LongLabel");
+        assert_eq!(report.flagged_engines[0].verdict, EngineVerdict::Malicious);
+        assert_eq!(report.flagged_engines[0].result, "");
+        assert_eq!(report.flagged_engines[1].engine, "Trapmine");
+        assert_eq!(report.flagged_engines[1].result, "Malicious.moderate.ml.score");
+        assert_eq!(report.flagged_engines[2].engine, "Alpha");
+        assert_eq!(report.flagged_engines[2].verdict, EngineVerdict::Suspicious);
+        assert_eq!(report.flagged_engines[2].verdict.label(), "Suspicious");
+    }
+
+    #[test]
+    fn missing_engine_results_still_give_a_valid_report() {
+        let body = r#"{"data":{"attributes":{"last_analysis_results": [],
+            "last_analysis_stats":{"malicious": 1, "suspicious": 0, "undetected": 2}
+        }}}"#;
+        let report = interpret_response(200, body, HASH);
+        assert_eq!(report.status, VirusTotalStatus::Flagged);
+        assert_eq!(report.detections(), 1);
+        assert!(report.flagged_engines.is_empty());
     }
 
     #[test]

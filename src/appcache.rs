@@ -20,18 +20,30 @@ pub enum AppCache {
     EdgeCache,
     ChromeCache,
     NvidiaShaderCache,
+    BraveCache,
+    VivaldiCache,
+    OperaCache,
+    EpicCache,
+    UbisoftCache,
+    BattleNetCache,
     DownloadedInstallations,
     UserPackageCache,
     MachinePackageCache,
 }
 
 impl AppCache {
-    pub const ALL: [AppCache; 8] = [
+    pub const ALL: [AppCache; 14] = [
         AppCache::InetCache,
         AppCache::CrashDumps,
         AppCache::EdgeCache,
         AppCache::ChromeCache,
         AppCache::NvidiaShaderCache,
+        AppCache::BraveCache,
+        AppCache::VivaldiCache,
+        AppCache::OperaCache,
+        AppCache::EpicCache,
+        AppCache::UbisoftCache,
+        AppCache::BattleNetCache,
         AppCache::DownloadedInstallations,
         AppCache::UserPackageCache,
         AppCache::MachinePackageCache,
@@ -44,6 +56,12 @@ impl AppCache {
             AppCache::EdgeCache => "edge-cache",
             AppCache::ChromeCache => "chrome-cache",
             AppCache::NvidiaShaderCache => "nvidia-shader-cache",
+            AppCache::BraveCache => "brave-cache",
+            AppCache::VivaldiCache => "vivaldi-cache",
+            AppCache::OperaCache => "opera-cache",
+            AppCache::EpicCache => "epic-cache",
+            AppCache::UbisoftCache => "ubisoft-cache",
+            AppCache::BattleNetCache => "battlenet-cache",
             AppCache::DownloadedInstallations => "downloaded-installations",
             AppCache::UserPackageCache => "user-package-cache",
             AppCache::MachinePackageCache => "machine-package-cache",
@@ -57,6 +75,12 @@ impl AppCache {
             AppCache::EdgeCache => "Microsoft Edge cache",
             AppCache::ChromeCache => "Google Chrome cache",
             AppCache::NvidiaShaderCache => "NVIDIA shader cache",
+            AppCache::BraveCache => "Brave cache",
+            AppCache::VivaldiCache => "Vivaldi cache",
+            AppCache::OperaCache => "Opera cache",
+            AppCache::EpicCache => "Epic Games Launcher cache",
+            AppCache::UbisoftCache => "Ubisoft Connect cache",
+            AppCache::BattleNetCache => "Battle.net cache",
             AppCache::DownloadedInstallations => "Downloaded installers (ClickOnce)",
             AppCache::UserPackageCache => "Per-user installer package cache",
             AppCache::MachinePackageCache => "Machine installer package cache",
@@ -70,6 +94,12 @@ impl AppCache {
             AppCache::EdgeCache => "Compiled web cache. Open web pages may load more slowly once.",
             AppCache::ChromeCache => "Compiled web cache. Open web pages may load more slowly once.",
             AppCache::NvidiaShaderCache => "NVIDIA DirectX shader cache. Games rebuild shaders at the next launch.",
+            AppCache::BraveCache => "Compiled web cache. Open web pages may load more slowly once.",
+            AppCache::VivaldiCache => "Compiled web cache. Open web pages may load more slowly once.",
+            AppCache::OperaCache => "Compiled web cache. Open web pages may load more slowly once.",
+            AppCache::EpicCache => "Launcher web cache. Epic Games Launcher downloads it again when needed.",
+            AppCache::UbisoftCache => "Launcher cache. Ubisoft Connect rebuilds it at the next start.",
+            AppCache::BattleNetCache => "Launcher cache. Battle.net rebuilds it at the next start.",
             AppCache::DownloadedInstallations => "Saved installer packages from ClickOnce apps. Repair or update may need to download them again.",
             AppCache::UserPackageCache => "Installer packages kept for app repair and updates. Keep unless you need the space.",
             AppCache::MachinePackageCache => "All-users installer packages kept for app repair and updates. Keep unless you need the space.",
@@ -94,6 +124,15 @@ impl AppCache {
                 &["Google", "Chrome", "User Data", "Default", "Cache"],
             ),
             AppCache::NvidiaShaderCache => ("local", &["NVIDIA", "DXCache"]),
+            AppCache::BraveCache => (
+                "local",
+                &["BraveSoftware", "Brave-Browser", "User Data", "Default", "Cache"],
+            ),
+            AppCache::VivaldiCache => ("local", &["Vivaldi", "User Data", "Default", "Cache"]),
+            AppCache::OperaCache => ("local", &["Opera Software", "Opera Stable", "Cache"]),
+            AppCache::EpicCache => ("local", &["EpicGamesLauncher", "Saved", "webcache"]),
+            AppCache::UbisoftCache => ("local", &["Ubisoft Game Launcher", "cache"]),
+            AppCache::BattleNetCache => ("local", &["Battle.net", "Cache"]),
             AppCache::DownloadedInstallations => ("local", &["Downloaded Installations"]),
             AppCache::UserPackageCache => ("local", &["Package Cache"]),
             AppCache::MachinePackageCache => ("programdata", &["Package Cache"]),
@@ -320,6 +359,20 @@ mod tests {
             assert!(!cache.name().is_empty());
             assert!(!cache.note().is_empty());
         }
+        for id in [
+            "brave-cache",
+            "vivaldi-cache",
+            "opera-cache",
+            "epic-cache",
+            "ubisoft-cache",
+            "battlenet-cache",
+        ] {
+            assert!(ids.contains(id), "missing cache {id}");
+        }
+        assert_eq!(AppCache::ALL.len(), 14);
+        assert!(AppCache::ALL
+            .iter()
+            .all(|cache| !cache.requires_admin() || *cache == AppCache::MachinePackageCache));
     }
 
     #[cfg(windows)]

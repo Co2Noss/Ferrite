@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,16 +25,16 @@ use crate::netusage;
 use crate::nic;
 use crate::privacy::{self, PrivacyApp, PrivacyCategory};
 use crate::processes::{self, HashEvent, HashState, ProcessInfo, ResourceUsage};
+use crate::profile;
 use crate::ram::{self, MemoryStatus};
 use crate::savings;
 use crate::secrets;
 use crate::security;
-use crate::speedtest;
 use crate::startup::{self, StartupEntry};
 use crate::uninstaller::{self, InstalledApp};
 use crate::util::{
     display_timestamp_for_secs, file_timestamp_now, format_bytes, format_duration_short,
-    format_elapsed, truncate_chars,
+    format_elapsed, now_unix_secs, short_timestamp, truncate_chars,
 };
 use crate::virustotal::{self, VirusTotalReport, VirusTotalStatus};
 use crate::winutil;
@@ -679,7 +679,7 @@ impl Section {
             Section::Uninstaller => "Look through installed apps and start their official uninstallers.",
             Section::Startup => "See what starts with Windows and switch entries on or off.",
             Section::Ram => "Trim cached RAM when you click, or let the booster do it when free memory runs low.",
-            Section::Network => "Check adapters, run a speed test, and change TCP settings.",
+            Section::Network => "Check adapters and change TCP settings.",
         }
     }
 
@@ -821,6 +821,9 @@ struct CleanerRow {
 
 struct CleanerState {
     rows: Vec<CleanerRow>,
+    /// Saved checkbox preferences, including administrator-only picks that are
+    /// locked while Ferrite runs as a standard user.
+    preferred: HashSet<String>,
     scanning: bool,
     cleaning: bool,
     rx: Option<Receiver<CleanerEvent>>,
@@ -837,8 +840,9 @@ impl CleanerState {
                 selected: match category {
                     CleanCategory::UserTemp => true,
                     CleanCategory::WindowsTemp => is_admin,
-                    CleanCategory::ShaderCache => true,
-                    CleanCategory::WindowsUpdateCache | CleanCategory::Prefetch => false,
+                    CleanCategory::WindowsUpdateCache
+                    | CleanCategory::Prefetch
+                    | CleanCategory::ShaderCache => false,
                 },
                 scan: None,
                 scanning: false,
@@ -848,12 +852,33 @@ impl CleanerState {
             .collect();
         Self {
             rows,
+            preferred: ["user-temp", "windows-temp"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             scanning: false,
             cleaning: false,
             rx: None,
             confirm_open: false,
             notice: None,
         }
+    }
+
+    /// Apply saved Cleaner picks. Admin-only picks stay in `preferred` even
+    /// while the matching checkbox is locked for a standard user.
+    fn apply_picks(&mut self, ids: &[String], is_admin: bool) {
+        self.preferred = ids.iter().cloned().collect();
+        for row in &mut self.rows {
+            let unlocked = is_admin || !row.category.requires_admin();
+            row.selected = unlocked && self.preferred.contains(row.category.id());
+        }
+    }
+
+    fn preferred_categories(&self) -> Vec<CleanCategory> {
+        CleanCategory::ALL
+            .into_iter()
+            .filter(|category| self.preferred.contains(category.id()))
+            .collect()
     }
 
     fn busy(&self) -> bool {
@@ -930,6 +955,12 @@ enum ProcessSortKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessView {
+    Apps,
+    Tree,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcessConfirmKind {
     EndTask,
     Restart,
@@ -952,8 +983,10 @@ enum ProcessRowAction {
     CopyHash,
 }
 
-/// One row of the process table: all processes that share an executable path
-/// (or a name for protected processes whose path is hidden).
+/// One row of the process table. In Apps view it holds all processes that
+/// share an executable path. In Tree view it holds one process, with its
+/// indentation depth and direct child count.
+#[derive(Clone)]
 struct ProcessGroup {
     key: String,
     name: String,
@@ -965,6 +998,10 @@ struct ProcessGroup {
     disk_bytes_per_sec: Option<f64>,
     network_bytes_per_sec: Option<f64>,
     vt_rank: Option<u8>,
+    depth: usize,
+    child_count: usize,
+    pid: Option<u32>,
+    parent_pid: Option<u32>,
 }
 
 type HashCache = Arc<Mutex<HashMap<String, Result<String, String>>>>;
@@ -978,6 +1015,8 @@ struct ProcessState {
     selected_key: Option<String>,
     sort_key: ProcessSortKey,
     sort_desc: bool,
+    view: ProcessView,
+    collapsed: HashSet<u32>,
     key: Option<String>,
     key_error: Option<String>,
     key_input: String,
@@ -1114,6 +1153,10 @@ fn process_group_key(process: &ProcessInfo) -> String {
     }
 }
 
+fn process_key_pid(key: &str) -> Option<u32> {
+    key.strip_prefix("pid:")?.parse::<u32>().ok()
+}
+
 fn process_group_name(process: &ProcessInfo) -> String {
     match &process.path {
         Some(path) => path
@@ -1149,6 +1192,10 @@ fn build_process_groups(state: &ProcessState, query: &str) -> Vec<ProcessGroup> 
                     disk_bytes_per_sec: None,
                     network_bytes_per_sec: None,
                     vt_rank: None,
+                    depth: 0,
+                    child_count: 0,
+                    pid: None,
+                    parent_pid: None,
                 });
                 position
             }
@@ -1227,6 +1274,71 @@ fn sort_process_groups(groups: &mut [ProcessGroup], state: &ProcessState) {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.key.cmp(&b.key))
     });
+}
+
+/// Build one table row per process, ordered as a parent-before-child tree.
+/// Siblings follow the active table sort. Collapsed rows hide descendants.
+fn build_process_tree_groups(state: &ProcessState, query: &str) -> Vec<ProcessGroup> {
+    let matching: Vec<ProcessInfo> = state
+        .processes
+        .iter()
+        .filter(|process| process_matches(process, query))
+        .cloned()
+        .collect();
+    let mut singles: Vec<ProcessGroup> = matching
+        .iter()
+        .map(|process| {
+            let mut group = ProcessGroup {
+                key: format!("pid:{}", process.pid),
+                name: process_group_name(process),
+                pids: vec![process.pid],
+                path: process.path.clone(),
+                hash: process.hash.clone(),
+                cpu_percent: None,
+                memory_percent: None,
+                disk_bytes_per_sec: None,
+                network_bytes_per_sec: None,
+                vt_rank: None,
+                depth: 0,
+                child_count: 0,
+                pid: Some(process.pid),
+                parent_pid: Some(process.parent_pid),
+            };
+            if let Some(usage) = state.usage.get(&process.pid) {
+                group.cpu_percent = usage.cpu_percent;
+                group.memory_percent = usage.memory_percent;
+                group.disk_bytes_per_sec = usage.disk_bytes_per_sec;
+                group.network_bytes_per_sec = usage.network_bytes_per_sec;
+            }
+            group.vt_rank = vt_rank_for_hash(&group.hash, state);
+            group
+        })
+        .collect();
+    sort_process_groups(&mut singles, state);
+    let rank: HashMap<u32, usize> = singles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| group.pid.map(|pid| (pid, index)))
+        .collect();
+    let rows = processes::build_process_tree(&matching, &state.collapsed, |a, b| {
+        rank.get(&a.pid)
+            .copied()
+            .unwrap_or(usize::MAX)
+            .cmp(&rank.get(&b.pid).copied().unwrap_or(usize::MAX))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    let mut by_pid: HashMap<u32, ProcessGroup> = singles
+        .into_iter()
+        .filter_map(|group| group.pid.map(|pid| (pid, group)))
+        .collect();
+    rows.into_iter()
+        .filter_map(|row| {
+            let mut group = by_pid.remove(&row.pid)?;
+            group.depth = row.depth;
+            group.child_count = row.child_count;
+            Some(group)
+        })
+        .collect()
 }
 
 // --- Uninstaller state ---
@@ -1568,9 +1680,16 @@ impl PrivacyState {
 
 // --- Startup page state ---
 
+type StartupLoad = (
+    Result<Vec<StartupEntry>, String>,
+    Result<Vec<startup::StartupImpactRecord>, String>,
+);
+
 struct StartupState {
     entries: Vec<StartupEntry>,
-    rx: Option<Receiver<Result<Vec<StartupEntry>, String>>>,
+    impact: Vec<startup::StartupImpactRecord>,
+    impact_failed: bool,
+    rx: Option<Receiver<StartupLoad>>,
     loading: bool,
     loaded: bool,
     selected_id: Option<String>,
@@ -1625,12 +1744,91 @@ impl DiskTool {
     }
 }
 
+#[derive(Clone)]
+struct DiskMaintenanceConfirm {
+    disk_number: u32,
+    model: String,
+    media: disk::MediaKind,
+    letter: String,
+    action: disk::VolumeAction,
+}
+
+impl DiskMaintenanceConfirm {
+    fn from_disk(disk: &disk::DiskInfo, letter: String, action: disk::VolumeAction) -> Self {
+        Self {
+            disk_number: disk.number,
+            model: disk.model.clone(),
+            media: disk.media,
+            letter,
+            action,
+        }
+    }
+}
+
+const DISK_MAINT_ADMIN_HINT: &str =
+    "Needs Administrator rights. Run as administrator from the sidebar.";
+const DISK_MAINT_BUSY_HINT: &str =
+    "A drive operation is already running. Stop it or wait for it to finish.";
+
+struct DiskMaintUi<'a> {
+    is_admin: bool,
+    running: bool,
+    request: &'a mut Option<DiskMaintenanceConfirm>,
+}
+
+struct DiskMaintenanceJob {
+    letter: String,
+    action: disk::VolumeAction,
+    running: bool,
+    stopping: bool,
+    log: Vec<String>,
+}
+
+impl DiskMaintenanceJob {
+    fn push_line(&mut self, text: String, overwrite: bool) {
+        if overwrite {
+            if let Some(last) = self.log.last_mut() {
+                *last = text;
+                return;
+            }
+        }
+        if self.log.len() >= 300 {
+            self.log.remove(0);
+        }
+        self.log.push(text);
+    }
+}
+
+struct DiskMaintenanceState {
+    confirm: Option<DiskMaintenanceConfirm>,
+    job: Option<DiskMaintenanceJob>,
+    rx: Option<Receiver<disk::DiskMaintenanceEvent>>,
+    cancel: Option<Arc<AtomicBool>>,
+    pid: Arc<AtomicU32>,
+}
+
+impl Default for DiskMaintenanceState {
+    fn default() -> Self {
+        Self {
+            confirm: None,
+            job: None,
+            rx: None,
+            cancel: None,
+            pid: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
 struct DiskState {
     disks: Vec<disk::DiskInfo>,
+    history: Vec<disk::DiskHistoryEntry>,
+    history_loaded: bool,
+    history_metric: disk::DiskHistoryMetric,
     rx: Option<Receiver<Vec<disk::DiskInfo>>>,
     loading: bool,
     loaded: bool,
     selected: Option<u32>,
+    maintenance: DiskMaintenanceState,
     notice: Option<Notice>,
 }
 
@@ -1638,10 +1836,14 @@ impl DiskState {
     fn new() -> Self {
         Self {
             disks: Vec::new(),
+            history: Vec::new(),
+            history_loaded: false,
+            history_metric: disk::DiskHistoryMetric::Temperature,
             rx: None,
             loading: false,
             loaded: false,
             selected: None,
+            maintenance: DiskMaintenanceState::default(),
             notice: None,
         }
     }
@@ -1654,6 +1856,10 @@ struct SecurityState {
     rx: Option<Receiver<Vec<security::SecurityCheck>>>,
     loading: bool,
     loaded: bool,
+    quick_scan_rx: Option<Receiver<security::QuickScanOutcome>>,
+    quick_scan_cancel: Option<Arc<AtomicBool>>,
+    quick_scan_running: bool,
+    quick_scan_stopping: bool,
     notice: Option<Notice>,
 }
 
@@ -1664,6 +1870,10 @@ impl SecurityState {
             rx: None,
             loading: false,
             loaded: false,
+            quick_scan_rx: None,
+            quick_scan_cancel: None,
+            quick_scan_running: false,
+            quick_scan_stopping: false,
             notice: None,
         }
     }
@@ -1684,6 +1894,7 @@ struct RamState {
     booster_enabled: bool,
     threshold_percent: u32,
     interval_secs: u64,
+    settings_dirty: bool,
     booster_stop: Option<Arc<AtomicBool>>,
     booster_rx: Option<Receiver<BoosterEvent>>,
     boosts: u32,
@@ -1735,68 +1946,6 @@ struct NicState {
     notice: Option<Notice>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpeedTestAction {
-    Start,
-    Stop,
-    DiscoverLocations,
-    SearchLocations,
-}
-
-struct SpeedTestState {
-    running: bool,
-    stopping: bool,
-    phase: Option<speedtest::SpeedPhase>,
-    live_mbps: Option<f64>,
-    transferred_bytes: u64,
-    result: Option<speedtest::SpeedTestResult>,
-    notice: Option<Notice>,
-    cancel: Option<Arc<AtomicBool>>,
-    rx: Option<Receiver<speedtest::SpeedTestEvent>>,
-    locations: Vec<speedtest::SpeedLocation>,
-    selected_id: Option<String>,
-    location_scanning: bool,
-    location_rx: Option<Receiver<Result<Vec<speedtest::SpeedLocation>, String>>>,
-    location_query: String,
-    location_scan_query: Option<String>,
-}
-
-impl SpeedTestState {
-    fn new() -> Self {
-        Self {
-            running: false,
-            stopping: false,
-            phase: None,
-            live_mbps: None,
-            transferred_bytes: 0,
-            result: None,
-            notice: None,
-            cancel: None,
-            rx: None,
-            locations: Vec::new(),
-            selected_id: None,
-            location_scanning: false,
-            location_rx: None,
-            location_query: String::new(),
-            location_scan_query: None,
-        }
-    }
-
-    fn selected_location(&self) -> Option<speedtest::SpeedLocation> {
-        let id = self.selected_id.as_deref()?;
-        self.locations
-            .iter()
-            .find(|location| location.id == id)
-            .cloned()
-    }
-
-    fn location_label(&self) -> String {
-        self.selected_location()
-            .map(|location| location.label())
-            .unwrap_or_else(|| speedtest::AUTO_LOCATION_LABEL.to_string())
-    }
-}
-
 struct FerriteApp {
     section: Section,
     nav_collapsed: bool,
@@ -1808,6 +1957,7 @@ struct FerriteApp {
     applied_dark: Option<bool>,
     pending_startup_task: Option<DiagnosticKind>,
     global_notice: Option<(Notice, Instant)>,
+    profile_path: Option<PathBuf>,
     active_diag: Option<ActiveDiag>,
     cleaner: CleanerState,
     files: FilesState,
@@ -1820,7 +1970,6 @@ struct FerriteApp {
     security: SecurityState,
     ram: RamState,
     nic: NicState,
-    speedtest: SpeedTestState,
 }
 
 // ---------------------------------------------------------------------------
@@ -1885,7 +2034,7 @@ impl FerriteApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         startup_task: Option<DiagnosticKind>,
-        startup_notice: Option<Notice>,
+        mut startup_notice: Option<Notice>,
     ) -> Self {
         configure_fonts(&cc.egui_ctx);
         let logo = load_logo(&cc.egui_ctx);
@@ -1896,12 +2045,43 @@ impl FerriteApp {
                 Ok(total) => (total, None),
                 Err(message) => (savings::Savings::default(), Some(message)),
             };
+        let (profile_path, profile, profile_error) = match profile::default_path() {
+            Ok(path) => match profile::load(&path) {
+                Ok(profile) => (Some(path), profile, None),
+                Err(message) => (Some(path), profile::Profile::default(), Some(message)),
+            },
+            Err(message) => (None, profile::Profile::default(), Some(message)),
+        };
+        let (disk_history, disk_history_error) =
+            match disk::default_history_path().and_then(|path| disk::load_disk_history(&path)) {
+                Ok(history) => (history, None),
+                Err(message) => (Vec::new(), Some(message)),
+            };
+        let storage_warnings: Vec<String> = [profile_error, disk_history_error]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !storage_warnings.is_empty() {
+            let text = storage_warnings.join(" ");
+            match &mut startup_notice {
+                Some(notice) => notice.text = format!("{} {text}", notice.text),
+                None => startup_notice = Some(Notice::warning(text)),
+            }
+        }
 
         let (key, key_error) = match secrets::load_vt_api_key() {
             Ok(key) => (key, None),
             Err(error) => (None, Some(error)),
         };
         let show_key_settings = key_error.is_some();
+        let mut cleaner = CleanerState::new(is_admin);
+        if let Some(ids) = &profile.cleaner_categories {
+            cleaner.apply_picks(ids, is_admin);
+        }
+        let mut disks = DiskState::new();
+        disks.history = disk_history;
+        disks.history_loaded = true;
+        let booster_enabled = profile.booster_enabled;
 
         let mut app = Self {
             section: if startup_task.is_some() {
@@ -1918,12 +2098,15 @@ impl FerriteApp {
             applied_dark: None,
             pending_startup_task: startup_task,
             global_notice: startup_notice.map(|notice| (notice, Instant::now())),
+            profile_path,
             active_diag: None,
-            cleaner: CleanerState::new(is_admin),
+            cleaner,
             files: FilesState::new(),
             privacy: PrivacyState::new(),
             startup: StartupState {
                 entries: Vec::new(),
+                impact: Vec::new(),
+                impact_failed: false,
                 rx: None,
                 loading: false,
                 loaded: false,
@@ -1944,7 +2127,7 @@ impl FerriteApp {
                 analyze_cancel: None,
                 analysis: None,
             },
-            disks: DiskState::new(),
+            disks,
             security: SecurityState::new(),
             ram: RamState {
                 status: None,
@@ -1952,9 +2135,10 @@ impl FerriteApp {
                 trim_rx: None,
                 cancel: None,
                 notice: None,
-                booster_enabled: false,
-                threshold_percent: 15,
-                interval_secs: 60,
+                booster_enabled,
+                threshold_percent: profile.booster_threshold_percent,
+                interval_secs: profile.booster_interval_secs,
+                settings_dirty: false,
                 booster_stop: None,
                 booster_rx: None,
                 boosts: 0,
@@ -1970,7 +2154,6 @@ impl FerriteApp {
                 confirm: None,
                 notice: None,
             },
-            speedtest: SpeedTestState::new(),
             processes: ProcessState {
                 processes: Vec::new(),
                 rx: None,
@@ -1980,6 +2163,8 @@ impl FerriteApp {
                 selected_key: None,
                 sort_key: ProcessSortKey::Name,
                 sort_desc: false,
+                view: ProcessView::Apps,
+                collapsed: HashSet::new(),
                 key,
                 key_error,
                 key_input: String::new(),
@@ -2019,8 +2204,70 @@ impl FerriteApp {
 
         // The application list loads in the background so the first frame is
         // immediate. Processes start sampling when the Processes page opens.
+        if app.ram.booster_enabled {
+            app.start_ram_booster();
+        }
         app.refresh_apps();
         app
+    }
+
+    /// Save Cleaner picks and RAM booster settings.
+    fn save_profile(&mut self) {
+        let Some(path) = self.profile_path.clone() else {
+            return;
+        };
+        let mut profile = profile::Profile {
+            cleaner_categories: Some(
+                self.cleaner
+                    .preferred_categories()
+                    .into_iter()
+                    .map(|category| category.id().to_string())
+                    .collect(),
+            ),
+            booster_enabled: self.ram.booster_enabled,
+            booster_threshold_percent: self.ram.threshold_percent,
+            booster_interval_secs: self.ram.interval_secs,
+        };
+        profile.sanitize();
+        if let Err(message) = profile::save(&path, &profile) {
+            self.set_global_notice(Notice::error(message));
+        }
+    }
+
+    fn start_quick_scan(&mut self) {
+        if self.security.quick_scan_rx.is_some() || !self.is_admin {
+            return;
+        }
+        self.security.quick_scan_running = true;
+        self.security.quick_scan_stopping = false;
+        self.security.notice = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.security.quick_scan_cancel = Some(cancel.clone());
+        let (tx, rx) = mpsc::channel();
+        self.security.quick_scan_rx = Some(rx);
+        thread::spawn(move || {
+            let outcome = security::run_quick_scan(&cancel);
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn stop_quick_scan(&mut self) {
+        if let Some(cancel) = &self.security.quick_scan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.security.quick_scan_stopping = true;
+        }
+    }
+
+    fn record_disk_history(&mut self, disks: &[disk::DiskInfo]) {
+        if disks.is_empty() {
+            return;
+        }
+        disk::record_disk_snapshot(&mut self.disks.history, disks, now_unix_secs());
+        let result = disk::default_history_path()
+            .and_then(|path| disk::save_disk_history(&path, &self.disks.history));
+        if let Err(message) = result {
+            self.disks.notice = Some(Notice::warning(message));
+        }
     }
 
     fn set_global_notice(&mut self, notice: Notice) {
@@ -2083,11 +2330,11 @@ impl FerriteApp {
             || self.bsod.loading
             || self.bsod.analyzing.is_some()
             || self.disks.loading
+            || self.disks.maintenance.rx.is_some()
             || self.security.loading
+            || self.security.quick_scan_rx.is_some()
             || self.ram.trimming
             || self.nic.busy
-            || self.speedtest.running
-            || self.speedtest.location_scanning
     }
 
     // --- Worker starts ---
@@ -2536,7 +2783,9 @@ impl FerriteApp {
         let (tx, rx) = mpsc::channel();
         self.startup.rx = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(startup::list_startup_entries());
+            let entries = startup::list_startup_entries();
+            let impact = startup::query_startup_impact();
+            let _ = tx.send((entries, impact));
         });
     }
 
@@ -2655,75 +2904,117 @@ impl FerriteApp {
         });
     }
 
-    // --- Speed test workers ---
+    // --- Disk maintenance workers (defrag and TRIM) ---
 
-    fn start_speedtest(&mut self) {
-        if self.speedtest.running || self.speedtest.location_scanning {
+    fn start_disk_maintenance(&mut self, confirm: DiskMaintenanceConfirm) {
+        if self.disks.maintenance.rx.is_some() {
             return;
         }
-        let target = self.speedtest.selected_location();
-        self.speedtest.running = true;
-        self.speedtest.stopping = false;
-        self.speedtest.phase = Some(speedtest::SpeedPhase::Latency);
-        self.speedtest.live_mbps = None;
-        self.speedtest.transferred_bytes = 0;
-        self.speedtest.notice = None;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.speedtest.cancel = Some(cancel.clone());
-        self.speedtest.rx = None;
-        let (tx, rx) = mpsc::channel();
-        self.speedtest.rx = Some(rx);
-        thread::spawn(move || {
-            speedtest::run_with_location(target.as_ref(), &cancel, &tx);
-        });
-    }
-
-    fn start_location_scan(&mut self, query: Option<String>) {
-        if self.speedtest.location_scanning || self.speedtest.running {
+        self.disks.maintenance.confirm = None;
+        if !self.is_admin {
+            self.disks.notice = Some(Notice::error(
+                "Defragment and Trim need Administrator rights. Use Run as administrator in the sidebar.",
+            ));
             return;
         }
-        if query.is_none() {
-            self.speedtest.location_query.clear();
-        }
-        let query = match query {
-            Some(query) => {
-                let bounded: String = query
-                    .trim()
-                    .chars()
-                    .take(speedtest::MAX_SEARCH_CHARS)
-                    .collect();
-                let bounded = bounded.trim().to_string();
-                if bounded.is_empty() {
-                    self.speedtest.notice = Some(Notice::warning("Type a city or country to search."));
-                    return;
-                }
-                Some(bounded)
-            }
-            None => None,
+        let Some(letter) = disk::normalize_drive_letter(&confirm.letter) else {
+            self.disks.notice = Some(Notice::error(
+                "The drive letter is not valid. Refresh the drive list and try again.",
+            ));
+            return;
         };
-        self.speedtest.location_scanning = true;
-        self.speedtest.location_scan_query = query.clone();
-        self.speedtest.notice = None;
+        let action = confirm.action;
+        let disk_number = confirm.disk_number;
+        self.disks.notice = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pid = Arc::new(AtomicU32::new(0));
         let (tx, rx) = mpsc::channel();
-        self.speedtest.location_rx = Some(rx);
+        self.disks.maintenance.rx = Some(rx);
+        self.disks.maintenance.cancel = Some(cancel.clone());
+        self.disks.maintenance.pid = pid.clone();
+        self.disks.maintenance.job = Some(DiskMaintenanceJob {
+            letter: letter.clone(),
+            action,
+            running: true,
+            stopping: false,
+            log: Vec::new(),
+        });
         thread::spawn(move || {
-            let result = match query.as_deref() {
-                Some(query) => speedtest::search_locations(query),
-                None => speedtest::discover_locations(),
-            };
-            let _ = tx.send(result);
+            disk::run_volume_maintenance(&letter, disk_number, action, &tx, &cancel, &pid);
         });
     }
 
-    fn start_location_search(&mut self) {
-        let query = self.speedtest.location_query.clone();
-        self.start_location_scan(Some(query));
+    fn stop_disk_maintenance(&mut self) {
+        if let Some(cancel) = &self.disks.maintenance.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = &mut self.disks.maintenance.job {
+            if job.running {
+                job.stopping = true;
+            }
+        }
     }
 
-    fn stop_speedtest(&mut self) {
-        if let Some(cancel) = &self.speedtest.cancel {
-            cancel.store(true, Ordering::Relaxed);
-            self.speedtest.stopping = true;
+    fn poll_disk_maintenance(&mut self) {
+        if self.disks.maintenance.rx.is_none() {
+            return;
+        }
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.disks.maintenance.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut finished = None;
+        for event in events {
+            match event {
+                disk::DiskMaintenanceEvent::Output { text, overwrite } => {
+                    if let Some(job) = &mut self.disks.maintenance.job {
+                        job.push_line(text, overwrite);
+                    }
+                }
+                disk::DiskMaintenanceEvent::Finished(outcome) => finished = Some(outcome),
+            }
+        }
+        if let Some(outcome) = finished {
+            self.disks.maintenance.rx = None;
+            self.disks.maintenance.cancel = None;
+            self.disks.maintenance.pid.store(0, Ordering::Relaxed);
+            if let Some(job) = &mut self.disks.maintenance.job {
+                job.running = false;
+                job.stopping = false;
+            }
+            if !self.disks.loading {
+                self.start_disk_scan();
+            }
+            self.disks.notice = Some(if outcome.cancelled {
+                Notice::warning(outcome.summary)
+            } else if outcome.success {
+                Notice::success(outcome.summary)
+            } else {
+                Notice::error(outcome.summary)
+            });
+            return;
+        }
+        if disconnected {
+            self.disks.maintenance.rx = None;
+            self.disks.maintenance.cancel = None;
+            self.disks.maintenance.pid.store(0, Ordering::Relaxed);
+            if let Some(job) = &mut self.disks.maintenance.job {
+                job.running = false;
+                job.stopping = false;
+            }
+            self.disks.notice = Some(Notice::error(
+                "The drive maintenance worker stopped unexpectedly. Try again.",
+            ));
         }
     }
 
@@ -2994,7 +3285,11 @@ impl FerriteApp {
                     self.processes.loading = false;
                     self.processes.usage = usage;
                     if let Some(key) = &self.processes.selected_key {
-                        if !list
+                        if let Some(pid) = process_key_pid(key) {
+                            if !list.iter().any(|process| process.pid == pid) {
+                                self.processes.selected_key = None;
+                            }
+                        } else if !list
                             .iter()
                             .any(|process| process_group_key(process) == *key)
                         {
@@ -3467,15 +3762,37 @@ impl FerriteApp {
         self.startup.rx = None;
         self.startup.loading = false;
         match result {
-            Ok(entries) => {
+            (Ok(entries), impact) => {
                 if let Some(id) = &self.startup.selected_id {
                     if !entries.iter().any(|entry| &entry.id == id) {
                         self.startup.selected_id = None;
                     }
                 }
                 self.startup.entries = entries;
+                match impact {
+                    Ok(records) => {
+                        self.startup.impact = records;
+                        self.startup.impact_failed = false;
+                        self.startup.notice = None;
+                    }
+                    Err(message) => {
+                        self.startup.impact = Vec::new();
+                        self.startup.impact_failed = true;
+                        let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let hint = if self.is_admin {
+                            ""
+                        } else {
+                            " Run Ferrite as administrator to read the startup performance log."
+                        };
+                        self.startup.notice = Some(Notice::warning(format!(
+                            "Startup impact could not be read: {message} Startup entries are still listed.{hint}"
+                        )));
+                    }
+                }
             }
-            Err(message) => {
+            (Err(message), _) => {
+                self.startup.impact = Vec::new();
+                self.startup.impact_failed = false;
                 self.startup.notice = Some(Notice::error(format!(
                     "Could not read startup entries: {message}"
                 )));
@@ -3596,6 +3913,8 @@ impl FerriteApp {
                     .filter(|number| disks.iter().any(|disk| disk.number == *number));
                 self.disks.selected = keep.or_else(|| disks.first().map(|disk| disk.number));
                 self.disks.disks = disks;
+                let scanned = self.disks.disks.clone();
+                self.record_disk_history(&scanned);
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -3623,6 +3942,47 @@ impl FerriteApp {
     }
 
     fn poll_security(&mut self) {
+        if let Some(rx) = &self.security.quick_scan_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.security.quick_scan_rx = None;
+                    self.security.quick_scan_cancel = None;
+                    self.security.quick_scan_running = false;
+                    self.security.quick_scan_stopping = false;
+                    match outcome {
+                        security::QuickScanOutcome::Completed => {
+                            self.security.notice = Some(Notice::success(
+                                "Microsoft Defender finished the quick scan. The checks below were refreshed.",
+                            ));
+                            self.start_security_scan();
+                        }
+                        security::QuickScanOutcome::Cancelled => {
+                            self.security.notice = Some(Notice::info(
+                                "Stopped waiting for the quick scan. Microsoft Defender may still finish it in the background.",
+                            ));
+                        }
+                        security::QuickScanOutcome::TimedOut => {
+                            self.security.notice = Some(Notice::warning(
+                                "The quick scan did not finish within 30 minutes. It may still be running in the background; check Windows Security.",
+                            ));
+                        }
+                        security::QuickScanOutcome::Failed(message) => {
+                            self.security.notice = Some(Notice::error(message));
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.security.quick_scan_rx = None;
+                    self.security.quick_scan_cancel = None;
+                    self.security.quick_scan_running = false;
+                    self.security.quick_scan_stopping = false;
+                    self.security.notice = Some(Notice::error(
+                        "The quick scan worker stopped unexpectedly. Try again or use Windows Security.",
+                    ));
+                }
+            }
+        }
         let Some(rx) = &self.security.rx else {
             return;
         };
@@ -3724,114 +4084,6 @@ impl FerriteApp {
             Some(NicAction::ApplyLowLatency) | Some(NicAction::RestoreLowLatency)
         ) {
             self.reload_nic_interfaces();
-        }
-    }
-
-    fn poll_location_scan(&mut self) {
-        let result = match &self.speedtest.location_rx {
-            Some(rx) => match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => None,
-            },
-            None => return,
-        };
-        self.speedtest.location_rx = None;
-        self.speedtest.location_scanning = false;
-        let query = self.speedtest.location_scan_query.take();
-        match result {
-            Some(Ok(locations)) => {
-                let count = locations.len();
-                self.speedtest.locations = locations;
-                if let Some(selected) = &self.speedtest.selected_id {
-                    if !self
-                        .speedtest
-                        .locations
-                        .iter()
-                        .any(|location| &location.id == selected)
-                    {
-                        self.speedtest.selected_id = None;
-                    }
-                }
-                let noun = if count == 1 { "server" } else { "servers" };
-                let notice = match query {
-                    Some(query) => format!(
-                        "Found {count} Speedtest.net {noun} for \"{query}\". Open the Location list to choose one."
-                    ),
-                    None => format!(
-                        "Found {count} Speedtest.net {noun}. Keep Auto (nearest) or choose one."
-                    ),
-                };
-                self.speedtest.notice = Some(Notice::info(notice));
-            }
-            Some(Err(message)) => {
-                self.speedtest.notice = Some(Notice::warning(message));
-            }
-            None => {
-                self.speedtest.notice = Some(Notice::error(
-                    "The location scan stopped unexpectedly. Try again.",
-                ));
-            }
-        }
-    }
-
-    fn poll_speedtest(&mut self) {
-        self.poll_location_scan();
-        let mut progress_events = Vec::new();
-        let mut finished = None;
-        let mut disconnected = false;
-        if let Some(rx) = &self.speedtest.rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(speedtest::SpeedTestEvent::Progress(progress)) => {
-                        progress_events.push(progress);
-                    }
-                    Ok(speedtest::SpeedTestEvent::Finished(outcome)) => {
-                        finished = Some(outcome);
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        } else {
-            return;
-        }
-        for progress in progress_events {
-            self.speedtest.phase = Some(progress.phase);
-            self.speedtest.live_mbps = progress.current_mbps;
-            self.speedtest.transferred_bytes = progress.transferred_bytes;
-        }
-        if finished.is_none() && !disconnected {
-            return;
-        }
-        let outcome = match finished {
-            Some(outcome) => outcome,
-            None => speedtest::SpeedOutcome::Failed(
-                "The speed test worker stopped unexpectedly. Try again.".to_string(),
-            ),
-        };
-        self.speedtest.rx = None;
-        self.speedtest.cancel = None;
-        self.speedtest.running = false;
-        self.speedtest.stopping = false;
-        self.speedtest.phase = None;
-        self.speedtest.live_mbps = None;
-        self.speedtest.transferred_bytes = 0;
-        match outcome {
-            speedtest::SpeedOutcome::Completed(result) => {
-                self.speedtest.result = Some(result);
-                self.speedtest.notice = None;
-            }
-            speedtest::SpeedOutcome::Cancelled => {
-                self.speedtest.notice = Some(Notice::info("Speed test stopped."));
-            }
-            speedtest::SpeedOutcome::Failed(message) => {
-                self.speedtest.notice = Some(Notice::error(message));
-            }
         }
     }
 
@@ -4699,6 +4951,7 @@ impl FerriteApp {
         let is_admin = self.is_admin;
         let mut scan_clicked = false;
         let mut clean_clicked = false;
+        let mut picks_changed = false;
         let menu_selected = self.cleaner.selected_categories(is_admin);
         let menu_all_scanned = self.cleaner.all_selected_scanned(is_admin);
         let menu_bytes = self.cleaner.selected_bytes(is_admin);
@@ -4818,12 +5071,24 @@ impl FerriteApp {
 
                 ui.add_space(12.0);
                 for row in &mut self.cleaner.rows {
-                    cleaner_card(ui, p, row, is_admin, !busy);
+                    if cleaner_card(
+                        ui,
+                        p,
+                        row,
+                        is_admin,
+                        !busy,
+                        &mut self.cleaner.preferred,
+                    ) {
+                        picks_changed = true;
+                    }
                     ui.add_space(10.0);
                 }
                 ui.add_space(4.0);
             });
 
+        if picks_changed {
+            self.save_profile();
+        }
         if scan_clicked {
             self.start_cleaner_scan();
         }
@@ -4992,6 +5257,9 @@ impl FerriteApp {
 
         let mut refresh_clicked = false;
         let mut toggle_key = false;
+        let mut view_changed = false;
+        let mut expand_all = false;
+        let mut collapse_all = false;
         let mut check_all_clicked = false;
         let mut stop_vt_clicked = false;
         let mut rehash_clicked = false;
@@ -5019,6 +5287,20 @@ impl FerriteApp {
             if menu_item(ui, "Refresh list", true).clicked() {
                 refresh_clicked = true;
             }
+            ui.separator();
+            if menu_item(ui, "Show apps grouped", true).clicked() && self.processes.view != ProcessView::Apps {
+                view_changed = true;
+            }
+            if menu_item(ui, "Show process tree", true).clicked() && self.processes.view != ProcessView::Tree {
+                view_changed = true;
+            }
+            if menu_item(ui, "Expand all", !self.processes.collapsed.is_empty()).clicked() {
+                expand_all = true;
+            }
+            if menu_item(ui, "Collapse all", self.processes.view == ProcessView::Tree).clicked() {
+                collapse_all = true;
+            }
+            ui.separator();
             if menu_item(ui, key_menu_label, true).clicked() {
                 toggle_key = true;
             }
@@ -5044,6 +5326,34 @@ impl FerriteApp {
             );
             if action_button(ui, p, "Refresh", ButtonKind::Secondary, true).clicked() {
                 refresh_clicked = true;
+            }
+            let tree_view = self.processes.view == ProcessView::Tree;
+            if action_button(ui, p, "Apps", if tree_view { ButtonKind::Secondary } else { ButtonKind::Tonal }, true)
+                .on_hover_text("Group processes that share the same executable.")
+                .clicked()
+                && tree_view
+            {
+                view_changed = true;
+            }
+            if action_button(ui, p, "Tree", if tree_view { ButtonKind::Tonal } else { ButtonKind::Secondary }, true)
+                .on_hover_text("Show parent and child processes. Right-click a row to collapse or expand its children.")
+                .clicked()
+                && !tree_view
+            {
+                view_changed = true;
+            }
+            if tree_view {
+                if action_button(ui, p, "Expand all", ButtonKind::Ghost, !self.processes.collapsed.is_empty())
+                    .clicked()
+                {
+                    expand_all = true;
+                }
+                if action_button(ui, p, "Collapse all", ButtonKind::Ghost, true)
+                    .on_hover_text("Collapse every process that has children. Expand all restores the tree.")
+                    .clicked()
+                {
+                    collapse_all = true;
+                }
             }
             let key_label = if self.processes.key.is_some() {
                 "VirusTotal key: saved"
@@ -5091,9 +5401,41 @@ impl FerriteApp {
             });
         });
 
+        if view_changed {
+            let next = if self.processes.view == ProcessView::Apps {
+                ProcessView::Tree
+            } else {
+                ProcessView::Apps
+            };
+            self.processes.view = next;
+            self.processes.selected_key = None;
+        }
+        if expand_all {
+            self.processes.collapsed.clear();
+        }
+        if collapse_all {
+            self.processes.collapsed = self
+                .processes
+                .processes
+                .iter()
+                .filter(|process| {
+                    self.processes
+                        .processes
+                        .iter()
+                        .any(|child| child.parent_pid == process.pid && child.pid != process.pid)
+                })
+                .map(|process| process.pid)
+                .collect();
+        }
+
         let query = self.processes.search.trim().to_lowercase();
-        let mut groups = build_process_groups(&self.processes, &query);
-        sort_process_groups(&mut groups, &self.processes);
+        let groups = if self.processes.view == ProcessView::Tree {
+            build_process_tree_groups(&self.processes, &query)
+        } else {
+            let mut groups = build_process_groups(&self.processes, &query);
+            sort_process_groups(&mut groups, &self.processes);
+            groups
+        };
 
         if refresh_clicked {
             self.processes.monitor_failed = false;
@@ -5428,6 +5770,8 @@ impl FerriteApp {
         let mut clicked: Option<String> = None;
         let mut sort_click: Option<ProcessSortKey> = None;
         let mut row_action: Option<(ProcessRowAction, String)> = None;
+        let mut collapse_toggle: Option<u32> = None;
+        let tree_view = self.processes.view == ProcessView::Tree;
         let vt_busy = self.processes.vt_rx.is_some() || self.processes.checking_hash.is_some();
         let network_hover = self
             .processes
@@ -5488,17 +5832,71 @@ impl FerriteApp {
                 let selected = self.processes.selected_key.as_deref() == Some(group.key.as_str());
                 row.set_selected(selected);
                 row.col(|ui| {
+                    let hover = if let Some(pid) = group.pid {
+                        format!(
+                            "{} · PID {}{}",
+                            group.name,
+                            pid,
+                            if group.child_count > 0 {
+                                format!(
+                                    " · {} child process{}",
+                                    group.child_count,
+                                    if group.child_count == 1 { "" } else { "es" }
+                                )
+                            } else {
+                                String::new()
+                            }
+                        )
+                    } else {
+                        format!(
+                            "{} · {} process{}",
+                            group.name,
+                            group.pids.len(),
+                            if group.pids.len() == 1 { "" } else { "es" }
+                        )
+                    };
+                    if tree_view {
+                        if group.depth > 0 {
+                            ui.add_space((group.depth as f32 * 14.0).min(140.0));
+                        }
+                        if let Some(pid) = group.pid {
+                            let collapsed = self.processes.collapsed.contains(&pid);
+                            let (marker, marker_hover) = if group.child_count == 0 {
+                                ("  ", String::new())
+                            } else if collapsed {
+                                (
+                                    "▸",
+                                    format!(
+                                        "{} child process{} hidden. Right-click the row to expand.",
+                                        group.child_count,
+                                        if group.child_count == 1 { "" } else { "es" }
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "▾",
+                                    format!(
+                                        "{} child process{}. Right-click the row to collapse.",
+                                        group.child_count,
+                                        if group.child_count == 1 { "" } else { "es" }
+                                    ),
+                                )
+                            };
+                            let marker_label = ui.add(
+                                Label::new(RichText::new(marker).size(12.0).color(p.muted))
+                                    .selectable(false),
+                            );
+                            if !marker_hover.is_empty() {
+                                marker_label.on_hover_text(marker_hover);
+                            }
+                        }
+                    }
                     ui.add(
                         Label::new(RichText::new(&group.name).size(12.5).color(p.text))
                             .truncate()
                             .selectable(false),
                     )
-                    .on_hover_text(format!(
-                        "{} · {} process{}",
-                        group.name,
-                        group.pids.len(),
-                        if group.pids.len() == 1 { "" } else { "es" }
-                    ));
+                    .on_hover_text(hover);
                 });
                 row.col(|ui| {
                     usage_value_cell(
@@ -5577,6 +5975,22 @@ impl FerriteApp {
                     clicked = Some(key.clone());
                 }
                 let _ = response.context_menu(|ui| {
+                    if tree_view {
+                        if let Some(pid) = group.pid {
+                            if group.child_count > 0 {
+                                let collapsed = self.processes.collapsed.contains(&pid);
+                                let label = if collapsed {
+                                    format!("Expand children ({})", group.child_count)
+                                } else {
+                                    format!("Collapse children ({})", group.child_count)
+                                };
+                                if menu_item(ui, &label, true).clicked() {
+                                    collapse_toggle = Some(pid);
+                                }
+                                ui.separator();
+                            }
+                        }
+                    }
                     if menu_item(ui, "End task", true).clicked() {
                         row_action = Some((ProcessRowAction::EndTask, key.clone()));
                     }
@@ -5621,6 +6035,11 @@ impl FerriteApp {
                 });
             });
         });
+        if let Some(pid) = collapse_toggle {
+            if !self.processes.collapsed.remove(&pid) {
+                self.processes.collapsed.insert(pid);
+            }
+        }
         if let Some(key) = sort_click {
             if self.processes.sort_key == key {
                 self.processes.sort_desc = !self.processes.sort_desc;
@@ -5701,8 +6120,51 @@ impl FerriteApp {
                         p.info_bg,
                     );
                 });
-                ui.add_space(12.0);
+                                if let Some(pid) = group.pid {
+                    ui.add_space(12.0);
+                    detail_caption(ui, p, "PROCESS TREE");
+                    let parent = group.parent_pid.unwrap_or(0);
+                    let parent_text = if parent == pid {
+                        format!("PID {parent} (self)")
+                    } else if let Some(process) = self
+                        .processes
+                        .processes
+                        .iter()
+                        .find(|process| process.pid == parent)
+                    {
+                        format!("PID {parent} ({})", process.name)
+                    } else if parent == 0 {
+                        "None (top-level process)".to_string()
+                    } else {
+                        format!("PID {parent} (not running)")
+                    };
+                    let mut children: Vec<&ProcessInfo> = self
+                        .processes
+                        .processes
+                        .iter()
+                        .filter(|process| process.parent_pid == pid && process.pid != pid)
+                        .collect();
+                    children.sort_by(|a, b| a.pid.cmp(&b.pid));
+                    let children_text = if children.is_empty() {
+                        "None in this snapshot".to_string()
+                    } else {
+                        children
+                            .iter()
+                            .map(|child| format!("PID {} ({})", child.pid, child.name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    info_row(ui, p, "PID", &pid.to_string());
+                    info_row(ui, p, "Parent", &parent_text);
+                    ui.add(
+                        Label::new(RichText::new("Children").size(11.5).color(p.faint)),
+                    );
+                    ui.add(
+                        Label::new(RichText::new(&children_text).size(11.5).color(p.text)).wrap(),
+                    );
+                }
 
+                ui.add_space(12.0);
                 detail_caption(ui, p, "EXECUTABLE PATH");
                 match &group.path {
                     Some(path) => {
@@ -7302,12 +7764,31 @@ impl FerriteApp {
         if refresh_clicked {
             self.refresh_startup();
         }
+        ui.add_space(6.0);
+        let impact_hint = if self.startup.impact_failed {
+            "Impact comes from the local Windows startup performance log (Diagnostics-Performance Event ID 101). The log could not be read, so impact values are hidden."
+        } else {
+            "Impact comes from the local Windows startup performance log (Diagnostics-Performance Event ID 101). Latest delay is the delay Windows measured for the app; a dash means no event is logged for that entry yet."
+        };
+        ui.add(
+            Label::new(RichText::new(impact_hint).size(11.5).color(p.faint))
+            .wrap(),
+        );
         if let Some(notice) = self.startup.notice.clone() {
             ui.add_space(10.0);
             banner(ui, p, notice.tone, &notice.text);
         }
         ui.add_space(10.0);
 
+        let impact_summaries: HashMap<String, startup::StartupImpactSummary> = self
+            .startup
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                startup::impact_summary(entry, &self.startup.impact)
+                    .map(|summary| (entry.id.clone(), summary))
+            })
+            .collect();
         let selected = self
             .startup
             .selected_id
@@ -7316,6 +7797,7 @@ impl FerriteApp {
             .cloned();
         let mut clicked_id: Option<String> = None;
         let is_admin = self.is_admin;
+        let impact_failed = self.startup.impact_failed;
 
         egui::SidePanel::right("startup_detail_panel")
             .resizable(false)
@@ -7371,6 +7853,32 @@ impl FerriteApp {
                             ui.add(Label::new(RichText::new(path.to_string_lossy()).monospace().size(11.0).color(p.muted)).wrap());
                         }
                         ui.add_space(12.0);
+                        detail_caption(ui, p, "STARTUP IMPACT");
+                        if let Some(summary) = impact_summaries.get(&entry.id) {
+                            let latest = summary
+                                .latest_ms
+                                .map(startup::format_impact_ms)
+                                .unwrap_or_else(|| "—".to_string());
+                            let average = summary
+                                .average_ms
+                                .map(startup::format_impact_ms)
+                                .unwrap_or_else(|| "—".to_string());
+                            let logged = summary
+                                .last_logged_unix
+                                .map(short_timestamp)
+                                .unwrap_or_else(|| "Unknown".to_string());
+                            info_row(ui, p, "Latest delay", &latest);
+                            info_row(ui, p, "Average delay", &average);
+                            info_row(ui, p, "Samples", &summary.samples.to_string());
+                            info_row(ui, p, "Last logged", &logged);
+                            ui.add_space(2.0);
+                            ui.add(Label::new(RichText::new("From the local Windows startup performance log (Event ID 101).").size(11.0).color(p.faint)).wrap());
+                        } else if impact_failed {
+                            ui.add(Label::new(RichText::new("Startup impact could not be read. Run Ferrite as administrator to read the Windows startup performance log.").size(11.5).color(p.muted)).wrap());
+                        } else {
+                            ui.add(Label::new(RichText::new("No startup impact event is logged for this entry yet. Windows logs these events after a slow app startup.").size(11.5).color(p.muted)).wrap());
+                        }
+                        ui.add_space(12.0);
                         let locked = entry.source.requires_admin() && !is_admin;
                         let label = if entry.enabled { "Disable" } else { "Enable" };
                         if action_button(ui, p, label, if entry.enabled { ButtonKind::Secondary } else { ButtonKind::Primary }, !locked).clicked() {
@@ -7410,9 +7918,10 @@ impl FerriteApp {
                     .resizable(true)
                     .sense(Sense::click())
                     .cell_layout(Layout::left_to_right(Align::Center))
-                    .column(Column::initial(128.0).at_least(80.0).clip(true))
-                    .column(Column::initial(138.0).at_least(96.0).clip(true))
-                    .column(Column::initial(68.0).at_least(60.0).clip(true))
+                    .column(Column::initial(118.0).at_least(76.0).clip(true))
+                    .column(Column::initial(126.0).at_least(88.0).clip(true))
+                    .column(Column::initial(62.0).at_least(56.0).clip(true))
+                    .column(Column::initial(82.0).at_least(64.0).clip(true))
                     .column(Column::remainder().at_least(90.0).clip(true))
                     .auto_shrink([false, false])
                     .max_scroll_height(body_height)
@@ -7454,6 +7963,17 @@ impl FerriteApp {
                             if sort_header(
                                 ui,
                                 p,
+                                "Impact",
+                                sort_key == startup::StartupSortKey::Impact,
+                                sort_desc,
+                            ) {
+                                sort_click = Some(startup::StartupSortKey::Impact);
+                            }
+                        });
+                        header.col(|ui| {
+                            if sort_header(
+                                ui,
+                                p,
                                 "Command",
                                 sort_key == startup::StartupSortKey::Command,
                                 sort_desc,
@@ -7463,7 +7983,12 @@ impl FerriteApp {
                         });
                     });
                 let entries = &self.startup.entries;
-                let indices = startup::sort_indices(entries, sort_key, sort_desc);
+                let indices = startup::sort_indices_with_impact(
+                    entries,
+                    sort_key,
+                    sort_desc,
+                    &impact_summaries,
+                );
                 table.body(|body| {
                     body.rows(31.0, indices.len(), |mut row| {
                         let entry = &entries[indices[row.index()]];
@@ -7477,6 +8002,38 @@ impl FerriteApp {
                         row.col(|ui| {
                             let (text, color) = if entry.enabled { ("Enabled", p.success) } else { ("Disabled", p.faint) };
                             ui.add(Label::new(RichText::new(text).size(12.0).color(color)).truncate().selectable(false));
+                        });
+                        row.col(|ui| {
+                            match impact_summaries.get(&entry.id).and_then(|summary| {
+                                summary.latest_ms.map(|latest| (latest, summary))
+                            }) {
+                                Some((latest, summary)) => {
+                                    let color = if latest >= 3_000 {
+                                        p.warning
+                                    } else if latest >= 1_000 {
+                                        p.text
+                                    } else {
+                                        p.muted
+                                    };
+                                    let hover = format!(
+                                        "Latest delay {} · Average {} · {} sample{} · Last logged {}",
+                                        startup::format_impact_ms(latest),
+                                        summary.average_ms.map(startup::format_impact_ms).unwrap_or_else(|| "—".to_string()),
+                                        summary.samples,
+                                        if summary.samples == 1 { "" } else { "s" },
+                                        summary.last_logged_unix.map(short_timestamp).unwrap_or_else(|| "unknown".to_string())
+                                    );
+                                    ui.add(Label::new(RichText::new(startup::format_impact_ms(latest)).size(12.0).color(color)).truncate().selectable(false)).on_hover_text(hover);
+                                }
+                                None => {
+                                    ui.add(Label::new(RichText::new("—").size(12.0).color(p.faint)).selectable(false))
+                                        .on_hover_text(if impact_failed {
+                                            "Startup impact could not be read."
+                                        } else {
+                                            "No startup impact event is logged for this entry yet."
+                                        });
+                                }
+                            }
                         });
                         row.col(|ui| {
                             ui.add(Label::new(RichText::new(&entry.command).monospace().size(11.0).color(p.muted)).truncate().selectable(false)).on_hover_text(entry.command.as_str());
@@ -7552,9 +8109,11 @@ impl FerriteApp {
             .or_else(|| disks.first())
             .cloned();
         let is_admin = self.is_admin;
+        let maint_running = self.disks.maintenance.rx.is_some();
         let mut refresh_clicked = false;
         let mut launch: Option<DiskTool> = None;
         let mut copy_notice: Option<String> = None;
+        let mut request_maint: Option<DiskMaintenanceConfirm> = None;
 
         page_context_menu(ui, "disks_page", |ui| {
             if menu_item(ui, "Refresh drive data", !loading).clicked() {
@@ -7569,6 +8128,12 @@ impl FerriteApp {
             if menu_item(ui, "Copy all drives summary", !disks.is_empty()).clicked() {
                 ui.ctx().copy_text(disk::all_disks_report_text(&disks));
                 copy_notice = Some("All drive summaries copied to the clipboard.".to_string());
+            }
+            if let Some(disk) = &selected_disk {
+                if !disk.drive_letters.is_empty() && disk::volume_action(disk).is_some() {
+                    ui.separator();
+                    volume_action_menu_items(ui, disk, is_admin, maint_running, &mut request_maint);
+                }
             }
             ui.separator();
             for tool in [DiskTool::DiskManagement, DiskTool::OptimizeDrives] {
@@ -7615,10 +8180,118 @@ impl FerriteApp {
             ui.add_space(8.0);
             banner(ui, p, notice.tone, &notice.text);
         }
+        if !is_admin {
+            ui.add_space(8.0);
+            banner(
+                ui,
+                p,
+                Tone::Info,
+                "Defragment and Trim need Administrator rights. Use Run as administrator in the sidebar.",
+            );
+        }
+        let mut stop_maint = false;
+        let mut dismiss_maint = false;
+        if let Some(job) = &self.disks.maintenance.job {
+            ui.add_space(8.0);
+            card(ui, p, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if job.running {
+                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    }
+                    let title = if job.running {
+                        job.action.progress_label(&job.letter)
+                    } else {
+                        format!("{} {}", job.action.label(), job.letter)
+                    };
+                    ui.add(
+                        Label::new(RichText::new(title).font(semibold(13.5)).color(p.text))
+                            .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if job.running {
+                            let label = if job.stopping { "Stopping…" } else { "Stop" };
+                            if action_button(
+                                ui,
+                                p,
+                                label,
+                                ButtonKind::Secondary,
+                                !job.stopping,
+                            )
+                            .clicked()
+                            {
+                                stop_maint = true;
+                            }
+                        } else if action_button(
+                            ui,
+                            p,
+                            "Dismiss",
+                            ButtonKind::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            dismiss_maint = true;
+                        }
+                    });
+                });
+                if let Some(preview) = disk::defrag_command_preview(&job.letter, job.action) {
+                    ui.add(
+                        Label::new(RichText::new(preview).monospace().size(10.5).color(p.faint))
+                            .selectable(false)
+                            .wrap(),
+                    );
+                }
+                ui.add_space(4.0);
+                if job.log.is_empty() {
+                    ui.add(
+                        Label::new(
+                            RichText::new("Starting defrag.exe…")
+                                .size(11.5)
+                                .color(p.muted),
+                        )
+                        .selectable(false),
+                    );
+                } else {
+                    inset_frame(ui, p, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ScrollArea::vertical()
+                            .id_salt("disk_maint_log")
+                            .max_height(140.0)
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for line in &job.log {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.text),
+                                        )
+                                        .selectable(false)
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    });
+                }
+            });
+        }
+        if stop_maint {
+            self.stop_disk_maintenance();
+        }
+        if dismiss_maint {
+            if let Some(job) = &self.disks.maintenance.job {
+                if !job.running {
+                    self.disks.maintenance.job = None;
+                }
+            }
+        }
         ui.add_space(8.0);
         ui.add(
             Label::new(
-                RichText::new("Reads drive details, temperature, NVMe health logs, and ATA S.M.A.R.T. data straight from Windows. Nothing leaves this PC. Some USB bridges and S.M.A.R.T. thresholds need administrator rights.")
+                RichText::new("Reads drive details, temperature, NVMe health logs, and ATA S.M.A.R.T. data straight from Windows. Nothing leaves this PC. Some USB bridges and S.M.A.R.T. thresholds need administrator rights. Defragment and Trim run Windows' own defrag.exe and need administrator rights.")
                     .size(11.5)
                     .color(p.faint),
             )
@@ -7645,6 +8318,7 @@ impl FerriteApp {
         let mut select: Option<u32> = None;
         let mut card_copy: Option<String> = None;
         let mut card_refresh = false;
+        let mut card_maint: Option<DiskMaintenanceConfirm> = None;
 
         egui::SidePanel::left("disk_list_panel")
             .resizable(false)
@@ -7783,12 +8457,25 @@ impl FerriteApp {
                                 if menu_item(ui, "Refresh drive data", !loading_now).clicked() {
                                     card_refresh = true;
                                 }
+                                if !disk.drive_letters.is_empty()
+                                    && disk::volume_action(disk).is_some()
+                                {
+                                    ui.separator();
+                                    volume_action_menu_items(
+                                        ui,
+                                        disk,
+                                        is_admin,
+                                        maint_running,
+                                        &mut card_maint,
+                                    );
+                                }
                             });
                             ui.add_space(6.0);
                         }
                     });
             });
 
+        let mut detail_maint: Option<DiskMaintenanceConfirm> = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -7804,7 +8491,25 @@ impl FerriteApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         if let Some(disk) = &selected_disk {
-                            disk_detail_ui(ui, p, disk, is_admin);
+                            let history_entry = self
+                                .disks
+                                .history
+                                .iter()
+                                .find(|entry| entry.disk_number == disk.number)
+                                .cloned();
+                            let mut maint_ui = DiskMaintUi {
+                                is_admin,
+                                running: maint_running,
+                                request: &mut detail_maint,
+                            };
+                            disk_detail_ui(
+                                ui,
+                                p,
+                                disk,
+                                history_entry.as_ref(),
+                                &mut self.disks.history_metric,
+                                &mut maint_ui,
+                            );
                         } else {
                             centered_message(
                                 ui,
@@ -7823,6 +8528,9 @@ impl FerriteApp {
         if let Some(message) = card_copy {
             self.disks.notice = Some(Notice::info(message));
         }
+        if let Some(request) = request_maint.or(card_maint).or(detail_maint) {
+            self.disks.maintenance.confirm = Some(request);
+        }
         if card_refresh {
             self.start_disk_scan();
         }
@@ -7838,6 +8546,11 @@ impl FerriteApp {
         let has_checks = !checks.is_empty();
         let mut refresh_clicked = false;
         let mut copy_clicked = false;
+        let mut run_scan = false;
+        let mut stop_waiting = false;
+        let admin = self.is_admin;
+        let scan_running = self.security.quick_scan_running;
+        let scan_stopping = self.security.quick_scan_stopping;
 
         page_context_menu(ui, "security_page", |ui| {
             let refresh = menu_item(ui, "Refresh security checks", !loading);
@@ -7905,7 +8618,7 @@ impl FerriteApp {
         ui.add_space(8.0);
         ui.add(
             Label::new(
-                RichText::new("Checks these Windows settings on this PC: Microsoft Defender, Windows Firewall, Remote Desktop, SMBv1, User Account Control, Secure Boot, Windows Update, and drive encryption. It only reads them and never changes them, and it uses no network. BitLocker status needs Administrator rights.")
+                RichText::new("Checks these Windows settings on this PC: Microsoft Defender, Windows Firewall, Remote Desktop, SMBv1, User Account Control, Secure Boot, Windows Update, and drive encryption. The checks only read them, never change them, and use no network. A quick scan runs only when you click Run quick scan. Quick scans and BitLocker status need Administrator rights.")
                     .size(11.5)
                     .color(p.faint),
             )
@@ -7993,6 +8706,88 @@ impl FerriteApp {
                     );
                 });
                 ui.add_space(10.0);
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("Microsoft Defender quick scan")
+                                .font(semibold(15.0))
+                                .color(p.text),
+                        ));
+                        if !admin {
+                            pill(
+                                ui,
+                                p,
+                                Some(IC_SHIELD),
+                                "Administrator required",
+                                p.warning,
+                                p.warning_bg,
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Starts a Microsoft Defender quick scan of common malware locations. It runs only when you click the button and can take several minutes. You can keep using Ferrite while it runs; the checks above refresh when it finishes.")
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if scan_running {
+                            let stop = action_button(
+                                ui,
+                                p,
+                                if scan_stopping { "Stopping…" } else { "Stop waiting" },
+                                ButtonKind::Secondary,
+                                !scan_stopping,
+                            )
+                            .on_hover_text(
+                                "Closes Ferrite's PowerShell process. Microsoft Defender may still finish the scan in the background.",
+                            );
+                            if stop.clicked() {
+                                stop_waiting = true;
+                            }
+                            ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                            ui.add(Label::new(
+                                RichText::new(if scan_stopping {
+                                    "Stopping…"
+                                } else {
+                                    "Scanning with Microsoft Defender…"
+                                })
+                                .size(12.0)
+                                .color(p.muted),
+                            ));
+                        } else {
+                            let run = action_button(ui, p, "Run quick scan", ButtonKind::Primary, admin);
+                            let run = if admin {
+                                run.on_hover_text(
+                                    "Asks Microsoft Defender to run a quick scan. Needs Administrator rights.",
+                                )
+                            } else {
+                                run.on_disabled_hover_text(
+                                    "Run Ferrite as administrator to run a Microsoft Defender quick scan.",
+                                )
+                            };
+                            if run.clicked() {
+                                run_scan = true;
+                            }
+                            if !admin {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("Run Ferrite as administrator from the sidebar to enable quick scans.")
+                                            .size(11.5)
+                                            .color(p.warning),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    });
+                });
+                ui.add_space(10.0);
                 for category in security::SecurityCategory::ALL {
                     let rows: Vec<&security::SecurityCheck> = checks
                         .iter()
@@ -8044,6 +8839,12 @@ impl FerriteApp {
                     ui.add_space(10.0);
                 }
             });
+        if run_scan {
+            self.start_quick_scan();
+        }
+        if stop_waiting {
+            self.stop_quick_scan();
+        }
     }
 
     fn page_bsod(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Palette) {
@@ -8715,6 +9516,7 @@ impl FerriteApp {
         let status = self.ram.status;
         let mut trim_clicked = false;
         let mut boost_changed = false;
+        let mut boost_dragging = false;
         let mut toggle_booster = false;
         let ram_trimming = self.ram.trimming;
         let booster_on = self.ram.booster_enabled;
@@ -8841,28 +9643,30 @@ impl FerriteApp {
                                 .size(12.5)
                                 .color(p.muted),
                         ));
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.ram.threshold_percent, 5..=50)
-                                    .suffix(" %"),
-                            )
-                            .changed()
-                        {
+                        let threshold = ui.add(
+                            egui::Slider::new(&mut self.ram.threshold_percent, 5..=50)
+                                .suffix(" %"),
+                        );
+                        if threshold.changed() {
                             boost_changed = true;
+                        }
+                        if threshold.dragged() {
+                            boost_dragging = true;
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.add(Label::new(
                             RichText::new("Check every").size(12.5).color(p.muted),
                         ));
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.ram.interval_secs, 15..=600)
-                                    .suffix(" s"),
-                            )
-                            .changed()
-                        {
+                        let interval = ui.add(
+                            egui::Slider::new(&mut self.ram.interval_secs, 15..=600)
+                                .suffix(" s"),
+                        );
+                        if interval.changed() {
                             boost_changed = true;
+                        }
+                        if interval.dragged() {
+                            boost_dragging = true;
                         }
                     });
                     let state_text = if self.ram.booster_enabled {
@@ -8891,7 +9695,7 @@ impl FerriteApp {
                     }
                     ui.add(
                         Label::new(
-                            RichText::new("The booster runs only while Ferrite is open. It trims working sets and never closes apps. Settings last until you close Ferrite.")
+                            RichText::new("The booster runs only while Ferrite is open. It trims working sets and never closes apps. Settings are saved for your Windows account; if saved on, the booster starts when Ferrite opens.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -8911,10 +9715,18 @@ impl FerriteApp {
         if trim_clicked {
             self.start_ram_trim();
         }
-        if boost_changed {
-            self.stop_ram_booster();
-            if self.ram.booster_enabled {
-                self.start_ram_booster();
+        if boost_changed || self.ram.settings_dirty {
+            if boost_dragging {
+                // Wait for the drag to end so the booster is not restarted and the
+                // profile is not written on every frame.
+                self.ram.settings_dirty = true;
+            } else {
+                self.ram.settings_dirty = false;
+                self.stop_ram_booster();
+                if self.ram.booster_enabled {
+                    self.start_ram_booster();
+                }
+                self.save_profile();
             }
         }
     }
@@ -8927,11 +9739,6 @@ impl FerriteApp {
         let mut request_action: Option<NicAction> = None;
         let admin = self.is_admin;
         let nic_busy = self.nic.busy;
-        let speed_running = self.speedtest.running;
-        let speed_stopping = self.speedtest.stopping;
-        let speed_scanning = self.speedtest.location_scanning;
-        let mut start_speedtest = false;
-        let mut stop_speedtest = false;
         page_context_menu(ui, "network_page", |ui| {
             if menu_item(ui, "Refresh adapters", !nic_busy).clicked() {
                 refresh_clicked = true;
@@ -8970,37 +9777,6 @@ impl FerriteApp {
             };
             if autotune.clicked() {
                 request_action = Some(NicAction::ResetAutotuning);
-            }
-            ui.separator();
-            if speed_running {
-                let label = if speed_stopping {
-                    "Stopping speed test…"
-                } else {
-                    "Stop speed test"
-                };
-                let stop = menu_item(ui, label, !speed_stopping);
-                let stop = if speed_stopping {
-                    stop.on_disabled_hover_text("The speed test is stopping now.")
-                } else {
-                    stop
-                };
-                if stop.clicked() {
-                    stop_speedtest = true;
-                }
-            } else {
-                let run = menu_item(ui, "Run speed test", !speed_scanning);
-                let run = if speed_scanning {
-                    run.on_disabled_hover_text(
-                        "Checking Speedtest.net servers. Wait for the request to finish.",
-                    )
-                } else {
-                    run.on_hover_text(
-                        "Measures download, upload, and latency to Speedtest.net. Sends test data to the selected Speedtest.net server.",
-                    )
-                };
-                if run.clicked() {
-                    start_speedtest = true;
-                }
             }
         });
 
@@ -9046,7 +9822,7 @@ impl FerriteApp {
                 ui,
                 p,
                 Tone::Info,
-                "Network changes need Administrator rights. Use Run as administrator in the sidebar. Flush DNS cache and the speed test work for a standard user.",
+                "Network changes need Administrator rights. Use Run as administrator in the sidebar. Flush DNS cache works for a standard user.",
             );
         }
         if let Some(notice) = self.nic.notice.clone() {
@@ -9057,13 +9833,10 @@ impl FerriteApp {
 
         let interfaces = self.nic.interfaces.clone();
         let mut selected = self.nic.selected.clone();
-        let mut speed_action: Option<SpeedTestAction> = None;
         ScrollArea::vertical()
             .id_salt("network_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                speed_action = speedtest_card(ui, p, &mut self.speedtest);
-                ui.add_space(10.0);
                 ui.add(
                     Label::new(
                         RichText::new("The low-latency tweak adds three TCP registry values to the adapters you pick. Some games and apps may respond faster, and CPU use can rise a little. Restore defaults removes the values. You may need to restart Windows or reset the adapter.")
@@ -9108,18 +9881,6 @@ impl FerriteApp {
             });
         self.nic.selected = selected;
 
-        if start_speedtest || speed_action == Some(SpeedTestAction::Start) {
-            self.start_speedtest();
-        }
-        if stop_speedtest || speed_action == Some(SpeedTestAction::Stop) {
-            self.stop_speedtest();
-        }
-        if speed_action == Some(SpeedTestAction::DiscoverLocations) {
-            self.start_location_scan(None);
-        }
-        if speed_action == Some(SpeedTestAction::SearchLocations) {
-            self.start_location_search();
-        }
         if refresh_clicked {
             self.nic.loaded = false;
         }
@@ -9306,6 +10067,106 @@ impl FerriteApp {
             self.start_nic_action(action);
         } else if cancel || !open {
             self.nic.confirm = None;
+        }
+    }
+
+    fn disk_maint_confirm_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(confirm) = self.disks.maintenance.confirm.clone() else {
+            return;
+        };
+        let preview = disk::defrag_command_preview(&confirm.letter, confirm.action)
+            .unwrap_or_else(|| format!("defrag.exe {}", confirm.letter));
+        let (window_title, heading, body, warning, confirm_label) = match confirm.action {
+            disk::VolumeAction::Defragment => (
+                "Confirm defragmentation",
+                format!("Defragment {}?", confirm.letter),
+                format!(
+                    "Ferrite will run Windows defrag.exe on {} to put the pieces of files back together on this hard drive. defrag.exe runs at low priority by default. A full defrag can take from a few minutes to over an hour.",
+                    confirm.letter
+                ),
+                "This changes where files sit on the drive. Do not unplug the drive or turn off the PC while it runs. Stop ends defrag.exe.",
+                "Defragment",
+            ),
+            disk::VolumeAction::Trim => (
+                "Confirm TRIM",
+                format!("Trim {}?", confirm.letter),
+                format!(
+                    "Ferrite will run Windows defrag.exe on {} to send TRIM to this SSD. TRIM tells the drive which blocks are free so it can reuse them. This usually takes a few minutes.",
+                    confirm.letter
+                ),
+                "Trim does not erase your files. Do not unplug the drive or turn off the PC while it runs. Stop ends defrag.exe.",
+                "Trim",
+            ),
+        };
+        let media_label = if confirm.media == disk::MediaKind::Unknown {
+            "Unknown media"
+        } else {
+            confirm.media.label()
+        };
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new(window_title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(500.0);
+                ui.add(
+                    Label::new(RichText::new(heading).font(semibold(18.0)).color(p.text)).wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new(body).size(13.0).color(p.muted)).wrap());
+                ui.add_space(8.0);
+                inset_frame(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "Disk {} · {} · {}",
+                                confirm.disk_number, confirm.model, media_label
+                            ))
+                            .size(12.0)
+                            .color(p.text),
+                        )
+                        .selectable(false)
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    detail_caption(ui, p, "COMMAND");
+                    ui.add(
+                        Label::new(RichText::new(&preview).monospace().size(11.0).color(p.text))
+                            .selectable(false)
+                            .wrap(),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.add(Label::new(RichText::new(warning).size(12.0).color(p.warning)).wrap());
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Needs Administrator rights. One drive operation runs at a time.")
+                            .size(12.0)
+                            .color(p.faint),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, p, confirm_label, ButtonKind::Danger, true).clicked() {
+                        run = true;
+                    }
+                    if action_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            self.start_disk_maintenance(confirm);
+        } else if cancel || !open {
+            self.disks.maintenance.confirm = None;
         }
     }
 
@@ -9987,10 +10848,10 @@ impl eframe::App for FerriteApp {
         self.poll_startup();
         self.poll_bsod();
         self.poll_disks();
+        self.poll_disk_maintenance();
         self.poll_security();
         self.poll_ram();
         self.poll_nic();
-        self.poll_speedtest();
 
         if let Some((_, at)) = &self.global_notice {
             if at.elapsed() > Duration::from_secs(14) {
@@ -10012,6 +10873,7 @@ impl eframe::App for FerriteApp {
         self.process_confirm_window(ctx, &p);
         self.uninstall_confirm_window(ctx, &p);
         self.nic_confirm_window(ctx, &p);
+        self.disk_maint_confirm_window(ctx, &p);
 
         if self.needs_repaint() {
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -10023,6 +10885,16 @@ impl eframe::App for FerriteApp {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let pid = self.disks.maintenance.pid.load(Ordering::Relaxed);
+        if pid != 0 {
+            if let Some(cancel) = &self.disks.maintenance.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            disk::stop_volume_maintenance(pid);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -10032,9 +10904,17 @@ struct ProcessDetailActions {
     open_url: Option<String>,
 }
 
-fn cleaner_card(ui: &mut Ui, p: &Palette, row: &mut CleanerRow, is_admin: bool, can_edit: bool) {
+fn cleaner_card(
+    ui: &mut Ui,
+    p: &Palette,
+    row: &mut CleanerRow,
+    is_admin: bool,
+    can_edit: bool,
+    preferred: &mut HashSet<String>,
+) -> bool {
     let locked_admin = row.category.requires_admin() && !is_admin;
     let can_toggle = can_edit && !locked_admin;
+    let mut changed = false;
 
     card(ui, p, |ui| {
         ui.set_min_width(ui.available_width());
@@ -10050,6 +10930,14 @@ fn cleaner_card(ui: &mut Ui, p: &Palette, row: &mut CleanerRow, is_admin: bool, 
             if response.changed() && before != row.selected && row.selected {
                 row.scan = None;
                 row.clean_result = None;
+            }
+            if response.changed() && !locked_admin {
+                if row.selected {
+                    preferred.insert(row.category.id().to_string());
+                } else {
+                    preferred.remove(row.category.id());
+                }
+                changed = true;
             }
             ui.add_space(4.0);
 
@@ -10236,6 +11124,7 @@ fn cleaner_card(ui: &mut Ui, p: &Palette, row: &mut CleanerRow, is_admin: bool, 
             });
         });
     });
+    changed
 }
 
 fn process_matches(process: &ProcessInfo, query: &str) -> bool {
@@ -10429,7 +11318,241 @@ fn disk_smart_table(ui: &mut Ui, p: &Palette, attributes: &[disk::SmartAttribute
         });
 }
 
-fn disk_detail_ui(ui: &mut Ui, p: &Palette, disk: &disk::DiskInfo, is_admin: bool) {
+fn disk_history_ui(
+    ui: &mut Ui,
+    p: &Palette,
+    entry: Option<&disk::DiskHistoryEntry>,
+    metric: &mut disk::DiskHistoryMetric,
+) {
+    detail_caption(ui, p, "HEALTH HISTORY");
+    let points: &[disk::DiskHistoryPoint] = entry
+        .map(|entry| entry.points.as_slice())
+        .unwrap_or(&[]);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            Label::new(RichText::new("Metric").size(12.0).color(p.muted)).selectable(false),
+        );
+        egui::ComboBox::from_id_salt("disk_history_metric")
+            .selected_text(metric.label())
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                for option in disk::DiskHistoryMetric::ALL {
+                    ui.selectable_value(metric, option, option.label());
+                }
+            });
+        if let Some(last) = points.last() {
+            ui.add(
+                Label::new(
+                    RichText::new(format!(
+                        "{} readings · last {}",
+                        points.len(),
+                        short_timestamp(last.timestamp)
+                    ))
+                    .size(11.5)
+                    .color(p.faint),
+                )
+                .wrap(),
+            );
+        }
+    });
+    if points.is_empty() {
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new("No saved readings yet. Each drive scan or Refresh adds one point. History stays on this PC (up to 200 readings per drive).")
+                    .size(11.5)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    let stats = disk::metric_stats(points, *metric);
+    if stats.count == 0 {
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new(format!(
+                    "No saved readings for {} yet. Pick another metric or scan again after Windows reports it.",
+                    metric.label()
+                ))
+                .size(11.5)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        let text_for = |value: Option<f64>| {
+            value
+                .map(|value| metric.format_value(value))
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let latest = text_for(stats.latest);
+        let average = text_for(stats.average);
+        let min = text_for(stats.min);
+        let max = text_for(stats.max);
+        disk_metric_tile(ui, p, "LATEST", &latest, p.text);
+        disk_metric_tile(ui, p, "AVERAGE", &average, p.text);
+        disk_metric_tile(ui, p, "MIN", &min, p.text);
+        disk_metric_tile(ui, p, "MAX", &max, p.text);
+        disk_metric_tile(ui, p, "READINGS", &stats.count.to_string(), p.muted);
+    });
+    ui.add_space(6.0);
+
+    let data: Vec<(u64, f64)> = points
+        .iter()
+        .filter_map(|point| metric.value(point).map(|value| (point.timestamp, value)))
+        .collect();
+    let chart_size = egui::vec2(ui.available_width().max(240.0), 156.0);
+    let (rect, _) = ui.allocate_exact_size(chart_size, Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, Rounding::same(8.0), p.inset);
+    let plot = Rect::from_min_max(
+        egui::pos2(rect.left() + 58.0, rect.top() + 12.0),
+        egui::pos2(rect.right() - 12.0, rect.bottom() - 24.0),
+    );
+    let (mut y_min, mut y_max) = data.iter().fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(min, max), (_, value)| (min.min(*value), max.max(*value)),
+    );
+    if *metric == disk::DiskHistoryMetric::Health {
+        y_min = 0.0;
+        y_max = 2.0;
+    } else if (y_max - y_min).abs() < f64::EPSILON {
+        let pad = (y_max.abs() * 0.05).max(1.0);
+        y_min = (y_min - pad).max(0.0);
+        y_max = y_max + pad;
+        if y_max <= y_min {
+            y_max = y_min + 1.0;
+        }
+    }
+    let y_span = (y_max - y_min).max(f64::EPSILON);
+    let y_for = |value: f64| -> f32 {
+        plot.bottom() - ((value - y_min) / y_span).clamp(0.0, 1.0) as f32 * plot.height()
+    };
+    for (fraction, tick) in [
+        (0.0_f32, y_max),
+        (0.5_f32, (y_min + y_max) / 2.0),
+        (1.0_f32, y_min),
+    ] {
+        let y = plot.top() + fraction * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0_f32, p.border),
+        );
+        painter.text(
+            egui::pos2(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            metric.format_value(tick),
+            FontId::proportional(10.0),
+            p.faint,
+        );
+    }
+    let x_for = |timestamp: u64, t_min: u64, t_max: u64| -> f32 {
+        if data.len() == 1 || t_max <= t_min {
+            plot.center().x
+        } else {
+            let fraction = (timestamp.saturating_sub(t_min)) as f64 / (t_max - t_min) as f64;
+            plot.left() + fraction as f32 * plot.width()
+        }
+    };
+    let t_min = data.first().map(|(timestamp, _)| *timestamp).unwrap_or(0);
+    let t_max = data.last().map(|(timestamp, _)| *timestamp).unwrap_or(0);
+    let positions: Vec<egui::Pos2> = data
+        .iter()
+        .map(|(timestamp, value)| egui::pos2(x_for(*timestamp, t_min, t_max), y_for(*value)))
+        .collect();
+    if positions.len() >= 2 {
+        painter.add(egui::Shape::line(
+            positions.clone(),
+            Stroke::new(2.0_f32, p.accent),
+        ));
+    }
+    for (index, position) in positions.iter().enumerate() {
+        let radius = if index + 1 == positions.len() { 3.5 } else { 2.5 };
+        painter.circle_filled(*position, radius, p.accent);
+    }
+    if data.len() == 1 {
+        painter.text(
+            egui::pos2(rect.center().x, rect.bottom() - 4.0),
+            Align2::CENTER_BOTTOM,
+            short_timestamp(t_min),
+            FontId::proportional(10.0),
+            p.faint,
+        );
+    } else {
+        painter.text(
+            egui::pos2(plot.left(), rect.bottom() - 4.0),
+            Align2::LEFT_BOTTOM,
+            short_timestamp(t_min),
+            FontId::proportional(10.0),
+            p.faint,
+        );
+        painter.text(
+            egui::pos2(plot.right(), rect.bottom() - 4.0),
+            Align2::RIGHT_BOTTOM,
+            short_timestamp(t_max),
+            FontId::proportional(10.0),
+            p.faint,
+        );
+    }
+    ui.add_space(3.0);
+    ui.add(
+        Label::new(
+            RichText::new("One point per drive scan, oldest on the left. Up to 200 readings are kept per drive on this PC.")
+                .size(11.0)
+                .color(p.faint),
+        )
+        .wrap(),
+    );
+}
+
+fn volume_action_menu_items(
+    ui: &mut Ui,
+    disk: &disk::DiskInfo,
+    is_admin: bool,
+    maintenance_running: bool,
+    request: &mut Option<DiskMaintenanceConfirm>,
+) {
+    let Some(action) = disk::volume_action(disk) else {
+        return;
+    };
+    for letter in &disk.drive_letters {
+        let Some(letter) = disk::normalize_drive_letter(letter) else {
+            continue;
+        };
+        let label = format!("{} {}", action.label(), letter);
+        let enabled = is_admin && !maintenance_running;
+        let item = menu_item(ui, &label, enabled);
+        let item = if !is_admin {
+            item.on_disabled_hover_text(DISK_MAINT_ADMIN_HINT)
+        } else if maintenance_running {
+            item.on_disabled_hover_text(DISK_MAINT_BUSY_HINT)
+        } else {
+            match disk::defrag_command_preview(&letter, action) {
+                Some(preview) => item.on_hover_text(format!("Runs {preview}.")),
+                None => item,
+            }
+        };
+        if item.clicked() {
+            *request = Some(DiskMaintenanceConfirm::from_disk(disk, letter, action));
+        }
+    }
+}
+
+fn disk_detail_ui(
+    ui: &mut Ui,
+    p: &Palette,
+    disk: &disk::DiskInfo,
+    history: Option<&disk::DiskHistoryEntry>,
+    history_metric: &mut disk::DiskHistoryMetric,
+    maint: &mut DiskMaintUi<'_>,
+) {
+    let is_admin = maint.is_admin;
+    let maintenance_running = maint.running;
     ui.set_min_width(ui.available_width());
     ui.add(
         Label::new(
@@ -10537,6 +11660,81 @@ fn disk_detail_ui(ui: &mut Ui, p: &Palette, disk: &disk::DiskInfo, is_admin: boo
         }
     });
     ui.add_space(12.0);
+    detail_caption(ui, p, "DRIVE MAINTENANCE");
+    match disk::volume_action(disk) {
+        Some(action) => {
+            if disk.drive_letters.is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "This drive has no drive letter, so there is no volume to defragment or trim.",
+                        )
+                        .size(12.0)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            } else {
+                let hint = match action {
+                    disk::VolumeAction::Defragment => {
+                        "Defragment puts the pieces of each file back together on a hard drive. It can take minutes to hours. Do not unplug the drive while it runs."
+                    }
+                    disk::VolumeAction::Trim => {
+                        "Trim tells an SSD which blocks are free so it can reuse them. It does not erase your files. Do not unplug the drive while it runs."
+                    }
+                };
+                ui.add(Label::new(RichText::new(hint).size(11.5).color(p.muted)).wrap());
+                ui.add_space(6.0);
+                for letter in &disk.drive_letters {
+                    let Some(normalized) = disk::normalize_drive_letter(letter) else {
+                        continue;
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&normalized)
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(p.text),
+                            )
+                            .selectable(false),
+                        );
+                        let enabled = is_admin && !maintenance_running;
+                        let button =
+                            action_button(ui, p, action.label(), ButtonKind::Secondary, enabled);
+                        let button = if !is_admin {
+                            button.on_disabled_hover_text(DISK_MAINT_ADMIN_HINT)
+                        } else if maintenance_running {
+                            button.on_disabled_hover_text(DISK_MAINT_BUSY_HINT)
+                        } else if let Some(preview) =
+                            disk::defrag_command_preview(&normalized, action)
+                        {
+                            button.on_hover_text(format!("Runs {preview}."))
+                        } else {
+                            button
+                        };
+                        if button.clicked() {
+                            *maint.request =
+                                Some(DiskMaintenanceConfirm::from_disk(disk, normalized.clone(), action));
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+            }
+        }
+        None => {
+            ui.add(
+                Label::new(
+                    RichText::new(disk::volume_action_hint(disk))
+                        .size(12.0)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
+    }
+    ui.add_space(12.0);
+    disk_history_ui(ui, p, history, history_metric);
 
     detail_caption(ui, p, "DRIVE DETAILS");
     info_row(ui, p, "Disk number", &format!("Disk {}", disk.number));
@@ -10657,15 +11855,51 @@ fn spinner_message(ui: &mut Ui, p: &Palette, text: &str) {
     });
 }
 
-fn vt_stat(ui: &mut Ui, p: &Palette, label: &str, count: u32, value_color: Color32) {
-    ui.horizontal(|ui| {
-        ui.add(Label::new(RichText::new(label).size(11.5).color(p.muted)));
-        ui.add(Label::new(
-            RichText::new(count.to_string())
-                .font(semibold(12.0))
-                .color(value_color),
-        ));
-    });
+fn vt_bar_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    count: u32,
+    max_count: u32,
+    color: Color32,
+) {
+    let width = ui.available_width().max(160.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let center_y = rect.center().y;
+    painter.text(
+        egui::pos2(rect.left(), center_y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.0),
+        p.muted,
+    );
+    let bar_left = rect.left() + 90.0;
+    let bar_right = (rect.right() - 34.0).max(bar_left + 24.0);
+    let track = Rect::from_min_max(
+        egui::pos2(bar_left, center_y - 4.0),
+        egui::pos2(bar_right, center_y + 4.0),
+    );
+    painter.rect_filled(track, 2.0, p.border);
+    if count > 0 && max_count > 0 {
+        let fraction = (count as f32 / max_count as f32).clamp(0.0, 1.0);
+        let fill_right = bar_left + ((bar_right - bar_left) * fraction).max(2.0);
+        let fill = Rect::from_min_max(
+            egui::pos2(bar_left, center_y - 4.0),
+            egui::pos2(fill_right, center_y + 4.0),
+        );
+        painter.rect_filled(fill, 2.0, color);
+    }
+    painter.text(
+        egui::pos2(rect.right(), center_y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::monospace(10.5),
+        if count > 0 { p.text } else { p.faint },
+    );
 }
 
 fn usage_value_cell(ui: &mut Ui, p: &Palette, value: Option<String>, empty_hover: &str) {
@@ -11249,35 +12483,128 @@ fn vt_report_ui(
                 VirusTotalStatus::Clean | VirusTotalStatus::Flagged
             ) {
                 ui.add_space(8.0);
-                egui::Grid::new("vt_stats_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 4.0])
-                    .show(ui, |ui| {
-                        vt_stat(
-                            ui,
-                            p,
-                            "Malicious",
-                            report.malicious,
-                            if report.malicious > 0 { p.danger } else { p.text },
+                detail_caption(ui, p, "ENGINE RESULTS");
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "{} engine report{}",
+                            report.reported_total(),
+                            if report.reported_total() == 1 { "" } else { "s" }
+                        ))
+                        .size(11.0)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(2.0);
+                let mut rows: Vec<(&str, u32, Color32)> = vec![
+                    ("Malicious", report.malicious, p.danger),
+                    ("Suspicious", report.suspicious, p.warning),
+                    ("Undetected", report.undetected, p.info),
+                    ("Harmless", report.harmless, p.success),
+                ];
+                if report.type_unsupported > 0 {
+                    rows.push(("Type unsupported", report.type_unsupported, p.faint));
+                }
+                let timeouts = report.timeout.saturating_add(report.confirmed_timeout);
+                if timeouts > 0 {
+                    rows.push(("Timed out", timeouts, p.warning));
+                }
+                if report.failure > 0 {
+                    rows.push(("Failed", report.failure, p.faint));
+                }
+                let max_count = rows
+                    .iter()
+                    .map(|(_, count, _)| *count)
+                    .max()
+                    .unwrap_or(0)
+                    .max(1);
+                for (label, count, color) in rows {
+                    vt_bar_row(ui, p, label, count, max_count, color);
+                }
+                ui.add_space(2.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Bars show the engine reports VirusTotal returned. Counts are not a malware family verdict.")
+                            .size(10.5)
+                            .color(p.faint),
+                    )
+                    .wrap(),
+                );
+
+                if report.detections() > 0 {
+                    ui.add_space(8.0);
+                    detail_caption(ui, p, "WHO FLAGGED IT");
+                    if report.flagged_engines.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new("VirusTotal did not return engine names in this response. Open the report for the per-engine list.")
+                                    .size(11.0)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
                         );
-                        vt_stat(
-                            ui,
-                            p,
-                            "Suspicious",
-                            report.suspicious,
-                            if report.suspicious > 0 { p.warning } else { p.text },
+                    } else {
+                        for finding in &report.flagged_engines {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&finding.engine)
+                                            .font(semibold(11.5))
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                let verdict_color = match finding.verdict {
+                                    virustotal::EngineVerdict::Malicious => p.danger,
+                                    virustotal::EngineVerdict::Suspicious => p.warning,
+                                };
+                                ui.add(Label::new(
+                                    RichText::new(finding.verdict.label())
+                                        .font(semibold(10.5))
+                                        .color(verdict_color),
+                                ));
+                            });
+                            let label = if finding.result.is_empty() {
+                                "No finding label reported"
+                            } else {
+                                finding.result.as_str()
+                            };
+                            ui.add(
+                                Label::new(
+                                    RichText::new(label)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        if report.detections() as usize > report.flagged_engines.len() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!(
+                                        "Showing {} of {} flagged engines. Open the report for the full list.",
+                                        report.flagged_engines.len(),
+                                        report.detections()
+                                    ))
+                                    .size(10.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(3.0);
+                        }
+                        ui.add(
+                            Label::new(
+                                RichText::new("Finding labels are copied from VirusTotal. A label is that engine's own finding name, not a confirmed malware family.")
+                                    .size(10.5)
+                                    .color(p.faint),
+                            )
+                            .wrap(),
                         );
-                        ui.end_row();
-                        vt_stat(ui, p, "Undetected", report.undetected, p.text);
-                        vt_stat(ui, p, "Harmless", report.harmless, p.text);
-                        ui.end_row();
-                    });
-                if report.timeout > 0 {
-                    ui.add(Label::new(
-                        RichText::new(format!("{} engine(s) timed out", report.timeout))
-                            .size(11.0)
-                            .color(p.muted),
-                    ));
+                    }
                 }
             }
 
@@ -11761,303 +13088,4 @@ fn app_detail_panel(
                 .wrap(),
             );
         });
-}
-
-fn speedtest_metric_tile(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    value: &str,
-    value_color: Color32,
-) {
-    egui::Frame::none()
-        .fill(p.inset)
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.add(
-                Label::new(RichText::new(label).font(semibold(9.5)).color(p.faint))
-                    .selectable(false),
-            );
-            ui.add(
-                Label::new(
-                    RichText::new(value)
-                        .font(semibold(16.0))
-                        .color(value_color),
-                )
-                .truncate()
-                .selectable(false),
-            )
-            .on_hover_text(value);
-        });
-}
-
-fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Option<SpeedTestAction> {
-    let mut action = None;
-    card(ui, p, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.add(Label::new(
-                RichText::new("Speed test")
-                    .font(semibold(15.0))
-                    .color(p.text),
-            ));
-            ui.add_space(4.0);
-            pill(ui, p, Some(IC_NETWORK), "Speedtest.net", p.info, p.info_bg);
-        });
-        ui.add_space(4.0);
-        ui.add(
-            Label::new(
-                RichText::new("Measures download speed, upload speed, and idle latency against Speedtest.net. Auto picks the nearest reachable server. Use Find locations or Search to test another area. It runs only when you start it and sends test data to the servers you pick. Download runs for about 13 seconds and upload for about 11 seconds, so a full test on a 2 Gbps line can use up to about 6 GB.")
-                    .size(12.0)
-                    .color(p.muted),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
-
-        let scanning = state.location_scanning;
-        let locked = state.running || scanning;
-        let selected_label = state.location_label();
-        let filter = state.location_query.trim().to_lowercase();
-        let locations = state.locations.clone();
-        let finding = scanning && state.location_scan_query.is_none();
-        let searching = scanning && state.location_scan_query.is_some();
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                Label::new(
-                    RichText::new("Location")
-                        .font(semibold(12.0))
-                        .color(p.muted),
-                )
-                .selectable(false),
-            );
-            ui.add_enabled_ui(!locked, |ui| {
-                let combo = egui::ComboBox::from_id_salt("speedtest_location")
-                    .selected_text(selected_label.clone())
-                    .width(420.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut state.selected_id,
-                            None,
-                            speedtest::AUTO_LOCATION_LABEL,
-                        );
-                        let mut shown = 0usize;
-                        for location in &locations {
-                            if !filter.is_empty() && !location.matches_query(&filter) {
-                                continue;
-                            }
-                            shown += 1;
-                            ui.selectable_value(
-                                &mut state.selected_id,
-                                Some(location.id.clone()),
-                                location.label(),
-                            );
-                        }
-                        if shown == 0 && !filter.is_empty() {
-                            ui.add(
-                                Label::new(
-                                    RichText::new("No loaded matches. Press Enter or click Search to search Speedtest.net.")
-                                        .size(11.5)
-                                        .color(p.faint),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    });
-                let _ = combo.response.on_hover_text(selected_label);
-            });
-            let find = action_button(
-                ui,
-                p,
-                if finding { "Finding…" } else { "Find locations" },
-                ButtonKind::Secondary,
-                !locked,
-            );
-            let find = if scanning {
-                find.on_disabled_hover_text("Wait for the Speedtest.net server request to finish.")
-            } else if locked {
-                find.on_disabled_hover_text("Stop the current test before finding locations.")
-            } else {
-                find.on_hover_text(
-                    "Fetches nearby Speedtest.net servers so you can pick a different location. Auto picks the nearest reachable server.",
-                )
-            };
-            if find.clicked() {
-                action = Some(SpeedTestAction::DiscoverLocations);
-            }
-            if scanning {
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-                let scanning_text = match state.location_scan_query.as_deref() {
-                    Some(query) => format!("Searching Speedtest.net servers for \"{query}\"…"),
-                    None => "Checking Speedtest.net servers…".to_string(),
-                };
-                ui.add(
-                    Label::new(RichText::new(scanning_text).size(11.5).color(p.faint)).wrap(),
-                );
-            }
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                Label::new(
-                    RichText::new("Search location")
-                        .font(semibold(12.0))
-                        .color(p.muted),
-                )
-                .selectable(false),
-            );
-            let field = ui.add_enabled(
-                !locked,
-                egui::TextEdit::singleline(&mut state.location_query)
-                    .hint_text("City or country, for example Japan")
-                    .desired_width(300.0),
-            );
-            let submitted =
-                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if submitted && !locked {
-                action = Some(SpeedTestAction::SearchLocations);
-            }
-            let can_search = !locked && !state.location_query.trim().is_empty();
-            let search = action_button(
-                ui,
-                p,
-                if searching { "Searching…" } else { "Search" },
-                ButtonKind::Secondary,
-                can_search,
-            );
-            let search = if scanning {
-                search.on_disabled_hover_text("Wait for the Speedtest.net server request to finish.")
-            } else if locked {
-                search.on_disabled_hover_text("Stop the current test before searching locations.")
-            } else if state.location_query.trim().is_empty() {
-                search.on_disabled_hover_text("Type a city or country first.")
-            } else {
-                search.on_hover_text(
-                    "Searches Speedtest.net servers by city or country. Press Enter in the field to search.",
-                )
-            };
-            if search.clicked() {
-                action = Some(SpeedTestAction::SearchLocations);
-            }
-            ui.add(
-                Label::new(
-                    RichText::new("Filters the list as you type; press Enter to search Speedtest.net.")
-                        .size(11.5)
-                        .color(p.faint),
-                )
-                .wrap(),
-            );
-        });
-
-        ui.add_space(8.0);
-        if state.running {
-            ui.horizontal_wrapped(|ui| {
-                let stopping = state.stopping;
-                if action_button(
-                    ui,
-                    p,
-                    if stopping { "Stopping…" } else { "Stop test" },
-                    ButtonKind::Secondary,
-                    !stopping,
-                )
-                .clicked()
-                {
-                    action = Some(SpeedTestAction::Stop);
-                }
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-                let phase = state.phase.unwrap_or(speedtest::SpeedPhase::Latency);
-                let status = match (phase, state.live_mbps) {
-                    (speedtest::SpeedPhase::Latency, _) => "Measuring latency…".to_string(),
-                    (_, Some(rate)) => format!(
-                        "{}… {} · {}",
-                        phase.label(),
-                        speedtest::format_speed(rate),
-                        format_bytes(state.transferred_bytes)
-                    ),
-                    (_, None) => format!("{}…", phase.label()),
-                };
-                ui.add(Label::new(RichText::new(status).size(12.5).color(p.muted)).wrap());
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                let run = action_button(
-                    ui,
-                    p,
-                    "Run speed test",
-                    ButtonKind::Primary,
-                    !scanning,
-                );
-                let run = if scanning {
-                    run.on_disabled_hover_text("Wait for the location scan to finish.")
-                } else {
-                    run.on_hover_text(
-                        "Starts a one-time test to Speedtest.net. No test runs automatically.",
-                    )
-                };
-                if run.clicked() {
-                    action = Some(SpeedTestAction::Start);
-                }
-                ui.add(
-                    Label::new(
-                        RichText::new("No test runs automatically.")
-                            .size(11.5)
-                            .color(p.faint),
-                    )
-                    .wrap(),
-                );
-            });
-            if let Some(result) = &state.result {
-                ui.add_space(10.0);
-                if state.notice.is_some() {
-                    detail_caption(ui, p, "PREVIOUS RESULT");
-                }
-                ui.columns(3, |columns| {
-                    speedtest_metric_tile(
-                        &mut columns[0],
-                        p,
-                        "DOWNLOAD",
-                        &speedtest::format_speed(result.download_mbps),
-                        p.accent,
-                    );
-                    speedtest_metric_tile(
-                        &mut columns[1],
-                        p,
-                        "UPLOAD",
-                        &speedtest::format_speed(result.upload_mbps),
-                        p.success,
-                    );
-                    speedtest_metric_tile(
-                        &mut columns[2],
-                        p,
-                        "LATENCY (IDLE)",
-                        &format!("{:.1} ms", result.latency_ms),
-                        p.text,
-                    );
-                });
-                ui.add_space(6.0);
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "Jitter {:.1} ms · Server {} · Used {} down and {} up. Four-connection average; results vary with network load.",
-                            result.jitter_ms,
-                            result.server,
-                            format_bytes(result.download_bytes),
-                            format_bytes(result.upload_bytes)
-                        ))
-                        .size(11.5)
-                        .color(p.faint),
-                    )
-                    .wrap(),
-                );
-            }
-        }
-        if let Some(notice) = &state.notice {
-            ui.add_space(8.0);
-            banner(ui, p, notice.tone, &notice.text);
-        }
-    });
-    action
 }

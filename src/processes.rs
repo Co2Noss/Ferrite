@@ -5,9 +5,10 @@
 //! processes backed by the same executable are only read once.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::cmp::Ordering;
 #[cfg(windows)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -615,6 +616,167 @@ pub fn terminate_processes(targets: &[ProcessTarget]) -> TerminateReport {
     report
 }
 
+/// One row of the process tree view. Each process appears once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessTreeRow {
+    pub pid: u32,
+    /// 0 for top-level rows.
+    pub depth: usize,
+    /// Number of direct child processes in the snapshot.
+    pub child_count: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_tree(
+    index: usize,
+    depth: usize,
+    unique: &[&ProcessInfo],
+    children: &HashMap<u32, Vec<usize>>,
+    collapsed: &HashSet<u32>,
+    visited: &mut [bool],
+    rows: &mut Vec<ProcessTreeRow>,
+) {
+    if visited[index] {
+        return;
+    }
+    visited[index] = true;
+    let process = unique[index];
+    let child_count = children.get(&process.pid).map_or(0, Vec::len);
+    rows.push(ProcessTreeRow {
+        pid: process.pid,
+        depth,
+        child_count,
+    });
+    if collapsed.contains(&process.pid) {
+        // Hide the whole subtree from this view, and remember it as visited so
+        // a cycle fallback pass does not turn hidden children into new roots.
+        if let Some(list) = children.get(&process.pid) {
+            for &child in list {
+                mark_visited(child, unique, children, visited);
+            }
+        }
+        return;
+    }
+    if let Some(list) = children.get(&process.pid) {
+        for &child in list {
+            visit_tree(child, depth + 1, unique, children, collapsed, visited, rows);
+        }
+    }
+}
+
+fn mark_visited(
+    index: usize,
+    unique: &[&ProcessInfo],
+    children: &HashMap<u32, Vec<usize>>,
+    visited: &mut [bool],
+) {
+    if visited[index] {
+        return;
+    }
+    visited[index] = true;
+    if let Some(list) = children.get(&unique[index].pid) {
+        for &child in list {
+            mark_visited(child, unique, children, visited);
+        }
+    }
+}
+
+/// Build a parent-before-child process tree. Siblings use `compare`. Missing
+/// parents and self-parented processes become roots. Cycles are broken safely:
+/// any process not reached from a root starts its own tree. Collapsed rows hide
+/// their descendants. Each PID appears at most once.
+pub fn build_process_tree<F>(
+    processes: &[ProcessInfo],
+    collapsed: &HashSet<u32>,
+    mut compare: F,
+) -> Vec<ProcessTreeRow>
+where
+    F: FnMut(&ProcessInfo, &ProcessInfo) -> Ordering,
+{
+    let mut unique: Vec<&ProcessInfo> = Vec::new();
+    let mut by_pid: HashMap<u32, usize> = HashMap::new();
+    for process in processes {
+        if by_pid.contains_key(&process.pid) {
+            continue;
+        }
+        by_pid.insert(process.pid, unique.len());
+        unique.push(process);
+    }
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, process) in unique.iter().enumerate() {
+        if process.parent_pid == process.pid {
+            continue;
+        }
+        if let Some(&parent_index) = by_pid.get(&process.parent_pid) {
+            children
+                .entry(unique[parent_index].pid)
+                .or_default()
+                .push(index);
+        }
+    }
+    for list in children.values_mut() {
+        list.sort_by(|&left, &right| {
+            compare(unique[left], unique[right])
+                .then_with(|| unique[left].pid.cmp(&unique[right].pid))
+        });
+    }
+    let mut roots: Vec<usize> = unique
+        .iter()
+        .enumerate()
+        .filter(|(_, process)| {
+            process.parent_pid == process.pid || !by_pid.contains_key(&process.parent_pid)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    roots.sort_by(|&left, &right| {
+        compare(unique[left], unique[right])
+            .then_with(|| unique[left].pid.cmp(&unique[right].pid))
+    });
+    let mut visited = vec![false; unique.len()];
+    let mut rows = Vec::with_capacity(unique.len());
+    for index in roots {
+        visit_tree(
+            index,
+            0,
+            &unique,
+            &children,
+            collapsed,
+            &mut visited,
+            &mut rows,
+        );
+    }
+    // Leftover components are cycles. Start each with its sorted first process.
+    loop {
+        let remaining: Vec<usize> = unique
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !visited[*index])
+            .map(|(index, _)| index)
+            .collect();
+        if remaining.is_empty() {
+            break;
+        }
+        let mut start = remaining[0];
+        for &index in &remaining[1..] {
+            let ordering = compare(unique[index], unique[start])
+                .then_with(|| unique[index].pid.cmp(&unique[start].pid));
+            if ordering == Ordering::Less {
+                start = index;
+            }
+        }
+        visit_tree(
+            start,
+            0,
+            &unique,
+            &children,
+            collapsed,
+            &mut visited,
+            &mut rows,
+        );
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +796,76 @@ mod tests {
         ));
         std::fs::write(&path, bytes).expect("write temp file");
         path
+    }
+
+    fn proc(pid: u32, parent_pid: u32, name: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            parent_pid,
+            name: name.to_string(),
+            path: None,
+            hash: HashState::Pending,
+        }
+    }
+
+    #[test]
+    fn builds_process_tree_with_orphans_and_sibling_order() {
+        let processes = vec![
+            proc(10, 1, "explorer.exe"),
+            proc(30, 10, "child-b.exe"),
+            proc(20, 10, "child-a.exe"),
+            proc(40, 20, "grandchild.exe"),
+            proc(1, 9999, "root.exe"),
+            proc(99, 4242, "orphan.exe"),
+            proc(0, 0, "System Idle Process"),
+        ];
+        let rows = build_process_tree(&processes, &HashSet::new(), |a, b| {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        });
+        let pids: Vec<u32> = rows.iter().map(|row| row.pid).collect();
+        assert!(pids.contains(&10) && pids.contains(&30) && pids.contains(&99));
+        assert_eq!(rows.len(), 7);
+        let row = |pid: u32| *rows.iter().find(|row| row.pid == pid).expect("row");
+        assert_eq!(row(1).depth, 0);
+        assert_eq!(row(10).depth, 1);
+        assert_eq!(row(10).child_count, 2);
+        assert_eq!(row(20).depth, 2);
+        assert_eq!(row(40).depth, 3);
+        assert_eq!(row(99).depth, 0);
+        assert_eq!(row(0).depth, 0);
+        let pos = |pid: u32| pids.iter().position(|value| *value == pid).expect("pid");
+        assert!(pos(1) < pos(10));
+        assert!(pos(20) < pos(30), "siblings sort by name");
+        assert!(pos(20) < pos(40));
+
+        let collapsed: HashSet<u32> = [10].into_iter().collect();
+        let rows = build_process_tree(&processes, &collapsed, |a, b| a.pid.cmp(&b.pid));
+        let pids: Vec<u32> = rows.iter().map(|row| row.pid).collect();
+        assert!(pids.contains(&10));
+        assert!(!pids.contains(&20));
+        assert!(!pids.contains(&30));
+        assert!(!pids.contains(&40));
+        let node = rows.iter().find(|row| row.pid == 10).expect("node");
+        assert_eq!(node.child_count, 2);
+    }
+
+    #[test]
+    fn process_tree_handles_cycles_and_duplicate_pids() {
+        let processes = vec![
+            proc(1, 2, "b.exe"),
+            proc(2, 1, "a.exe"),
+            proc(2, 1, "a-duplicate.exe"),
+            proc(3, 1, "leaf.exe"),
+            proc(4, 4, "self.exe"),
+        ];
+        let rows = build_process_tree(&processes, &HashSet::new(), |a, b| a.pid.cmp(&b.pid));
+        let pids: Vec<u32> = rows.iter().map(|row| row.pid).collect();
+        assert_eq!(pids.len(), 4);
+        let mut sorted = pids.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![1, 2, 3, 4]);
+        assert_eq!(rows.iter().filter(|row| row.pid == 2).count(), 1);
+        assert!(rows.iter().all(|row| row.depth <= 3));
     }
 
     #[test]

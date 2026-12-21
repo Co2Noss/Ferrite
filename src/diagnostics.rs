@@ -385,12 +385,12 @@ fn launch_mdsched(tx: &Sender<DiagEvent>) -> DiagOutcome {
 /// One piece of decoded console output. `overwrite` is true when a carriage
 /// return (`\r`) asks the console to redraw the current line in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ConsoleLine {
-    text: String,
-    overwrite: bool,
+pub(crate) struct ConsoleLine {
+    pub(crate) text: String,
+    pub(crate) overwrite: bool,
 }
 
-fn spawn_console_reader<R: Read + Send + 'static>(
+pub(crate) fn spawn_console_reader<R: Read + Send + 'static>(
     reader: Option<R>,
     line_tx: Sender<ConsoleLine>,
     done_tx: Sender<()>,
@@ -433,7 +433,7 @@ fn forward_lines(
     }
 }
 
-fn terminate_process_tree(child: &mut Child) {
+pub(crate) fn terminate_process_tree(child: &mut Child) {
     let pid = child.id();
     let pid_text = pid.to_string();
     let mut taskkill = Command::new(winutil::system32_dir().join("taskkill.exe"));
