@@ -93,6 +93,71 @@ class ReadmeUpdateTests(unittest.TestCase):
             "**2 malicious and 1 suspicious detections out of 63 engines**", result
         )
 
+    def test_flagged_result_includes_chart_and_engine_table(self) -> None:
+        stats = {
+            "malicious": 1,
+            "suspicious": 0,
+            "undetected": 68,
+            "harmless": 0,
+            "type-unsupported": 4,
+        }
+        engines = [
+            {
+                "engine": "Trapmine",
+                "category": "malicious",
+                "result": "Malicious.moderate.ml.score",
+            }
+        ]
+        result = vt.format_result("v0.3.0", SHA, stats, SCAN_TIME, engines)
+        self.assertIn("```mermaid\npie showData\n    title VirusTotal engine results", result)
+        self.assertIn('    "Undetected" : 68', result)
+        self.assertIn('    "Type unsupported" : 4', result)
+        self.assertIn('    "Malicious" : 1', result)
+        self.assertIn("| Trapmine | Malicious | `Malicious.moderate.ml.score` |", result)
+        self.assertIn("not a confirmed malware family", result)
+
+    def test_clean_scan_says_no_engine_flagged_it(self) -> None:
+        result = vt.format_result("v1.2.3", SHA, CLEAN_STATS, SCAN_TIME, [])
+        self.assertIn("No engine flagged this file.", result)
+        self.assertIn('    "Undetected" : 60', result)
+
+    def test_missing_engine_results_are_noted_honestly(self) -> None:
+        result = vt.format_result("v1.2.3", SHA, CLEAN_STATS, SCAN_TIME, None)
+        self.assertIn("did not return the engine breakdown", result)
+        self.assertNotIn("No engine flagged this file.", result)
+
+    def test_engine_table_escapes_text_and_caps_rows(self) -> None:
+        engines = [
+            {
+                "engine": f"Engine|{index}`",
+                "category": "malicious" if index == 0 else "suspicious",
+                "result": "Bad|Label\nnext line",
+            }
+            for index in range(vt.MAX_ENGINE_ROWS + 2)
+        ]
+        result = vt.format_result("v1.2.3", SHA, CLEAN_STATS, SCAN_TIME, engines)
+        self.assertIn("Engine\\|0'", result)
+        self.assertIn("`Bad\\|Label next line`", result)
+        self.assertIn("2 more engines flagged this file", result)
+        self.assertNotIn("Engine|0`", result)
+
+    def test_parse_engine_results_skips_clean_and_sorts_malicious_first(self) -> None:
+        payload = {
+            "data": {
+                "attributes": {
+                    "last_analysis_results": {
+                        "Zeta": {"category": "suspicious", "result": "Heuristic"},
+                        "Alpha": {"category": "malicious", "result": "Trojan"},
+                        "Clean": {"category": "undetected", "result": None},
+                        "Broken": "not an object",
+                    }
+                }
+            }
+        }
+        findings = vt.parse_engine_results(payload)
+        self.assertEqual([item["engine"] for item in findings], ["Alpha", "Zeta"])
+        self.assertIsNone(vt.parse_engine_results({"data": {}}))
+
     def test_zero_engine_verdicts_use_honest_wording(self) -> None:
         result = vt.format_result("v1.0.0", SHA, {}, SCAN_TIME)
         self.assertIn("returned no engine verdicts", result)
@@ -421,8 +486,21 @@ class MainAndApiTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 captured.setdefault("poll_paths", []).append(self.path)
-                body = json.dumps(
-                    {
+                if self.path.startswith("/api/v3/files/"):
+                    payload = {
+                        "data": {
+                            "attributes": {
+                                "last_analysis_results": {
+                                    "Trapmine": {
+                                        "category": "malicious",
+                                        "result": "Malicious.moderate.ml.score",
+                                    }
+                                }
+                            }
+                        }
+                    }
+                else:
+                    payload = {
                         "data": {
                             "attributes": {
                                 "status": "completed",
@@ -431,7 +509,7 @@ class MainAndApiTests(unittest.TestCase):
                             }
                         }
                     }
-                ).encode()
+                body = json.dumps(payload).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -473,6 +551,8 @@ class MainAndApiTests(unittest.TestCase):
                 updated = readme.read_text(encoding="utf-8")
                 self.assertIn("Latest release **v1.2.3**", updated)
                 self.assertIn(f"{vt.REPORT_BASE}", updated)
+                self.assertIn("```mermaid", updated)
+                self.assertIn("| Trapmine | Malicious | `Malicious.moderate.ml.score` |", updated)
                 self.assertNotIn("test-secret-key", output.getvalue())
                 self.assertNotIn("test-secret-key", updated)
         finally:

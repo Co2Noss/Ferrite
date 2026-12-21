@@ -40,6 +40,17 @@ STAT_LABELS = {
     "failure": "failed",
     "type-unsupported": "type-unsupported",
 }
+CHART_LABELS = {
+    "malicious": "Malicious",
+    "suspicious": "Suspicious",
+    "undetected": "Undetected",
+    "harmless": "Harmless",
+    "timeout": "Timeout",
+    "confirmed-timeout": "Confirmed timeout",
+    "failure": "Failed",
+    "type-unsupported": "Type unsupported",
+}
+MAX_ENGINE_ROWS = 15
 
 
 class VirusTotalError(Exception):
@@ -143,18 +154,133 @@ def summarize_scan(stats: dict, scanned: str) -> str:
     )
 
 
+def chart_items(stats: dict) -> list[tuple[str, int]]:
+    if not isinstance(stats, dict):
+        return []
+    items: list[tuple[str, int]] = []
+    for key in stats:
+        if not isinstance(key, str):
+            continue
+        count = stat_value(stats, key)
+        if count <= 0:
+            continue
+        label = CHART_LABELS.get(key, key.replace("_", " ").replace("-", " ").strip().capitalize())
+        label = " ".join(label.replace('"', "'").split())[:40] or "Other"
+        items.append((label, count))
+    # Largest slices first so the main result is easy to find.
+    items.sort(key=lambda item: (-item[1], item[0].casefold()))
+    return items
+
+
+def format_chart(stats: dict) -> str:
+    items = chart_items(stats)
+    if not items:
+        return ""
+    lines = ["```mermaid", "pie showData", "    title VirusTotal engine results"]
+    for label, count in items:
+        lines.append(f'    "{label}" : {count}')
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def markdown_cell(value: object, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    text = text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "'")
+    return text[:limit]
+
+
+def format_engine_section(engine_results: list[dict[str, str]] | None) -> str:
+    if engine_results is None:
+        return (
+            "VirusTotal did not return the engine breakdown for this scan. "
+            "Open the report for the per-engine list."
+        )
+    if not engine_results:
+        return "No engine flagged this file."
+
+    lines = ["| Engine | Verdict | Finding label |", "| --- | --- | --- |"]
+    for item in engine_results[:MAX_ENGINE_ROWS]:
+        category = str(item.get("category", "")).strip().lower()
+        verdict = "Malicious" if category == "malicious" else "Suspicious"
+        engine = markdown_cell(item.get("engine"), 60) or "Unknown engine"
+        result = markdown_cell(item.get("result"), 140)
+        label = f"`{result}`" if result else "No label reported"
+        lines.append(f"| {engine} | {verdict} | {label} |")
+    table = "\n".join(lines)
+    remaining = len(engine_results) - MAX_ENGINE_ROWS
+    if remaining > 0:
+        table += (
+            f"\n\n{remaining} more engine{'s' if remaining != 1 else ''} flagged this file. "
+            "Open the full report for every engine."
+        )
+    table += (
+        "\n\nFinding labels are copied from VirusTotal. A label is that engine's own "
+        "finding name, not a confirmed malware family."
+    )
+    return table
+
+
+def parse_engine_results(payload: object) -> list[dict[str, str]] | None:
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    attributes = data.get("attributes") if isinstance(data, dict) else None
+    results = attributes.get("last_analysis_results") if isinstance(attributes, dict) else None
+    if not isinstance(results, dict):
+        return None
+
+    findings: list[dict[str, str]] = []
+    for engine, entry in results.items():
+        if not isinstance(entry, dict):
+            continue
+        category = str(entry.get("category") or "").strip().lower()
+        if category not in ("malicious", "suspicious"):
+            continue
+        engine_name = " ".join(str(engine).split())[:80]
+        if not engine_name:
+            continue
+        raw_result = entry.get("result")
+        result = " ".join(raw_result.split())[:160] if isinstance(raw_result, str) else ""
+        findings.append({"engine": engine_name, "category": category, "result": result})
+    findings.sort(
+        key=lambda item: (
+            0 if item["category"] == "malicious" else 1,
+            item["engine"].casefold(),
+        )
+    )
+    return findings[:64]
+
+
+def fetch_engine_results(sha256: str, api_key: str) -> list[dict[str, str]] | None:
+    try:
+        payload = api_json(f"{API_BASE}/files/{sha256}", api_key)
+    except VirusTotalError as error:
+        print(f"Warning: could not read the VirusTotal engine breakdown: {error}")
+        return None
+    return parse_engine_results(payload)
+
+
 def format_result(
-    tag: str, sha256: str, stats: dict, timestamp: object = None
+    tag: str,
+    sha256: str,
+    stats: dict,
+    timestamp: object = None,
+    engine_results: list[dict[str, str]] | None = None,
 ) -> str:
     if not TAG_PATTERN.fullmatch(tag):
         raise VirusTotalError(f"Invalid release tag: {tag!r}.")
     if not SHA256_PATTERN.fullmatch(sha256):
         raise VirusTotalError("Refusing to write an invalid SHA-256 digest to README.md.")
     summary = summarize_scan(stats, scan_date(timestamp))
-    return (
+    parts = [
         f"Latest release **{tag}**: {summary} "
         f"[View the VirusTotal report]({REPORT_BASE}{sha256})."
-    )
+    ]
+    chart = format_chart(stats)
+    if chart:
+        parts.append(chart)
+    parts.append(format_engine_section(engine_results))
+    return "\n\n".join(parts)
 
 
 def retag_section(section: str, tag: str) -> str:
@@ -170,7 +296,12 @@ def retag_section(section: str, tag: str) -> str:
 
 
 def update_readme_text(
-    text: str, tag: str, sha256: str, stats: dict, timestamp: object = None
+    text: str,
+    tag: str,
+    sha256: str,
+    stats: dict,
+    timestamp: object = None,
+    engine_results: list[dict[str, str]] | None = None,
 ) -> str:
     if not TAG_PATTERN.fullmatch(tag):
         raise VirusTotalError(f"Invalid release tag: {tag!r}.")
@@ -179,7 +310,11 @@ def update_readme_text(
     if hash_recorded(text, sha256):
         updated_section = retag_section(section, tag)
     else:
-        updated_section = "\n" + format_result(tag, sha256, stats, timestamp) + "\n"
+        updated_section = (
+            "\n"
+            + format_result(tag, sha256, stats, timestamp, engine_results)
+            + "\n"
+        )
     if updated_section == section:
         return text
     return text[: start + len(START_MARKER)] + updated_section + text[end:]
@@ -382,7 +517,10 @@ def main(argv: list[str] | None = None) -> int:
             f"VirusTotal analysis queued. Polling every {POLL_INTERVAL_SECONDS} seconds..."
         )
         stats, timestamp = wait_for_analysis(analysis_id, api_key)
-        updated = update_readme_text(readme_text, args.tag, sha256, stats, timestamp)
+        engine_results = fetch_engine_results(sha256, api_key)
+        updated = update_readme_text(
+            readme_text, args.tag, sha256, stats, timestamp, engine_results
+        )
         if updated == readme_text:
             print("README.md already records this VirusTotal result; no update written.")
             return 0
