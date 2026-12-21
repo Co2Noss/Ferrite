@@ -666,7 +666,7 @@ const screenshotsSection = hasScreenshotsSection
     </div>
     ${mediaBlock}
     ${screenshots.length ? `<div class="shot-grid">${screenshots.map((shot) => galleryButton(shot, 'screenshots')).join('\n')}</div>` : ''}
-    ${screenshots.length ? `<p class="section-note">${icon('info')}<span>Screenshots come from a test Windows 11 session. The user folder path on the Cleaner page is blurred, and no personal details are shown.</span></p>` : ''}
+    ${screenshots.length ? `<p class="section-note">${icon('info')}<span>Screenshots are sanitized captures from a real Windows 11 PC. The user folder path on the Cleaner page is blurred, and no personal details are shown.</span></p>` : ''}
   </div>
 </section>`
   : '';

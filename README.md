@@ -103,7 +103,7 @@ The chart counts every engine report VirusTotal returned. The table lists the en
 
 ## 🖼️ Screenshots
 
-These screenshots come from a test Windows 11 session. The user folder path on the Cleaner page and the drive model names on the Disk tools page are blurred. No computer name, user name, email address, IP address, or drive serial number is shown.
+These screenshots are sanitized captures from a real Windows 11 PC. The user folder path on the Cleaner page and the drive model names on the Disk tools page are blurred. No computer name, user name, email address, IP address, or drive serial number is shown.
 
 Click a screenshot or its caption to enlarge it in place. Click the caption again to close it.
 
