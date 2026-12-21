@@ -30,6 +30,7 @@ pub mod uninstaller;
 pub mod util;
 pub mod savings;
 pub mod security;
+pub mod speedtest;
 pub mod virustotal;
 #[cfg(windows)]
 pub mod ui;

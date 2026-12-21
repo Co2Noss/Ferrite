@@ -74,7 +74,7 @@
     },
     "Network optimizer": {
       "icon": "globe",
-      "summary": "Change TCP settings and flush DNS."
+      "summary": "Change TCP settings, flush DNS, and run a Speedtest.net test against Auto or a server you pick."
     },
     "Process auditor and VirusTotal integration": {
       "icon": "activity",

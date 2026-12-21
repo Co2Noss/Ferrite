@@ -42,7 +42,7 @@ Ferrite packs the Windows 11 tools you normally track down one by one into a sin
 | **Cleanup** | Temp files, caches, privacy data, duplicate files, and folder maps |
 | **Checks** | Read-only security checks, Defender definition age, quick scan, and BSOD history |
 | **Health** | Drive health, S.M.A.R.T. and NVMe data, health history, and startup impact |
-| **Speed** | RAM booster, TCP tweaks, and DNS flush |
+| **Speed** | RAM booster, TCP tweaks, DNS flush, and a Speedtest.net test |
 | **Processes** | Apps and tree views, per-process network, VirusTotal chart, and flagged-engine list |
 
 ## 🧲 Why the Name Ferrite?
@@ -153,7 +153,7 @@ Click a screenshot or its caption to enlarge it in place. Click the caption agai
 
 ### Navigation and right-click menus
 
-- Right-click empty page space for actions that fit that page, such as refresh, scan, or clean.
+- Right-click empty page space for actions that fit that page, such as refresh, scan, clean, or start and stop the speed test.
 - Right-click rows in Processes, Uninstaller, Startup, BSOD, Disk tools, and Files for item actions and copy commands. The clicked item stays selected.
 - Use the sidebar chevron to fold the 220 px sidebar down to a 64 px icon rail. Hover an icon for its page name. The shield at the bottom shows your access level and, for standard users, how to run as administrator.
 
@@ -227,6 +227,9 @@ Every location is measured before deletion. Cleaning asks for confirmation and r
 ### Network optimizer
 
 - Lists adapters with IP address and TCP tweak state. **Apply low-latency tweak** sets `TcpAckFrequency=1`, `TCPNoDelay=1`, and `TcpDelAckTicks=0` after confirmation; **Restore defaults** removes them. **Reset autotuning** runs `netsh int tcp set global autotuninglevel=normal`. **Flush DNS cache** runs `ipconfig /flushdns`.
+- **Speed test** contacts Speedtest.net only after you click **Run speed test**. **Auto (nearest)** probes up to five nearby HTTPS servers and tests the first reachable one. **Find locations** loads up to 20 HTTPS servers; **Search** sends your trimmed search text (up to 80 characters) to the same server list.
+- The test measures idle latency, then download for about 13 seconds and upload for about 11 seconds over four HTTPS connections. Request sizes adapt from 100 kB to 25 MB; the first second is warm-up. A 2 Gbps line can use about 6 GB total. Redirects are refused. Results show Mbps, median idle latency, jitter, the server name, and data used. It needs no Administrator rights, and the server list and your pick last for the current session only.
+- Adapter actions change local Windows settings only. **Find locations**, **Search**, and **Run speed test** contact Speedtest.net only after you click them. Nothing runs when the page opens.
 
 ### Process auditor and VirusTotal integration
 
@@ -256,7 +259,7 @@ Free API keys have low request quotas. When VirusTotal answers HTTP 429, Ferrite
 
 - Windows 11 (64-bit). Windows 10 22H2 should also work.
 - A working OpenGL driver for the `glow` renderer.
-- Internet access for VirusTotal lookups.
+- Internet access for VirusTotal lookups and the optional Speedtest.net test.
 - For building: Rust stable 1.80 or newer with the MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio 2022 Build Tools with the **Desktop development with C++** workload, and a Windows 10/11 SDK.
 - Ferrite asks for Administrator rights through the normal UAC prompt when it starts. If you decline, it opens as a standard user. Admin rights are needed for per-process network rates, ending elevated processes, machine installer cache cleanup, all-users startup entries, adapter changes, S.M.A.R.T. thresholds, some USB drive bridges, BitLocker status, and the Security quick scan.
 - Only one copy of Ferrite runs at a time in a Windows session. A second launch exits without opening another window, including during the UAC handoff.
@@ -345,6 +348,7 @@ src/privacy.rs             Built-in privacy catalog and guarded cleanup
 src/startup.rs             Startup entries and impact log parsing
 src/ram.rs                 Memory status and working-set trimming
 src/nic.rs                 Network adapters, TCP tweak, autotuning, DNS flush
+src/speedtest.rs           Speedtest.net latency, download, and upload test
 src/processes.rs           Process list, tree order, SHA-256 hashing, verified end/restart
 src/netusage.rs            Per-process network rates from local ETW
 src/virustotal.rs          Hash-only lookup, response parsing, engine findings

@@ -30,6 +30,7 @@ use crate::ram::{self, MemoryStatus};
 use crate::savings;
 use crate::secrets;
 use crate::security;
+use crate::speedtest;
 use crate::startup::{self, StartupEntry};
 use crate::uninstaller::{self, InstalledApp};
 use crate::util::{
@@ -679,7 +680,7 @@ impl Section {
             Section::Uninstaller => "Look through installed apps and start their official uninstallers.",
             Section::Startup => "See what starts with Windows and switch entries on or off.",
             Section::Ram => "Trim cached RAM when you click, or let the booster do it when free memory runs low.",
-            Section::Network => "Check adapters and change TCP settings.",
+            Section::Network => "Check adapters, run a speed test, and change TCP settings.",
         }
     }
 
@@ -1946,6 +1947,68 @@ struct NicState {
     notice: Option<Notice>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeedTestAction {
+    Start,
+    Stop,
+    DiscoverLocations,
+    SearchLocations,
+}
+
+struct SpeedTestState {
+    running: bool,
+    stopping: bool,
+    phase: Option<speedtest::SpeedPhase>,
+    live_mbps: Option<f64>,
+    transferred_bytes: u64,
+    result: Option<speedtest::SpeedTestResult>,
+    notice: Option<Notice>,
+    cancel: Option<Arc<AtomicBool>>,
+    rx: Option<Receiver<speedtest::SpeedTestEvent>>,
+    locations: Vec<speedtest::SpeedLocation>,
+    selected_id: Option<String>,
+    location_scanning: bool,
+    location_rx: Option<Receiver<Result<Vec<speedtest::SpeedLocation>, String>>>,
+    location_query: String,
+    location_scan_query: Option<String>,
+}
+
+impl SpeedTestState {
+    fn new() -> Self {
+        Self {
+            running: false,
+            stopping: false,
+            phase: None,
+            live_mbps: None,
+            transferred_bytes: 0,
+            result: None,
+            notice: None,
+            cancel: None,
+            rx: None,
+            locations: Vec::new(),
+            selected_id: None,
+            location_scanning: false,
+            location_rx: None,
+            location_query: String::new(),
+            location_scan_query: None,
+        }
+    }
+
+    fn selected_location(&self) -> Option<speedtest::SpeedLocation> {
+        let id = self.selected_id.as_deref()?;
+        self.locations
+            .iter()
+            .find(|location| location.id == id)
+            .cloned()
+    }
+
+    fn location_label(&self) -> String {
+        self.selected_location()
+            .map(|location| location.label())
+            .unwrap_or_else(|| speedtest::AUTO_LOCATION_LABEL.to_string())
+    }
+}
+
 struct FerriteApp {
     section: Section,
     nav_collapsed: bool,
@@ -1970,6 +2033,7 @@ struct FerriteApp {
     security: SecurityState,
     ram: RamState,
     nic: NicState,
+    speedtest: SpeedTestState,
 }
 
 // ---------------------------------------------------------------------------
@@ -2154,6 +2218,7 @@ impl FerriteApp {
                 confirm: None,
                 notice: None,
             },
+            speedtest: SpeedTestState::new(),
             processes: ProcessState {
                 processes: Vec::new(),
                 rx: None,
@@ -2335,6 +2400,8 @@ impl FerriteApp {
             || self.security.quick_scan_rx.is_some()
             || self.ram.trimming
             || self.nic.busy
+            || self.speedtest.running
+            || self.speedtest.location_scanning
     }
 
     // --- Worker starts ---
@@ -2902,6 +2969,78 @@ impl FerriteApp {
             };
             let _ = tx.send(result);
         });
+    }
+
+    // --- Speed test workers ---
+
+    fn start_speedtest(&mut self) {
+        if self.speedtest.running || self.speedtest.location_scanning {
+            return;
+        }
+        let target = self.speedtest.selected_location();
+        self.speedtest.running = true;
+        self.speedtest.stopping = false;
+        self.speedtest.phase = Some(speedtest::SpeedPhase::Latency);
+        self.speedtest.live_mbps = None;
+        self.speedtest.transferred_bytes = 0;
+        self.speedtest.notice = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.speedtest.cancel = Some(cancel.clone());
+        self.speedtest.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.speedtest.rx = Some(rx);
+        thread::spawn(move || {
+            speedtest::run_with_location(target.as_ref(), &cancel, &tx);
+        });
+    }
+
+    fn start_location_scan(&mut self, query: Option<String>) {
+        if self.speedtest.location_scanning || self.speedtest.running {
+            return;
+        }
+        if query.is_none() {
+            self.speedtest.location_query.clear();
+        }
+        let query = match query {
+            Some(query) => {
+                let bounded: String = query
+                    .trim()
+                    .chars()
+                    .take(speedtest::MAX_SEARCH_CHARS)
+                    .collect();
+                let bounded = bounded.trim().to_string();
+                if bounded.is_empty() {
+                    self.speedtest.notice = Some(Notice::warning("Type a city or country to search."));
+                    return;
+                }
+                Some(bounded)
+            }
+            None => None,
+        };
+        self.speedtest.location_scanning = true;
+        self.speedtest.location_scan_query = query.clone();
+        self.speedtest.notice = None;
+        let (tx, rx) = mpsc::channel();
+        self.speedtest.location_rx = Some(rx);
+        thread::spawn(move || {
+            let result = match query.as_deref() {
+                Some(query) => speedtest::search_locations(query),
+                None => speedtest::discover_locations(),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_location_search(&mut self) {
+        let query = self.speedtest.location_query.clone();
+        self.start_location_scan(Some(query));
+    }
+
+    fn stop_speedtest(&mut self) {
+        if let Some(cancel) = &self.speedtest.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.speedtest.stopping = true;
+        }
     }
 
     // --- Disk maintenance workers (defrag and TRIM) ---
@@ -4084,6 +4223,114 @@ impl FerriteApp {
             Some(NicAction::ApplyLowLatency) | Some(NicAction::RestoreLowLatency)
         ) {
             self.reload_nic_interfaces();
+        }
+    }
+
+    fn poll_location_scan(&mut self) {
+        let result = match &self.speedtest.location_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            },
+            None => return,
+        };
+        self.speedtest.location_rx = None;
+        self.speedtest.location_scanning = false;
+        let query = self.speedtest.location_scan_query.take();
+        match result {
+            Some(Ok(locations)) => {
+                let count = locations.len();
+                self.speedtest.locations = locations;
+                if let Some(selected) = &self.speedtest.selected_id {
+                    if !self
+                        .speedtest
+                        .locations
+                        .iter()
+                        .any(|location| &location.id == selected)
+                    {
+                        self.speedtest.selected_id = None;
+                    }
+                }
+                let noun = if count == 1 { "server" } else { "servers" };
+                let notice = match query {
+                    Some(query) => format!(
+                        "Found {count} Speedtest.net {noun} for \"{query}\". Open the Location list to choose one."
+                    ),
+                    None => format!(
+                        "Found {count} Speedtest.net {noun}. Keep Auto (nearest) or choose one."
+                    ),
+                };
+                self.speedtest.notice = Some(Notice::info(notice));
+            }
+            Some(Err(message)) => {
+                self.speedtest.notice = Some(Notice::warning(message));
+            }
+            None => {
+                self.speedtest.notice = Some(Notice::error(
+                    "The location scan stopped unexpectedly. Try again.",
+                ));
+            }
+        }
+    }
+
+    fn poll_speedtest(&mut self) {
+        self.poll_location_scan();
+        let mut progress_events = Vec::new();
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.speedtest.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(speedtest::SpeedTestEvent::Progress(progress)) => {
+                        progress_events.push(progress);
+                    }
+                    Ok(speedtest::SpeedTestEvent::Finished(outcome)) => {
+                        finished = Some(outcome);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+        for progress in progress_events {
+            self.speedtest.phase = Some(progress.phase);
+            self.speedtest.live_mbps = progress.current_mbps;
+            self.speedtest.transferred_bytes = progress.transferred_bytes;
+        }
+        if finished.is_none() && !disconnected {
+            return;
+        }
+        let outcome = match finished {
+            Some(outcome) => outcome,
+            None => speedtest::SpeedOutcome::Failed(
+                "The speed test worker stopped unexpectedly. Try again.".to_string(),
+            ),
+        };
+        self.speedtest.rx = None;
+        self.speedtest.cancel = None;
+        self.speedtest.running = false;
+        self.speedtest.stopping = false;
+        self.speedtest.phase = None;
+        self.speedtest.live_mbps = None;
+        self.speedtest.transferred_bytes = 0;
+        match outcome {
+            speedtest::SpeedOutcome::Completed(result) => {
+                self.speedtest.result = Some(result);
+                self.speedtest.notice = None;
+            }
+            speedtest::SpeedOutcome::Cancelled => {
+                self.speedtest.notice = Some(Notice::info("Speed test stopped."));
+            }
+            speedtest::SpeedOutcome::Failed(message) => {
+                self.speedtest.notice = Some(Notice::error(message));
+            }
         }
     }
 
@@ -9739,6 +9986,11 @@ impl FerriteApp {
         let mut request_action: Option<NicAction> = None;
         let admin = self.is_admin;
         let nic_busy = self.nic.busy;
+        let speed_running = self.speedtest.running;
+        let speed_stopping = self.speedtest.stopping;
+        let speed_scanning = self.speedtest.location_scanning;
+        let mut start_speedtest = false;
+        let mut stop_speedtest = false;
         page_context_menu(ui, "network_page", |ui| {
             if menu_item(ui, "Refresh adapters", !nic_busy).clicked() {
                 refresh_clicked = true;
@@ -9777,6 +10029,37 @@ impl FerriteApp {
             };
             if autotune.clicked() {
                 request_action = Some(NicAction::ResetAutotuning);
+            }
+            ui.separator();
+            if speed_running {
+                let label = if speed_stopping {
+                    "Stopping speed test…"
+                } else {
+                    "Stop speed test"
+                };
+                let stop = menu_item(ui, label, !speed_stopping);
+                let stop = if speed_stopping {
+                    stop.on_disabled_hover_text("The speed test is stopping now.")
+                } else {
+                    stop
+                };
+                if stop.clicked() {
+                    stop_speedtest = true;
+                }
+            } else {
+                let run = menu_item(ui, "Run speed test", !speed_scanning);
+                let run = if speed_scanning {
+                    run.on_disabled_hover_text(
+                        "Checking Speedtest.net servers. Wait for the request to finish.",
+                    )
+                } else {
+                    run.on_hover_text(
+                        "Measures download, upload, and latency to Speedtest.net. Sends test data to the selected Speedtest.net server.",
+                    )
+                };
+                if run.clicked() {
+                    start_speedtest = true;
+                }
             }
         });
 
@@ -9822,7 +10105,7 @@ impl FerriteApp {
                 ui,
                 p,
                 Tone::Info,
-                "Network changes need Administrator rights. Use Run as administrator in the sidebar. Flush DNS cache works for a standard user.",
+                "Network changes need Administrator rights. Use Run as administrator in the sidebar. Flush DNS cache and the speed test work for a standard user.",
             );
         }
         if let Some(notice) = self.nic.notice.clone() {
@@ -9833,10 +10116,13 @@ impl FerriteApp {
 
         let interfaces = self.nic.interfaces.clone();
         let mut selected = self.nic.selected.clone();
+        let mut speed_action: Option<SpeedTestAction> = None;
         ScrollArea::vertical()
             .id_salt("network_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                speed_action = speedtest_card(ui, p, &mut self.speedtest);
+                ui.add_space(10.0);
                 ui.add(
                     Label::new(
                         RichText::new("The low-latency tweak adds three TCP registry values to the adapters you pick. Some games and apps may respond faster, and CPU use can rise a little. Restore defaults removes the values. You may need to restart Windows or reset the adapter.")
@@ -9880,6 +10166,19 @@ impl FerriteApp {
                 }
             });
         self.nic.selected = selected;
+
+        if start_speedtest || speed_action == Some(SpeedTestAction::Start) {
+            self.start_speedtest();
+        }
+        if stop_speedtest || speed_action == Some(SpeedTestAction::Stop) {
+            self.stop_speedtest();
+        }
+        if speed_action == Some(SpeedTestAction::DiscoverLocations) {
+            self.start_location_scan(None);
+        }
+        if speed_action == Some(SpeedTestAction::SearchLocations) {
+            self.start_location_search();
+        }
 
         if refresh_clicked {
             self.nic.loaded = false;
@@ -10852,6 +11151,7 @@ impl eframe::App for FerriteApp {
         self.poll_security();
         self.poll_ram();
         self.poll_nic();
+        self.poll_speedtest();
 
         if let Some((_, at)) = &self.global_notice {
             if at.elapsed() > Duration::from_secs(14) {
@@ -13088,4 +13388,303 @@ fn app_detail_panel(
                 .wrap(),
             );
         });
+}
+
+fn speedtest_metric_tile(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+) {
+    egui::Frame::none()
+        .fill(p.inset)
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(
+                Label::new(RichText::new(label).font(semibold(9.5)).color(p.faint))
+                    .selectable(false),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(value)
+                        .font(semibold(16.0))
+                        .color(value_color),
+                )
+                .truncate()
+                .selectable(false),
+            )
+            .on_hover_text(value);
+        });
+}
+
+fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Option<SpeedTestAction> {
+    let mut action = None;
+    card(ui, p, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(
+                RichText::new("Speed test")
+                    .font(semibold(15.0))
+                    .color(p.text),
+            ));
+            ui.add_space(4.0);
+            pill(ui, p, Some(IC_NETWORK), "Speedtest.net", p.info, p.info_bg);
+        });
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new("Measures download speed, upload speed, and idle latency against Speedtest.net. Auto picks the nearest reachable server. Use Find locations or Search to test another area. It runs only when you start it and sends test data to the servers you pick. Download runs for about 13 seconds and upload for about 11 seconds, so a full test on a 2 Gbps line can use up to about 6 GB.")
+                    .size(12.0)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+
+        let scanning = state.location_scanning;
+        let locked = state.running || scanning;
+        let selected_label = state.location_label();
+        let filter = state.location_query.trim().to_lowercase();
+        let locations = state.locations.clone();
+        let finding = scanning && state.location_scan_query.is_none();
+        let searching = scanning && state.location_scan_query.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Location")
+                        .font(semibold(12.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+            ui.add_enabled_ui(!locked, |ui| {
+                let combo = egui::ComboBox::from_id_salt("speedtest_location")
+                    .selected_text(selected_label.clone())
+                    .width(420.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.selected_id,
+                            None,
+                            speedtest::AUTO_LOCATION_LABEL,
+                        );
+                        let mut shown = 0usize;
+                        for location in &locations {
+                            if !filter.is_empty() && !location.matches_query(&filter) {
+                                continue;
+                            }
+                            shown += 1;
+                            ui.selectable_value(
+                                &mut state.selected_id,
+                                Some(location.id.clone()),
+                                location.label(),
+                            );
+                        }
+                        if shown == 0 && !filter.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("No loaded matches. Press Enter or click Search to search Speedtest.net.")
+                                        .size(11.5)
+                                        .color(p.faint),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                let _ = combo.response.on_hover_text(selected_label);
+            });
+            let find = action_button(
+                ui,
+                p,
+                if finding { "Finding…" } else { "Find locations" },
+                ButtonKind::Secondary,
+                !locked,
+            );
+            let find = if scanning {
+                find.on_disabled_hover_text("Wait for the Speedtest.net server request to finish.")
+            } else if locked {
+                find.on_disabled_hover_text("Stop the current test before finding locations.")
+            } else {
+                find.on_hover_text(
+                    "Fetches nearby Speedtest.net servers so you can pick a different location. Auto picks the nearest reachable server.",
+                )
+            };
+            if find.clicked() {
+                action = Some(SpeedTestAction::DiscoverLocations);
+            }
+            if scanning {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                let scanning_text = match state.location_scan_query.as_deref() {
+                    Some(query) => format!("Searching Speedtest.net servers for \"{query}\"…"),
+                    None => "Checking Speedtest.net servers…".to_string(),
+                };
+                ui.add(
+                    Label::new(RichText::new(scanning_text).size(11.5).color(p.faint)).wrap(),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Search location")
+                        .font(semibold(12.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+            let field = ui.add_enabled(
+                !locked,
+                egui::TextEdit::singleline(&mut state.location_query)
+                    .hint_text("City or country, for example Japan")
+                    .desired_width(300.0),
+            );
+            let submitted =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if submitted && !locked {
+                action = Some(SpeedTestAction::SearchLocations);
+            }
+            let can_search = !locked && !state.location_query.trim().is_empty();
+            let search = action_button(
+                ui,
+                p,
+                if searching { "Searching…" } else { "Search" },
+                ButtonKind::Secondary,
+                can_search,
+            );
+            let search = if scanning {
+                search.on_disabled_hover_text("Wait for the Speedtest.net server request to finish.")
+            } else if locked {
+                search.on_disabled_hover_text("Stop the current test before searching locations.")
+            } else if state.location_query.trim().is_empty() {
+                search.on_disabled_hover_text("Type a city or country first.")
+            } else {
+                search.on_hover_text(
+                    "Searches Speedtest.net servers by city or country. Press Enter in the field to search.",
+                )
+            };
+            if search.clicked() {
+                action = Some(SpeedTestAction::SearchLocations);
+            }
+            ui.add(
+                Label::new(
+                    RichText::new("Filters the list as you type; press Enter to search Speedtest.net.")
+                        .size(11.5)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+        });
+
+        ui.add_space(8.0);
+        if state.running {
+            ui.horizontal_wrapped(|ui| {
+                let stopping = state.stopping;
+                if action_button(
+                    ui,
+                    p,
+                    if stopping { "Stopping…" } else { "Stop test" },
+                    ButtonKind::Secondary,
+                    !stopping,
+                )
+                .clicked()
+                {
+                    action = Some(SpeedTestAction::Stop);
+                }
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                let phase = state.phase.unwrap_or(speedtest::SpeedPhase::Latency);
+                let status = match (phase, state.live_mbps) {
+                    (speedtest::SpeedPhase::Latency, _) => "Measuring latency…".to_string(),
+                    (_, Some(rate)) => format!(
+                        "{}… {} · {}",
+                        phase.label(),
+                        speedtest::format_speed(rate),
+                        format_bytes(state.transferred_bytes)
+                    ),
+                    (_, None) => format!("{}…", phase.label()),
+                };
+                ui.add(Label::new(RichText::new(status).size(12.5).color(p.muted)).wrap());
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let run = action_button(
+                    ui,
+                    p,
+                    "Run speed test",
+                    ButtonKind::Primary,
+                    !scanning,
+                );
+                let run = if scanning {
+                    run.on_disabled_hover_text("Wait for the location scan to finish.")
+                } else {
+                    run.on_hover_text(
+                        "Starts a one-time test to Speedtest.net. No test runs automatically.",
+                    )
+                };
+                if run.clicked() {
+                    action = Some(SpeedTestAction::Start);
+                }
+                ui.add(
+                    Label::new(
+                        RichText::new("No test runs automatically.")
+                            .size(11.5)
+                            .color(p.faint),
+                    )
+                    .wrap(),
+                );
+            });
+            if let Some(result) = &state.result {
+                ui.add_space(10.0);
+                if state.notice.is_some() {
+                    detail_caption(ui, p, "PREVIOUS RESULT");
+                }
+                ui.columns(3, |columns| {
+                    speedtest_metric_tile(
+                        &mut columns[0],
+                        p,
+                        "DOWNLOAD",
+                        &speedtest::format_speed(result.download_mbps),
+                        p.accent,
+                    );
+                    speedtest_metric_tile(
+                        &mut columns[1],
+                        p,
+                        "UPLOAD",
+                        &speedtest::format_speed(result.upload_mbps),
+                        p.success,
+                    );
+                    speedtest_metric_tile(
+                        &mut columns[2],
+                        p,
+                        "LATENCY (IDLE)",
+                        &format!("{:.1} ms", result.latency_ms),
+                        p.text,
+                    );
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "Jitter {:.1} ms · Server {} · Used {} down and {} up. Four-connection average; results vary with network load.",
+                            result.jitter_ms,
+                            result.server,
+                            format_bytes(result.download_bytes),
+                            format_bytes(result.upload_bytes)
+                        ))
+                        .size(11.5)
+                        .color(p.faint),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+        if let Some(notice) = &state.notice {
+            ui.add_space(8.0);
+            banner(ui, p, notice.tone, &notice.text);
+        }
+    });
+    action
 }
