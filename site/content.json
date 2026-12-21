@@ -8,65 +8,65 @@
   "screenshots": {
     "overview": {
       "title": "Overview",
-      "caption": "The system overview with your storage-freed total and a shortcut to every tool."
+      "caption": "The home page, with the storage Ferrite has freed and a shortcut to every tool."
     },
     "security-checks": {
       "title": "Security checks",
-      "caption": "Read-only checks for Microsoft Defender, firewall profiles, updates, and other Windows security settings."
+      "caption": "Read-only checks for Defender, firewall profiles, updates, and a few other Windows security settings."
     },
     "repair-diagnostics": {
       "title": "Repair & diagnostics",
-      "caption": "DISM, System File Checker, dxdiag, and Windows Memory Diagnostic in one place, with clear Admin badges."
+      "caption": "DISM, SFC, dxdiag, and Windows Memory Diagnostic in one place, with clear Admin badges."
     },
     "cleaner": {
       "title": "Smart cleanup",
-      "caption": "Measured cleanup categories with sizes and Admin badges. The user folder path is blurred."
+      "caption": "Pick what to clean, measure it first, and check the size before you delete anything. The user folder path is blurred."
     }
   },
   "features": {
     "Navigation and right-click menus": {
       "icon": "mouse",
-      "summary": "Move faster with right-click menus on every page and on rows, plus a sidebar that collapses to an icon rail."
+      "summary": "Right-click any page or row for the actions you need. The sidebar folds down to icons when you want more room."
     },
     "Storage freed total": {
       "icon": "pie",
-      "summary": "See how much disk space Ferrite has actually freed on this PC, kept in a local running total."
+      "summary": "A running total of the disk space Ferrite has actually freed on this PC. It stays on your PC."
     },
     "Diagnostics": {
       "icon": "wrench",
-      "summary": "Run DISM, System File Checker, DirectX Diagnostic Tool, and Windows Memory Diagnostic with live output."
+      "summary": "Run DISM, System File Checker, dxdiag, and Windows Memory Diagnostic and watch the output as it comes in."
     },
     "Security checks": {
       "icon": "shield",
-      "summary": "Review key Windows security settings in one read-only page without changing anything."
+      "summary": "Check selected Windows security settings on this PC. Ferrite only reads them and never changes them."
     },
     "BSOD analyzer": {
       "icon": "alert",
-      "summary": "Read crash history, stop codes, and dump files, and analyze a dump with WinDbg when it is installed."
+      "summary": "Read past crash codes and dump files. If WinDbg is installed, send a dump through !analyze and see the likely driver."
     },
     "Disk tools": {
       "icon": "hard-drive",
-      "summary": "Inspect physical drives with S.M.A.R.T. and NVMe health data, temperature, and power-on hours."
+      "summary": "Check drive health, temperature, power-on hours, and S.M.A.R.T. or NVMe data for the drives Windows reports."
     },
     "Smart temp and cache cleanup": {
       "icon": "sparkles",
-      "summary": "Measure temp files and caches first, then remove only the contents you select after you confirm."
+      "summary": "Measure temp files and caches first. Then delete only the contents you picked, with locked files skipped."
     },
     "Files, duplicates, and app caches": {
       "icon": "folder",
-      "summary": "Map folder sizes, find large files and duplicates, and clear app caches and browser data."
+      "summary": "Map folder sizes, find big files and duplicates, clear app caches, and clean browser and app data."
     },
     "Startup apps": {
       "icon": "power",
-      "summary": "See what starts with Windows and enable or disable entries without deleting anything."
+      "summary": "See what starts with Windows and switch entries on or off without deleting anything."
     },
     "RAM booster": {
       "icon": "cpu",
-      "summary": "Clear cached working sets on demand, or trim memory automatically while Ferrite is open."
+      "summary": "Clear cached RAM when you click, or let the booster trim it while Ferrite is open and free memory runs low."
     },
     "Network optimizer": {
       "icon": "globe",
-      "summary": "Tune TCP settings, flush DNS, and run a Cloudflare speed test when you choose to."
+      "summary": "Change TCP settings, flush DNS, and run a Speedtest.net test against Auto or a server you pick."
     },
     "Process auditor and VirusTotal integration": {
       "icon": "activity",
@@ -74,7 +74,7 @@
     },
     "Application uninstaller": {
       "icon": "package",
-      "summary": "Browse installed apps from every registry view and launch each app's official uninstaller."
+      "summary": "Browse installed apps from every registry view and start the official uninstaller for the one you pick."
     }
   },
   "media": {}

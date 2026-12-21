@@ -1,18 +1,21 @@
-//! Native Windows helpers: elevation checks, UAC relaunch, ShellExecute,
-//! system summary, and well-known folder lookup.
+//! Native Windows helpers: elevation checks, UAC relaunch, single-instance
+//! guard, ShellExecute, system summary, and well-known folder lookup.
 
 use std::env;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+};
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -58,6 +61,83 @@ pub fn is_elevated() -> bool {
         let _ = CloseHandle(token);
         result.is_ok() && elevation.TokenIsElevated != 0
     }
+}
+
+/// Named mutex that allows one Ferrite copy per Windows sign-in session.
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\Ferrite.SingleInstance";
+const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const HANDOFF_WAIT: Duration = Duration::from_secs(3);
+
+/// Holds the per-session single-instance lock until dropped or until the
+/// process exits.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            // SAFETY: The handle came from CreateMutexW and is closed once here.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn acquire_named_instance(name: &str) -> Result<Option<SingleInstanceGuard>, String> {
+    let name_w = wide_null(name);
+    // SAFETY: name_w is a valid null-terminated UTF-16 string for the call.
+    match unsafe { CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) } {
+        Ok(handle) => {
+            // SAFETY: GetLastError has no preconditions and CreateMutexW leaves
+            // it set to ERROR_ALREADY_EXISTS when the named mutex already existed.
+            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if already_exists {
+                // SAFETY: handle is valid and this copy is not kept.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                Ok(None)
+            } else {
+                Ok(Some(SingleInstanceGuard { handle }))
+            }
+        }
+        // An elevated copy may own the mutex with a higher integrity level.
+        Err(error) if (error.code().0 as u32 & 0xFFFF) == ERROR_ACCESS_DENIED.0 => Ok(None),
+        Err(error) => Err(format!(
+            "Windows could not check for another open copy of Ferrite: {}.",
+            error.message()
+        )),
+    }
+}
+
+fn acquire_named_instance_wait(
+    name: &str,
+    wait: Duration,
+) -> Result<Option<SingleInstanceGuard>, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(guard) = acquire_named_instance(name)? {
+            return Ok(Some(guard));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(HANDOFF_RETRY_INTERVAL);
+    }
+}
+
+/// Claim the single-instance lock for this Windows session.
+/// Returns `Ok(None)` when another Ferrite copy already holds it.
+pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> {
+    acquire_named_instance(SINGLE_INSTANCE_MUTEX)
+}
+
+/// Claim the single-instance lock for an elevated copy started by Ferrite's
+/// own UAC relaunch. It waits briefly for the first process to exit.
+pub fn acquire_single_instance_after_elevation() -> Result<Option<SingleInstanceGuard>, String> {
+    acquire_named_instance_wait(SINGLE_INSTANCE_MUTEX, HANDOFF_WAIT)
 }
 
 /// Map a ShellExecuteEx error to a clear message. UAC cancellation is common
@@ -284,5 +364,42 @@ mod tests {
         ]));
         assert!(!has_elevation_attempt_arg(["--task=sfc"]));
         assert!(!has_elevation_attempt_arg(["--elevation-attempt=1"]));
+    }
+
+    fn test_mutex_name(tag: &str) -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        format!(
+            "Local\\Ferrite.Test.{tag}.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[test]
+    fn single_instance_mutex_allows_one_owner() {
+        let name = test_mutex_name("owner");
+        let first = acquire_named_instance(&name).expect("first lock");
+        assert!(first.is_some());
+        let second = acquire_named_instance(&name).expect("second lock");
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_named_instance(&name).expect("third lock");
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn single_instance_elevation_handoff_waits_for_old_copy() {
+        let name = test_mutex_name("handoff");
+        let held = acquire_named_instance(&name)
+            .expect("held lock")
+            .expect("first owner");
+        let waiting = acquire_named_instance_wait(&name, Duration::from_millis(100))
+            .expect("waiting lock");
+        assert!(waiting.is_none());
+        drop(held);
+        let reacquired = acquire_named_instance_wait(&name, Duration::from_millis(100))
+            .expect("reacquired lock");
+        assert!(reacquired.is_some());
     }
 }

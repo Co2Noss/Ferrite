@@ -4,41 +4,95 @@
   <img src="assets/ferrite-logo.png" width="560" alt="Ferrite logo">
 </p>
 <p align="center">
-  <strong>The one-stop shop for everything Windows 11.</strong>
+  <strong>The Swiss Army knife for Windows 11.</strong>
 </p>
 
-Ferrite is a native Rust Swiss army knife for Windows 11 maintenance: repair, security, cleanup, diagnostics, tuning, and app management. It puts the maintenance tools you normally run one by one in a terminal behind one lightweight desktop window: DISM and SFC repair checks with live output, read-only Windows security checks, measured temp and cache cleanup with a running total of space freed, a running-process auditor with VirusTotal hash lookups, disk health and S.M.A.R.T. inspection, a Cloudflare speed test, and an uninstaller for programs registered in the Windows Registry.
+Ferrite packs the Windows 11 tools you normally track down one by one into a single small window. You get DISM and SFC repairs with live output, read-only security checks, temp and cache cleanup with a running total of what it freed, a process list with VirusTotal hash checks, disk health and S.M.A.R.T. data, a Speedtest.net speed test, and an uninstaller for apps listed in the Windows Registry.
 
-The interface is built with `eframe`/`egui` and rendered with OpenGL. It runs as a single desktop executable with no background service, no installer, no web view, and no telemetry.
+It is a native Rust app built with `eframe`/`egui` and OpenGL. One .exe, no installer, no background service, no web view, and no telemetry.
+
+## Why the Name Ferrite?
+
+In metallurgy and electronics, ferrite is an iron-based compound known for its strength, magnetic properties, and ability to filter out electrical noise and interference. Think of those little ferrite beads clipped onto power and USB cables to keep signals clean.
+
+We picked the name Ferrite for two reasons:
+
+- **The Rust connection:** Ferrite is built from the ground up in Rust, a language known for speed, memory safety, and reliability. The name is a nod to that iron-clad foundation.
+- **Cutting through the noise:** Just like a ferrite core suppresses static and keeps a signal pure, this tool strips away system clutter, broken files, and sketchy background processes so your Windows 11 PC runs clean and stable.
+
+## The Swiss Army Knife for Windows 11
+
+Keeping a Windows PC in shape usually means juggling half a dozen scattered tools. You open an elevated terminal for DISM and `sfc /scannow`, dig through Settings to clear temp files, hunt down bloated apps by hand, and upload suspicious executables to VirusTotal one at a time.
+
+Ferrite folds all of those blades into one lightweight utility:
+
+- **Heavy-duty repairs on tap:** Launch and monitor DISM, `sfc /scannow`, dxdiag, and Windows Memory Diagnostic without memorizing flags or fighting the command prompt.
+- **Precision cleanup:** Sweep out stale temp files and caches safely and get the disk space back.
+- **Built-in threat radar:** Look at active processes and check their file hashes against VirusTotal from the same window.
+- **No-nonsense uninstaller:** Cut out unwanted apps from one list built from the Windows registry.
+
+No ads, no heavy background service, and no bloat. Just a fast, reliable pocket toolkit for when your rig needs a tune-up.
 
 ## Download
 
-Download the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Noss/Ferrite/releases/latest). It is a single portable executable, and no installer is needed. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`. The [project website](https://co2noss.github.io/Ferrite/) is built from this repository and shows the feature list, screenshots, and the latest download.
+Grab the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Noss/Ferrite/releases/latest). It is one portable file, so there is nothing to install. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`. The [project website](https://co2noss.github.io/Ferrite/) is built from this repository and has the feature list, screenshots, and latest download.
+
+## VirusTotal
+
+Each new GitHub Release is uploaded to VirusTotal by the release workflow. If the executable hash has not changed, the workflow reuses the recorded result. The result below updates after the scan finishes.
+
+<!-- virustotal:start -->
+No VirusTotal result has been recorded yet. Add a `VT_API_KEY` repository secret to enable release scans and fill in this section automatically.
+<!-- virustotal:end -->
 
 ## Screenshots
 
-These screenshots come from a test Windows 11 session. The user folder path on the Cleaner page is blurred, and no computer name, user name, account email, IP address, or drive serial number is shown.
+These screenshots come from a test Windows 11 session. The user folder path on the Cleaner page is blurred, and no computer name, user name, email address, IP address, or drive serial number is shown.
 
-| Overview | Security checks |
-| --- | --- |
-| ![Ferrite Overview page](docs/screenshots/overview.png) | ![Ferrite Security checks page](docs/screenshots/security-checks.png) |
-| Repair & diagnostics | Smart cleanup |
-| ![Ferrite Repair & diagnostics page](docs/screenshots/repair-diagnostics.png) | ![Ferrite Cleaner page with the user folder path blurred](docs/screenshots/cleaner.png) |
+Click a screenshot or its caption to enlarge it in place. Click the caption again to close it.
+
+<details>
+<summary><picture><img src="docs/screenshots/overview.png" alt="Ferrite Overview page" width="440"></picture><br>Overview - click to enlarge</summary>
+
+<picture><img src="docs/screenshots/overview.png" alt="Ferrite Overview page" width="100%"></picture>
+
+</details>
+
+<details>
+<summary><picture><img src="docs/screenshots/security-checks.png" alt="Ferrite Security checks page" width="440"></picture><br>Security checks - click to enlarge</summary>
+
+<picture><img src="docs/screenshots/security-checks.png" alt="Ferrite Security checks page" width="100%"></picture>
+
+</details>
+
+<details>
+<summary><picture><img src="docs/screenshots/repair-diagnostics.png" alt="Ferrite Repair &amp; diagnostics page" width="440"></picture><br>Repair &amp; diagnostics - click to enlarge</summary>
+
+<picture><img src="docs/screenshots/repair-diagnostics.png" alt="Ferrite Repair &amp; diagnostics page" width="100%"></picture>
+
+</details>
+
+<details>
+<summary><picture><img src="docs/screenshots/cleaner.png" alt="Ferrite Cleaner page with the user folder path blurred" width="440"></picture><br>Smart cleanup - click to enlarge</summary>
+
+<picture><img src="docs/screenshots/cleaner.png" alt="Ferrite Cleaner page with the user folder path blurred" width="100%"></picture>
+
+</details>
 
 ## Features
 
 ### Navigation and right-click menus
 
-- Every tab has a right-click menu on the free space of its page with the common actions for that page. For example: Refresh and copy on Overview, refresh on the BSOD analyzer, refresh and copy on Security, refresh, copy drive summaries, and open Windows disk tools on Disk tools, scan and clean on Cleaner, scan, clear, and refresh on Files, refresh and run or stop the speed test on Network, refresh on Uninstaller and Startup, and clear cached RAM or switch the background booster on RAM
-- Right-click a row in the Processes, Uninstaller, or Startup table to act on that item. Right-clicking also selects the row, so the details panel shows the same item. BSOD bug check rows and dump cards, Disk tools drive cards, Files folder-map tree rows and treemap blocks, and process and uninstaller rows have their own menus too; most offer a copy action for the path or details
+- Every page has a right-click menu on its empty space for the actions that fit that page, like refresh and copy on Overview, scan and clean on Cleaner, or run and stop the speed test on Network
+- Right-click a row in the Processes, Uninstaller, or Startup table to act on that item. The row also gets selected, so the details panel shows the same item. BSOD bug check rows and dump cards, Disk tools drive cards, Files folder-map tree rows and treemap blocks, and process and uninstaller rows have their own menus too. Most include a copy action for the path or details
 - BSOD dump cards have a right-click menu for **Analyze with WinDbg**, **Open folder**, and **Copy dump path**
-- The chevron button at the top of the left sidebar collapses it to a narrow icon bar. Hover an icon to show a label with the page name beside the rail, and click the chevron again to expand the sidebar. When collapsed, the shield at the bottom shows the current access level: for a standard user, click it or hover it to see the prompt to run as administrator
+- Use the chevron at the top of the left sidebar to fold it down to a slim icon rail. Hover an icon to see the page name on one line next to the rail, with no wrapping or clipping. Click the chevron again to open it back up. When the sidebar is folded, the shield at the bottom shows your access level. As a standard user, click or hover it to see how to run as administrator
 
 ### Storage freed total
 
-- Ferrite keeps a running total of disk space it actually freed on this PC. The Overview page shows it as **Storage freed with Ferrite** (for example, `1.20 GB`) with the number of cleanups that freed space. The updated total also appears in the cleanup result notice on Cleaner, Files, and Privacy
-- The total adds the measured bytes freed when Cleaner finishes, when app caches are cleared, when privacy data is cleared, and when duplicate files are deleted. Skipped, locked, or failed items are not counted. RAM trims and repair commands are not added because they do not report a permanent disk saving
-- The total is stored only on this PC in `%LOCALAPPDATA%\Ferrite\savings.json` and stays across restarts. Nothing is uploaded. If the file cannot be read or written, the Overview card shows a warning
+- Ferrite keeps a running total of the disk space it has actually freed on this PC. The Overview page shows it as **Storage freed with Ferrite** (for example, `1.20 GB`) along with the number of cleanups that freed space. The updated total also shows up in the cleanup notice on Cleaner, Files, and Privacy
+- The total adds the measured bytes freed when Cleaner finishes, when app caches are cleared, when privacy data is cleared, and when duplicate files are deleted. Skipped, locked, or failed items do not count. RAM trims and repair commands are left out because they do not report a permanent disk saving
+- The total lives only on this PC in `%LOCALAPPDATA%\Ferrite\savings.json` and stays across restarts. Nothing is uploaded. If the file cannot be read or written, the Overview card shows a warning
 
 ### Diagnostics
 
@@ -46,14 +100,14 @@ These screenshots come from a test Windows 11 session. The user folder path on t
 - **System File Checker** (`sfc.exe /scannow`)
 - **DirectX Diagnostic Tool**: export a full report (`dxdiag.exe /t`) or open the tool itself
 - **Windows Memory Diagnostic** (`mdsched.exe`)
-- Live, streaming output with elapsed time, status summaries, exit-code interpretation, and log copy/save. Tools such as DISM print progress with a carriage return; those updates redraw the current line in place instead of adding a new line for each step
+- Output streams live, with elapsed time, status summaries, exit-code details, and buttons to copy or save the log. When a tool prints progress with a carriage return, Ferrite redraws that line in place instead of adding a new line for every step
 - A **Stop** button for DISM, SFC, and dxdiag export
 - Reports and saved logs go to `%LOCALAPPDATA%\Ferrite\reports`
 
 ### Security checks
 
-- Read-only checks of selected local Windows security settings: Microsoft Defender antivirus, real-time protection, tamper protection; Windows Firewall for Domain, Private, and Public networks; Remote Desktop; SMBv1; User Account Control; Secure Boot; Windows Update service and policy; and system drive encryption (BitLocker)
-- Each check shows a value such as Enabled, Off, or Disabled in a colored status pill: green with a check for good, yellow with a warning icon for needs attention, and gray with an info icon for unknown. Every check has a plain explanation. Unknown is shown when Windows cannot report a value; it is never shown as good. The overview counts and copied report use the state names Good, Needs attention, and Unknown
+- Read-only checks of selected Windows security settings on this PC: Microsoft Defender antivirus, real-time protection, tamper protection; Windows Firewall for Domain, Private, and Public networks; Remote Desktop; SMBv1; User Account Control; Secure Boot; Windows Update service and policy; and system drive encryption (BitLocker)
+- Each check shows a value such as Enabled, Off, or Disabled in a colored status pill: green with a check for good, yellow with a warning icon for needs attention, and gray with an info icon for unknown. Every check has a plain explanation. When Windows cannot report a value, the check shows Unknown instead of guessing. The overview counts and copied report use the names Good, Needs attention, and Unknown
 - **Refresh** runs the checks again in the background; **Copy summary** copies a plain-text report. The page right-click menu has the same actions
 - Defender status comes from the built-in `Get-MpComputerStatus` command. Firewall profiles, Remote Desktop, SMBv1, User Account Control, Secure Boot, and Windows Update come from local registry values. SMBv1 shows Unknown when Windows reports no explicit server or driver value. Drive encryption (BitLocker) reads `Get-BitLockerVolume` only when Ferrite already runs as administrator; standard users see **Administrator required**. Both status commands stop after 10 seconds if Windows does not answer
 - Ferrite never changes these settings, and the Security page never starts an elevation prompt or sends data over the network. This page checks selected settings and is not a full security audit
@@ -72,8 +126,8 @@ These screenshots come from a test Windows 11 session. The user folder path on t
 
 ### Disk tools
 
-- Lists the physical drives Windows exposes, including SATA, NVMe, and USB drives. For each drive it shows the model, serial number, firmware, interface, media type (SSD or HDD when Windows reports it), capacity, drive letters, health, temperature, and power-on hours and power cycles when the drive reports them
-- **Health:** reads ATA S.M.A.R.T. data through `IOCTL_STORAGE_PREDICT_FAILURE`, and NVMe Identify Controller data and the NVMe SMART/health log through `IOCTL_STORAGE_QUERY_PROPERTY` protocol-specific queries. No third-party binaries are downloaded, installed, or bundled
+- Lists the physical drives Windows exposes, including SATA, NVMe, and USB drives. For each drive it shows the model, serial number, firmware, interface, media type (SSD or HDD when Windows reports it), capacity, drive letters, health, temperature, power-on hours, and power cycles when the drive reports them
+- **Health:** reads ATA S.M.A.R.T. data through `IOCTL_STORAGE_PREDICT_FAILURE`, and NVMe Identify Controller data and the NVMe SMART/health log through `IOCTL_STORAGE_QUERY_PROPERTY` protocol-specific queries. No third-party tools are downloaded, installed, or bundled
 - **Health rating:** Good, Caution, Bad, or Unknown. The rating comes from the drive's own failure-prediction flag, NVMe critical warning bits, available spare and endurance used, media errors, reallocated or pending sectors, uncorrectable errors, command timeouts, UDMA CRC errors, pre-failure S.M.A.R.T. values at or below their threshold when thresholds are read, and temperature limits reported by the drive. Specific reasons are listed under the rating
 - **Unknown is shown as Unknown:** when a drive does not return health data, the page says so instead of guessing. USB bridges often need Administrator rights, and some never pass S.M.A.R.T. data through. The health rating is a local reading of the drive's own indicators, not a manufacturer warranty test
 - **S.M.A.R.T. attributes:** the details panel lists each ATA attribute with its ID, name, normalized current and worst values, threshold when available, and raw value. Thresholds are read through ATA pass-through only when Ferrite is already running as administrator; otherwise they show `—`
@@ -136,23 +190,26 @@ Open **Files** and pick a tab:
 
 ### RAM booster
 
-- Shows physical memory use and **Clear cached RAM** asks Windows to empty the cached working sets of processes Ferrite can open. No programs are closed. Windows reloads needed data from disk, so apps can be slower right after
-- **Background RAM booster**: turn it on and set a free-memory threshold (5–50 %) and a check interval (15–600 seconds). While Ferrite is open, the booster checks memory at each interval and trims working sets when available memory is at or below the threshold. It shows how many runs it did and when the last one was
+- Shows physical memory use. **Clear cached RAM** asks Windows to empty cached working sets for processes Ferrite can open. No apps are closed. Windows reloads what it needs from disk, so apps may feel slower for a moment
+- **Background RAM booster:** turn it on and pick a free-memory threshold (5-50%) and a check interval (15-600 seconds). While Ferrite is open, the booster checks memory at each interval and trims working sets when free memory is at or below the threshold. It shows how many runs it did and when the last one was
 - Booster settings apply to the current session only. The booster stops when Ferrite closes
 
 ### Network optimizer
 
 - Lists network adapters from the Windows registry with name, description, IP address, and current TCP tweak state. Adapter entries are matched to TCP/IP interfaces without caring about GUID letter case, and interfaces with an IP address are listed even if they have no network card entry
-- **Apply low-latency tweak** adds `TcpAckFrequency=1`, `TCPNoDelay=1`, and `TcpDelAckTicks=0` to the selected adapters after confirmation. Some games and apps respond faster; CPU use can rise slightly. A restart or adapter reset may be needed
+- **Apply low-latency tweak** adds `TcpAckFrequency=1`, `TCPNoDelay=1`, and `TcpDelAckTicks=0` to the adapters you pick after confirmation. Some games and apps may respond faster, and CPU use can rise a little. You may need to restart Windows or reset the adapter
 - **Restore defaults** removes those three values from the selected adapters after confirmation
 - **Reset autotuning** sets the Windows TCP receive-window autotuning level to normal (`netsh int tcp set global autotuninglevel=normal`) after confirmation
 - **Flush DNS cache** clears the Windows DNS resolver cache (`ipconfig /flushdns`) and works for a standard user
-- **Speed test:** **Run speed test** (or the page menu item) measures download speed, upload speed, and idle latency to Cloudflare's public speed test service at `speed.cloudflare.com`. It needs no Administrator rights and runs only when you start it. **Stop test** ends an active run. Download and upload use one connection at a time with growing request sizes (100 kB, 1 MB, 10 MB, and 25 MB), so each direction usually stops within about ten seconds. A run on a fast connection uses up to about 36 MB each way (about 72 MB total). Results show Mbps, median idle latency, jitter, the Cloudflare server code, and data used. Results vary with network load and Wi-Fi
-- Adapter tweaks, autotuning, and all-users changes need Administrator rights. Adapter actions run local Windows tools only and send nothing over the network. The speed test sends test data only to `speed.cloudflare.com`, only after you start it
+- **Speed test:** **Run speed test** (or the page menu item) measures download speed, upload speed, and idle latency against Speedtest.net (`www.speedtest.net`). It needs no Administrator rights and runs only when you start it. **Stop test** ends an active run
+- The **Location** list starts on **Auto (nearest)**. Auto fetches the nearby server list from Speedtest.net and tests the nearest reachable HTTPS server first. **Find locations** fetches that nearby list after you click it and fills the list with up to 20 HTTPS servers (location and sponsor come from Speedtest.net)
+- To test somewhere else, type a city or country in **Search location**. The Location list filters as you type. Press Enter or click **Search** (for example, `Japan` or `Tokyo`), and Ferrite sends up to 80 characters as a percent-encoded search query to the same Speedtest.net server list. The list fills with up to 20 matching HTTPS servers. Results show location, country, and sponsor, with matches in the location or country name listed before sponsor-only matches. Pick one to test against that server directly
+- All speed test requests use HTTPS with normal certificate checks and refuse redirects. Download runs for about 13 seconds and upload for about 11 seconds over four connections at once. Request sizes adapt from 100 kB up to 25 MB so each request lasts about half a second. The first second of each direction is warm-up and is not counted. On a 2 Gbps line, a full test can use up to about 3.25 GB down and 2.75 GB up (about 6 GB total). Slower connections use much less. Results show Mbps, median idle latency, jitter, the Speedtest.net server name, and data used. Results vary with network load and Wi-Fi. The server list and your selection last for the current session only
+- Adapter tweaks, autotuning, and all-users changes need Administrator rights. Adapter actions run local Windows tools only and send nothing over the network. The speed test contacts Speedtest.net and the server you pick only after you start it. **Find locations** fetches only the nearby server list after you click it, and **Search** sends only the bounded search text after you press Enter or click Search. Nothing runs when the page opens
 
 ### Process auditor and VirusTotal integration
 
-- Lists running processes grouped by app: processes that share an executable path (or a name, for protected processes whose path is hidden) appear as one row. Each row sums live CPU %, memory %, disk I/O rate, and network rate for its processes, and shows the SHA-256 hash and VirusTotal status. The details panel lists each process (PID and live values) and the executable path
+- Lists running processes grouped by app. Processes that share an executable path (or a name, for protected processes whose path is hidden) show as one row. Each row adds up live CPU %, memory %, disk I/O rate, and network rate for its processes, and shows the SHA-256 hash and VirusTotal status. The details panel lists each process (PID and live values) and the executable path
 - While the Processes page is open, the list refreshes about once per second without pressing Refresh. CPU % is the app's share of total CPU across all logical processors. Memory % is its working set as a share of total physical memory. Disk is its combined read and write I/O rate in bytes per second. Values the app cannot read show `—`
 - **Network** is the app's combined send and receive rate in bytes per second. It comes from a local Windows kernel-network ETW trace session, so it requires Ferrite to run as administrator. For a standard user the column shows `—` and a notice explains why; the rest of the page works normally. Network data needs no internet access and is never sent anywhere
 - Click anywhere in a column header cell to sort (Name, CPU %, Mem %, Disk, Network, VirusTotal); click again to reverse the order. The default is Name A to Z
@@ -193,11 +250,12 @@ Free VirusTotal API keys have low request quotas. When VirusTotal answers HTTP 4
 
 ## Requirements
 
-- Windows 11 (64-bit); Windows 10 22H2 should also work
-- To build: Rust stable 1.80 or newer with the MSVC toolchain (`x86_64-pc-windows-msvc`), plus the Visual Studio 2022 Build Tools with the **Desktop development with C++** workload and a Windows 10/11 SDK
+- Windows 11 (64-bit). Windows 10 22H2 should also work
+- To build: Rust stable 1.80 or newer with the MSVC toolchain (`x86_64-pc-windows-msvc`), plus Visual Studio 2022 Build Tools with the **Desktop development with C++** workload and a Windows 10/11 SDK
 - A working OpenGL driver for the `glow` renderer
-- Internet access for VirusTotal lookups and the optional Cloudflare speed test
-- Ferrite asks Windows for Administrator rights through the normal UAC prompt when it starts; if you decline, it still opens as a standard user. Administrator rights are needed for per-process network rates, ending elevated processes, machine installer cache cleanup, all-users startup entries, network adapter changes, S.M.A.R.T. thresholds, S.M.A.R.T. data behind some USB bridges, and checking drive encryption (BitLocker) status on the Security page
+- Internet access for VirusTotal lookups and the optional Speedtest.net test
+- Ferrite asks for Administrator rights through the normal Windows UAC prompt when it starts. If you decline, it still opens as a standard user. Admin rights are needed for per-process network rates, ending elevated processes, machine installer cache cleanup, all-users startup entries, network adapter changes, S.M.A.R.T. thresholds, S.M.A.R.T. data behind some USB bridges, and checking drive encryption (BitLocker) status on the Security page
+- Only one copy of Ferrite runs at a time in a Windows session. A second launch exits without opening another window, including during the UAC handoff to an elevated copy
 
 ## Build and run
 
@@ -214,32 +272,39 @@ For development:
 cargo run --release
 ```
 
-Release builds use the Windows GUI subsystem, so no console window opens. Debug builds keep a console that can show panic output. Both debug and release builds ask for Administrator rights through the normal Windows UAC prompt when they start. `Cargo.lock` is tracked so binary builds are reproducible.
+Release builds use the Windows GUI subsystem, so no console window pops up. Debug builds keep a console so you can see panic output. Both ask for Administrator rights through the normal UAC prompt when they start. `Cargo.lock` is tracked so binary builds stay reproducible. On Windows, `build.rs` uses the Windows SDK resource compiler (`rc.exe`) to embed `assets/ferrite.ico` in the executable, so Windows shows the Ferrite icon in Explorer, the taskbar, and Alt+Tab.
 
 ### GitHub Actions build and releases
 
-Every push to GitHub runs `.github/workflows/windows-build.yml` on a Windows runner. The workflow installs Rust stable and runs `cargo build --release --locked`. It uploads the compiled `ferrite.exe` as the `ferrite-windows-x64` artifact. Open the run in the repository's **Actions** tab to download it. You can also start the workflow by hand from the **Actions** tab.
+Every push to GitHub runs `.github/workflows/windows-build.yml` on a Windows runner. The workflow installs Rust stable, runs `cargo build --release --locked`, and uploads the compiled `ferrite.exe` as the `ferrite-windows-x64` artifact. Open the run in the repository's **Actions** tab to download it. You can also start the workflow by hand from the **Actions** tab.
 
-The workflow also publishes releases from `main`. After the build, it reads the package version from `Cargo.toml` and creates tag `v<version>` and a GitHub Release titled `Ferrite v<version>`, attaching `ferrite.exe`. If that release already exists, the workflow skips it. To publish a new version, update `version` in `Cargo.toml`, commit the change, and push it to `main`. The workflow uses the repository's built-in `GITHUB_TOKEN` with `contents: write` permission; no extra secrets are needed. Releases appear on the repository's **Releases** page.
+The workflow also publishes releases from `main`. After the build, it reads the package version from `Cargo.toml`, creates tag `v<version>`, and publishes a GitHub Release titled `Ferrite v<version>` with `ferrite.exe` attached. If that release already exists, the workflow skips it. To publish a new version, update `version` in `Cargo.toml`, commit it, and push to `main`. The workflow uses the repository's built-in `GITHUB_TOKEN` with `contents: write` permission. Releases show up on the repository's **Releases** page.
+
+### VirusTotal release scans
+
+After the GitHub Release is published, a separate workflow job downloads `ferrite.exe`, uploads it to VirusTotal, waits for the analysis, and updates the VirusTotal section in this README with the engine counts and a report link. To turn this on, add a repository secret named `VT_API_KEY` under Settings → Secrets and variables → Actions. Use a VirusTotal API key from <https://www.virustotal.com/gui/my/apikey>. Public VirusTotal API keys allow 4 requests per minute and 500 per day. The job uploads once per executable hash. If the README already has the scan for that hash, the job only updates the release tag when needed.
+
+Uploaded release executables are shared with VirusTotal and its partners. Ferrite itself still sends only SHA-256 hashes when you check processes. If the secret is missing or the scan fails, the GitHub Release still goes out and the README keeps its previous result. Add the secret and re-run the workflow. The job commits the README update as `github-actions[bot]` and pushes it with `GITHUB_TOKEN`. Pushes made with `GITHUB_TOKEN` do not start another workflow run. If branch protection blocks that push, the README update fails while the release stays published.
 
 ## Website
 
-The project website is deployed to GitHub Pages at <https://co2noss.github.io/Ferrite/> by `.github/workflows/pages.yml` and needs no extra secrets or services. GitHub Pages must be set to deploy from **GitHub Actions** (repository **Settings → Pages → Build and deployment → Source**).
+The project website runs at <https://co2noss.github.io/Ferrite/> and is deployed by `.github/workflows/pages.yml`. It needs no extra secrets or services. GitHub Pages must be set to deploy from **GitHub Actions** (repository **Settings → Pages → Build and deployment → Source**).
 
-The workflow rebuilds and deploys the site when changes reach `main` (application source, `Cargo.toml`, `README.md`, `CONTRIBUTING.md`, `assets/`, `docs/screenshots/`, or `site/`), when the Windows build workflow finishes, and when a release is published. You can also start it by hand from the **Actions** tab. Rebuilding after the Windows build keeps the release download and notes current even though releases created with the workflow token do not start new workflow runs.
+The workflow rebuilds and deploys the site when changes reach `main` (app source, `Cargo.toml`, `README.md`, `CONTRIBUTING.md`, `assets/`, `docs/screenshots/`, or `site/`), when the Windows build workflow finishes, and when a release is published. You can also start it by hand from the **Actions** tab. Running it after the Windows build keeps the release download and notes current, since releases made with the workflow token do not start new workflow runs.
 
-The page updates itself from repository data:
+The page builds itself from repository data:
 
-- **Features:** every `###` heading under `## Features` in `README.md` becomes a feature card, and its details come from the same section. Headings added since the previous release get a **New in vX.Y.Z** badge, and the latest release lists the new and updated features. A new heading gets a summary from its first bullet and a matching icon; add a curated `summary` and `icon` under `features` in `site/content.json` if you want to tune it.
-- **Screenshots and GIFs:** every image in `docs/screenshots/` appears in the gallery. GIFs and short videos in `site/media/` appear under **In action**. Titles, captions, and screenshot order come from `site/content.json`. Read `site/media/README.md` before adding a clip, and sanitize every image as described in the Screenshots section and `AGENTS.md`.
+- **Features:** every `###` heading under `## Features` in `README.md` becomes a feature card, and its details come from that section. New headings since the last release get a **New in vX.Y.Z** badge, and the latest release lists the new and updated features. A new heading gets a summary from its first bullet and a matching icon. Add a `summary` and `icon` under `features` in `site/content.json` if you want to tune it.
+- **About sections:** the **Why the Name Ferrite?** and **The Swiss Army Knife for Windows 11** sections in `README.md` become the two cards in the About section.
+- **Screenshots and GIFs:** every image in `docs/screenshots/` appears in the gallery. GIFs and short videos in `site/media/` appear under **In action**. Titles, captions, and screenshot order come from `site/content.json`. Read `site/media/README.md` before you add a clip, and clean up every image as described in the Screenshots section and `AGENTS.md`.
 - **Download and release history:** the latest release, `ferrite.exe` size, release notes, and earlier releases come from the GitHub Releases API. If the API cannot be reached, the build falls back to local version and tag data.
-- **Links:** the sponsor link lives under `links.sponsor` in `site/content.json`. Repository, issue, contributing guide, license, and release links are derived from `repo`. Set `siteUrl` in the same file when the site moves to a custom domain.
+- **Links:** the sponsor link lives under `links.sponsor` in `site/content.json`. Repository, issue, contributing guide, license, and release links come from `repo`. Set `siteUrl` in the same file when the site moves to a custom domain.
 
-To preview the site locally, run `node site/build.mjs` with Node.js 18 or newer. No packages need to be installed. Open `_site/index.html` to view the result. The script prints the feature, screenshot, media, and release counts it found. The built `_site/` folder is ignored by Git and uploaded as the Pages artifact by the workflow.
+To preview the site locally, run `node site/build.mjs` with Node.js 18 or newer. No packages need to be installed. Open `_site/index.html` to see it. The script prints the feature, screenshot, media, and release counts it found. Git ignores the built `_site/` folder; the workflow uploads it as the Pages artifact.
 
 ## Administrator rights and UAC
 
-Ferrite asks Windows for Administrator rights through the normal UAC prompt when it starts. It checks its own process token and shows **Administrator** or **Standard user** in the sidebar and title bar.
+Ferrite asks for Administrator rights through the normal UAC prompt when it starts. It checks its own process token and shows **Administrator** or **Standard user** in the sidebar and title bar.
 
 - **Startup elevation:** when launched from a standard-user session, Ferrite calls `ShellExecuteExW` with the `runas` verb on its own executable. It passes `--task=<id>` when a diagnostic was requested. The elevated copy receives a one-time `--elevation-attempt` marker, so Ferrite does not ask again if it still opens as a standard user. If the elevated copy starts, the first process exits before opening a window. If you decline UAC or the restart fails, Ferrite opens as a standard user and shows a notice
 - **DISM and SFC** need an elevated process. For a standard user, the task card button reads **Run as administrator**. Ferrite calls `ShellExecuteExW` with the `runas` verb on its own executable and passes `--task=<id>`. If you accept the UAC prompt, the elevated copy starts that task automatically and the original window closes. If you decline, Ferrite stays open and shows a notice that the prompt was cancelled.
@@ -249,11 +314,11 @@ Ferrite asks Windows for Administrator rights through the normal UAC prompt when
 - The **Run as administrator** buttons in the sidebar and title bar restart Ferrite elevated with the same access level; administrator-only cleanup locations unlock after the restart.
 - **Launch uninstaller** and the **Open report** / link actions use ShellExecute. Uninstallers that require elevation trigger their own UAC prompt.
 
-Ferrite does not bypass UAC, install a service, or keep a background process alive.
+Ferrite does not bypass UAC, install a service, or leave a background process running.
 
 ## About elevated cleanup categories
 
-When running as a standard user, **Windows Temp**, **Windows Update Cache**, and **Prefetch** are visible but disabled with an **Administrator required** badge. After restarting with **Run as administrator**, they can be selected and scanned:
+As a standard user, **Windows Temp**, **Windows Update Cache**, and **Prefetch** are visible but disabled with an **Administrator required** badge. Restart with **Run as administrator** to select and scan them:
 
 - **Windows Temp** is selected by default when elevated; in-use system files are skipped.
 - **Windows Update Cache** is optional and off by default. Do not clean it while Windows Update is installing updates or waiting for a restart. Ferrite does not stop `wuauserv`; files held by the service are skipped, and Windows downloads what it still needs again.
@@ -266,22 +331,28 @@ Cleanup is permanent and cannot be undone from Ferrite. Always scan first and re
 ```
 Cargo.toml            Package metadata, dependencies, release profile
 Cargo.lock            Locked dependency versions
+build.rs              Embeds assets/ferrite.ico in the Windows executable with the SDK resource compiler
 assets/ferrite-logo.png
                       Full Ferrite logo shown in the README
 assets/ferrite-mark-64.rgba, assets/ferrite-mark-128.rgba
                       Logo mark embedded in the app for the window icon and sidebar
+assets/ferrite.ico    Multi-size app icon embedded in the Windows executable
 docs/screenshots/     Sanitized screenshots used in this README and the project website
 site/                 Project website source: build script, content, styles, and demo media
-  build.mjs           Dependency-free Node.js build: README features, screenshots, media, releases -> _site
+  build.mjs           Dependency-free Node.js build: README About sections and features, screenshots, media, releases -> _site
   content.json        Website sponsor link, feature summaries and icons, screenshot captions and order
   lib/                Markdown renderer and inline SVG icons used by the build
   static/             Website styles.css and app.js
   media/              Optional sanitized demo GIFs and videos for the website (see site/media/README.md)
 CONTRIBUTING.md       Contribution guide linked from the website and README
 .github/workflows/windows-build.yml
-                      GitHub Actions workflow that builds ferrite.exe and publishes main releases
+                      GitHub Actions workflow that builds ferrite.exe, publishes main releases, and records VirusTotal scans
 .github/workflows/pages.yml
                       GitHub Actions workflow that builds and deploys the website to GitHub Pages
+.github/scripts/virustotal_release.py
+                      Uploads a released ferrite.exe to VirusTotal and updates the README result
+.github/scripts/test_virustotal_release.py
+                      Offline tests for the VirusTotal release script
 src/main.rs           Entry point (GUI subsystem in release builds)
 src/lib.rs            Module exports
 src/ui.rs             eframe/egui interface, background worker orchestration, theme, fonts, icon
@@ -297,19 +368,19 @@ src/privacy.rs        Built-in privacy cleaner catalog (browsers and chat apps):
 src/startup.rs        Startup entry listing (Run keys and Startup folders) and enable/disable
 src/ram.rs            Physical memory status and working-set trimming
 src/nic.rs            Network adapter list, TCP tweak, autotuning reset, DNS flush
-src/speedtest.rs      Cloudflare speed test: latency, download, upload, progress, and cancellation
+src/speedtest.rs      Speedtest.net speed test: automatic or chosen server, location search, latency, download, upload, progress, and cancellation
 src/processes.rs      Toolhelp process enumeration, SHA-256 hashing, path cache, text file helper
 src/netusage.rs       Per-process network rates from a local kernel-network ETW trace session (Windows only)
 src/virustotal.rs     VirusTotal v3 hash lookup, response parsing, status mapping
 src/uninstaller.rs    Registry enumeration (HKLM/HKCU, 64/32-bit), command parsing, uninstaller launch
 src/secrets.rs        Windows Credential Manager storage for the VirusTotal API key
-src/winutil.rs        Elevation check, ShellExecuteExW helpers, system summary, well-known folders
+src/winutil.rs        Elevation check, single-instance guard, ShellExecuteExW helpers, system summary, well-known folders
 src/util.rs           Formatting, timestamps, duration helpers
 ```
 
-Long-running work (process enumeration, executable hashing, file scanning/cleaning, registry enumeration, security checks, disk health scans, VirusTotal HTTP requests, speed tests, and DISM/SFC/dxdiag child processes) runs on background threads and reports back to the UI through channels, so the interface stays responsive. Short actions such as opening the elevation or uninstaller shell dialogs, saving a diagnostic log, updating the local cleanup total, and reading or writing the Credential Manager entry run on the UI thread.
+Long-running work (process enumeration, executable hashing, file scanning/cleaning, registry enumeration, security checks, disk health scans, VirusTotal HTTP requests, speed tests, Speedtest.net server discovery and location search, and DISM/SFC/dxdiag child processes) runs on background threads and reports back to the UI through channels, so the interface stays responsive. Short actions such as opening the elevation or uninstaller shell dialogs, saving a diagnostic log, updating the local cleanup total, and reading or writing the Credential Manager entry run on the UI thread.
 
-Platform-independent modules (cleaner, process hashing and enumeration helpers, uninstaller command handling, savings total state and parsing, security check parsing and evaluation, disk parsers and health assessment, VirusTotal parsing, speed test rate and latency helpers, formatting) compile on any host so their unit tests can run without Windows. Windows-only modules are gated with `#[cfg(windows)]`.
+Platform-independent modules (cleaner, process hashing and enumeration helpers, uninstaller command handling, savings total state and parsing, security check parsing and evaluation, disk parsers and health assessment, VirusTotal parsing, speed test rate, adaptive chunk sizing, steady-window rate, latency, server parsing, server search URL encoding, and location label helpers, formatting) compile on any host so their unit tests can run without Windows. Windows-only modules are gated with `#[cfg(windows)]`.
 
 ## Testing
 
@@ -318,7 +389,9 @@ cargo test
 cargo clippy --all-targets
 ```
 
-On Linux or macOS only the platform-independent unit tests build and run; the Windows-only modules are skipped. The host test suite covers cleanup scan/clean behavior, read-only files, symlink handling, protected-folder and nested cleanup root guards, large-file and duplicate-file scanning, folder-usage trees and treemap layout, guarded duplicate deletion, privacy cleaner rules and guarded cleanup for Chromium and Firefox profiles, startup sorting, bug check event, minidump header, and WinDbg !analyze -v output parsing, adapter GUID matching, SHA-256 hashing and caching, ending a spawned child process on Windows, diagnostic output decoding (including carriage-return progress lines), VirusTotal response parsing, uninstaller command parsing, MSI rewriting, MSI product-code extraction and maintenance arguments, launch-directory selection, environment expansion, disk descriptor/S.M.A.R.T./NVMe parsing, health assessment, disk report formatting, security status parsing and evaluation, security report formatting, savings total updates, parsing and persistence, speed test rate and latency helpers, and formatting helpers. Cleaner and cache tests operate only on isolated temporary directories they create or on a test-only cache-root override.
+The GitHub Actions release workflow also runs the offline tests in `.github/scripts/test_virustotal_release.py` with Python 3 before it uploads a release to VirusTotal.
+
+On Linux or macOS only the platform-independent unit tests build and run; the Windows-only modules are skipped. The host test suite covers cleanup scan/clean behavior, read-only files, symlink handling, protected-folder and nested cleanup root guards, large-file and duplicate-file scanning, folder-usage trees and treemap layout, guarded duplicate deletion, privacy cleaner rules and guarded cleanup for Chromium and Firefox profiles, startup sorting, bug check event, minidump header, and WinDbg !analyze -v output parsing, adapter GUID matching, SHA-256 hashing and caching, ending a spawned child process on Windows, diagnostic output decoding (including carriage-return progress lines), VirusTotal response parsing, uninstaller command parsing, MSI rewriting, MSI product-code extraction and maintenance arguments, launch-directory selection, environment expansion, disk descriptor/S.M.A.R.T./NVMe parsing, health assessment, disk report formatting, security status parsing and evaluation, security report formatting, savings total updates, parsing and persistence, speed test rate, adaptive chunk sizing, steady-window rate, latency, server parsing, server search URL encoding, and location label helpers, and formatting helpers. On Windows, the tests also cover the single-instance mutex and the elevation helper arguments. Cleaner and cache tests operate only on isolated temporary directories they create or on a test-only cache-root override.
 
 ## License
 

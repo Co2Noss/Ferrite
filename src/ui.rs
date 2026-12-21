@@ -44,7 +44,7 @@ use crate::winutil;
 // ---------------------------------------------------------------------------
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const APP_TAGLINE: &str = "The one-stop shop for everything Windows 11.";
+const APP_TAGLINE: &str = "The Swiss Army knife for Windows 11.";
 
 const IC_HOME: &str = "\u{E80F}";
 const IC_DIAGNOSTICS: &str = "\u{EA18}";
@@ -668,18 +668,18 @@ impl Section {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Section::Overview => "A lightweight Windows 11 toolkit that runs only while this window is open.",
-            Section::Diagnostics => "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic with live output.",
-            Section::Security => "Review selected Windows security settings. Ferrite only reads them and never changes them.",
-            Section::Bsod => "Review Windows bug checks and crash dump files from this PC. Nothing is uploaded.",
-            Section::Disks => "Inspect drive health, temperature, and S.M.A.R.T. data from this PC. Nothing is uploaded.",
-            Section::Cleaner => "Measure temporary files and caches first, then remove only what you select.",
-            Section::Files => "Find large files and duplicates, clear app caches, and clear browser and app privacy data.",
-            Section::Processes => "Inspect running programs and check executable hashes with VirusTotal.",
-            Section::Uninstaller => "Review installed apps and start their official uninstallers.",
-            Section::Startup => "Review programs that start with Windows and turn them on or off.",
-            Section::Ram => "Trim cached RAM now, or run the booster when free memory drops below a threshold.",
-            Section::Network => "Inspect adapters, run a speed test, and tune TCP settings.",
+            Section::Overview => "Fix Windows, clear junk, check what is running, and watch your drives without bouncing between a dozen tools.",
+            Section::Diagnostics => "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic and watch the output as it comes in.",
+            Section::Security => "Check selected Windows security settings. Ferrite only reads them and never changes a thing.",
+            Section::Bsod => "Look through Windows bug checks and crash dump files on this PC. Nothing gets uploaded.",
+            Section::Disks => "Check drive health, temperature, and S.M.A.R.T. data on this PC. Nothing gets uploaded.",
+            Section::Cleaner => "Measure temp files and caches first. Then delete only what you picked.",
+            Section::Files => "Find big files and duplicates, clear app caches, and clean browser and app data.",
+            Section::Processes => "See what is running and check executable hashes with VirusTotal.",
+            Section::Uninstaller => "Look through installed apps and start their official uninstallers.",
+            Section::Startup => "See what starts with Windows and switch entries on or off.",
+            Section::Ram => "Trim cached RAM when you click, or let the booster do it when free memory runs low.",
+            Section::Network => "Check adapters, run a speed test, and change TCP settings.",
         }
     }
 
@@ -1739,6 +1739,8 @@ struct NicState {
 enum SpeedTestAction {
     Start,
     Stop,
+    DiscoverLocations,
+    SearchLocations,
 }
 
 struct SpeedTestState {
@@ -1751,6 +1753,12 @@ struct SpeedTestState {
     notice: Option<Notice>,
     cancel: Option<Arc<AtomicBool>>,
     rx: Option<Receiver<speedtest::SpeedTestEvent>>,
+    locations: Vec<speedtest::SpeedLocation>,
+    selected_id: Option<String>,
+    location_scanning: bool,
+    location_rx: Option<Receiver<Result<Vec<speedtest::SpeedLocation>, String>>>,
+    location_query: String,
+    location_scan_query: Option<String>,
 }
 
 impl SpeedTestState {
@@ -1765,7 +1773,27 @@ impl SpeedTestState {
             notice: None,
             cancel: None,
             rx: None,
+            locations: Vec::new(),
+            selected_id: None,
+            location_scanning: false,
+            location_rx: None,
+            location_query: String::new(),
+            location_scan_query: None,
         }
+    }
+
+    fn selected_location(&self) -> Option<speedtest::SpeedLocation> {
+        let id = self.selected_id.as_deref()?;
+        self.locations
+            .iter()
+            .find(|location| location.id == id)
+            .cloned()
+    }
+
+    fn location_label(&self) -> String {
+        self.selected_location()
+            .map(|location| location.label())
+            .unwrap_or_else(|| speedtest::AUTO_LOCATION_LABEL.to_string())
     }
 }
 
@@ -1803,14 +1831,29 @@ struct FerriteApp {
 pub fn run() -> eframe::Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let startup_task = diagnostics::parse_cli_task(args.iter());
+    let elevation_attempt = winutil::has_elevation_attempt_arg(args.iter());
     let mut startup_notice = None;
+    let instance_guard = if elevation_attempt {
+        winutil::acquire_single_instance_after_elevation()
+    } else {
+        winutil::acquire_single_instance()
+    };
+    let instance_guard = match instance_guard {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return Ok(()),
+        Err(message) => {
+            startup_notice = Some(Notice::warning(message));
+            None
+        }
+    };
     if !winutil::is_elevated() {
-        if winutil::has_elevation_attempt_arg(args.iter()) {
+        if elevation_attempt {
             startup_notice = Some(Notice::warning(
                 "Ferrite is running as a standard user. Administrator rights were not granted.",
             ));
         } else {
             let task = startup_task.map(|kind| kind.cli_id());
+            // The elevated copy waits for this process to exit, then claims the lock.
             match winutil::request_elevation(task) {
                 Ok(()) => return Ok(()),
                 Err(message) => {
@@ -1821,9 +1864,10 @@ pub fn run() -> eframe::Result<()> {
             }
         }
     }
+    let _instance_guard = instance_guard;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("Ferrite — {}", APP_TAGLINE.trim_end_matches('.')))
+            .with_title(format!("Ferrite · {}", APP_TAGLINE.trim_end_matches('.')))
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([1080.0, 680.0])
             .with_icon(Arc::new(build_icon())),
@@ -2043,6 +2087,7 @@ impl FerriteApp {
             || self.ram.trimming
             || self.nic.busy
             || self.speedtest.running
+            || self.speedtest.location_scanning
     }
 
     // --- Worker starts ---
@@ -2613,9 +2658,10 @@ impl FerriteApp {
     // --- Speed test workers ---
 
     fn start_speedtest(&mut self) {
-        if self.speedtest.running {
+        if self.speedtest.running || self.speedtest.location_scanning {
             return;
         }
+        let target = self.speedtest.selected_location();
         self.speedtest.running = true;
         self.speedtest.stopping = false;
         self.speedtest.phase = Some(speedtest::SpeedPhase::Latency);
@@ -2628,8 +2674,50 @@ impl FerriteApp {
         let (tx, rx) = mpsc::channel();
         self.speedtest.rx = Some(rx);
         thread::spawn(move || {
-            speedtest::run(&cancel, &tx);
+            speedtest::run_with_location(target.as_ref(), &cancel, &tx);
         });
+    }
+
+    fn start_location_scan(&mut self, query: Option<String>) {
+        if self.speedtest.location_scanning || self.speedtest.running {
+            return;
+        }
+        if query.is_none() {
+            self.speedtest.location_query.clear();
+        }
+        let query = match query {
+            Some(query) => {
+                let bounded: String = query
+                    .trim()
+                    .chars()
+                    .take(speedtest::MAX_SEARCH_CHARS)
+                    .collect();
+                let bounded = bounded.trim().to_string();
+                if bounded.is_empty() {
+                    self.speedtest.notice = Some(Notice::warning("Type a city or country to search."));
+                    return;
+                }
+                Some(bounded)
+            }
+            None => None,
+        };
+        self.speedtest.location_scanning = true;
+        self.speedtest.location_scan_query = query.clone();
+        self.speedtest.notice = None;
+        let (tx, rx) = mpsc::channel();
+        self.speedtest.location_rx = Some(rx);
+        thread::spawn(move || {
+            let result = match query.as_deref() {
+                Some(query) => speedtest::search_locations(query),
+                None => speedtest::discover_locations(),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_location_search(&mut self) {
+        let query = self.speedtest.location_query.clone();
+        self.start_location_scan(Some(query));
     }
 
     fn stop_speedtest(&mut self) {
@@ -3639,7 +3727,56 @@ impl FerriteApp {
         }
     }
 
+    fn poll_location_scan(&mut self) {
+        let result = match &self.speedtest.location_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            },
+            None => return,
+        };
+        self.speedtest.location_rx = None;
+        self.speedtest.location_scanning = false;
+        let query = self.speedtest.location_scan_query.take();
+        match result {
+            Some(Ok(locations)) => {
+                let count = locations.len();
+                self.speedtest.locations = locations;
+                if let Some(selected) = &self.speedtest.selected_id {
+                    if !self
+                        .speedtest
+                        .locations
+                        .iter()
+                        .any(|location| &location.id == selected)
+                    {
+                        self.speedtest.selected_id = None;
+                    }
+                }
+                let noun = if count == 1 { "server" } else { "servers" };
+                let notice = match query {
+                    Some(query) => format!(
+                        "Found {count} Speedtest.net {noun} for \"{query}\". Open the Location list to choose one."
+                    ),
+                    None => format!(
+                        "Found {count} Speedtest.net {noun}. Keep Auto (nearest) or choose one."
+                    ),
+                };
+                self.speedtest.notice = Some(Notice::info(notice));
+            }
+            Some(Err(message)) => {
+                self.speedtest.notice = Some(Notice::warning(message));
+            }
+            None => {
+                self.speedtest.notice = Some(Notice::error(
+                    "The location scan stopped unexpectedly. Try again.",
+                ));
+            }
+        }
+    }
+
     fn poll_speedtest(&mut self) {
+        self.poll_location_scan();
         let mut progress_events = Vec::new();
         let mut finished = None;
         let mut disconnected = false;
@@ -3737,7 +3874,7 @@ impl FerriteApp {
                                         .color(p.text),
                                 ));
                                 ui.add(Label::new(
-                                    RichText::new("One-stop shop")
+                                    RichText::new("Swiss Army knife")
                                         .size(11.0)
                                         .color(p.faint),
                                 ));
@@ -4006,7 +4143,7 @@ impl FerriteApp {
                         ui.add_space(4.0);
                         ui.add(
                             Label::new(
-                                RichText::new("Your Swiss army knife for Windows 11: repair, secure, clean, tune, audit, and manage your PC from one lightweight window.")
+                                RichText::new("Fix Windows, clear junk, check what is running, and keep an eye on your drives without bouncing between a dozen tools.")
                                     .size(13.5)
                                     .color(p.muted),
                             )
@@ -4082,7 +4219,7 @@ impl FerriteApp {
                     ui.add_space(6.0);
                     ui.add(
                         Label::new(
-                            RichText::new("Counts only disk space that Ferrite actually deleted in Cleaner, app cache cleanup, privacy cleanup, and duplicate-file deletion. Skipped files, RAM trims, and repair commands are not counted.")
+                            RichText::new("This counts only disk space Ferrite actually deleted in Cleaner, app cache cleanup, privacy cleanup, and duplicate-file deletion. Skipped files, RAM trims, and repair commands do not count.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -4100,28 +4237,28 @@ impl FerriteApp {
                         Section::Diagnostics,
                         IC_DIAGNOSTICS,
                         "Repair & diagnostics",
-                        "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic with live output and clean UAC handling.",
+                        "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic without typing flags. Output shows up live as it runs.",
                         "Open diagnostics",
                     ),
                     (
                         Section::Cleaner,
                         IC_CLEANER,
                         "Smart cleanup",
-                        "Measure temp files and optional caches first. Remove only what you select; locked files are skipped.",
+                        "See how much space temp files and caches are using first. Clean only what you tick, and Ferrite skips locked files.",
                         "Open cleaner",
                     ),
                     (
                         Section::Processes,
                         IC_PROCESSES,
                         "Processes & VirusTotal",
-                        "See every running process with its executable path and SHA-256 hash, then check hashes with VirusTotal.",
+                        "See what is running, where each .exe lives, and its SHA-256 hash. Send a hash to VirusTotal when you want a second opinion.",
                         "Open processes",
                     ),
                     (
                         Section::Uninstaller,
                         IC_APPS,
                         "Application uninstaller",
-                        "List installed apps from all registry views and launch each app's official uninstaller cleanly.",
+                        "Browse installed apps from every registry view and start the app's own uninstaller.",
                         "Open uninstaller",
                     ),
                 ];
@@ -4174,17 +4311,17 @@ impl FerriteApp {
                         ui.horizontal(|ui| {
                             icon_tile(ui, p, IC_SHIELD, 30.0);
                             ui.add(Label::new(
-                                RichText::new("Private and lightweight")
+                                RichText::new("Small and private")
                                     .font(semibold(15.0))
                                     .color(p.text),
                             ));
                         });
                         ui.add_space(8.0);
                         for text in [
-                            "No telemetry, ads, or background service.",
-                            "VirusTotal lookups send only a SHA-256 hash, and only when you ask.",
+                            "No ads, telemetry, or background service.",
+                            "VirusTotal checks send only a SHA-256 hash, and only when you ask.",
                             "Cleanup measures first and skips files that are locked or in use.",
-                            "Your VirusTotal API key is kept in Windows Credential Manager.",
+                            "Your VirusTotal API key stays in Windows Credential Manager.",
                         ] {
                             ui.horizontal(|ui| {
                                 ui.add(Label::new(
@@ -4598,7 +4735,7 @@ impl FerriteApp {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.add(Label::new(
-                                RichText::new("Safe, measured cleanup")
+                                RichText::new("Measure first, clean second")
                                     .font(semibold(15.0))
                                     .color(p.text),
                             ));
@@ -4640,7 +4777,7 @@ impl FerriteApp {
                     ui.add_space(6.0);
                     ui.add(
                         Label::new(
-                            RichText::new("Scanning only measures the selected folders. Cleaning asks for confirmation and permanently deletes only their contents. Files in use are skipped.")
+                            RichText::new("Scanning only measures the folders you picked. Cleaning asks first and permanently deletes only their contents. Files in use are skipped.")
                                 .size(12.0)
                                 .color(p.muted),
                         )
@@ -7481,7 +7618,7 @@ impl FerriteApp {
         ui.add_space(8.0);
         ui.add(
             Label::new(
-                RichText::new("Reads drive details, temperature, NVMe health logs, and ATA S.M.A.R.T. data through Windows. Nothing leaves this PC. USB bridges and S.M.A.R.T. thresholds may need administrator rights.")
+                RichText::new("Reads drive details, temperature, NVMe health logs, and ATA S.M.A.R.T. data straight from Windows. Nothing leaves this PC. Some USB bridges and S.M.A.R.T. thresholds need administrator rights.")
                     .size(11.5)
                     .color(p.faint),
             )
@@ -7768,7 +7905,7 @@ impl FerriteApp {
         ui.add_space(8.0);
         ui.add(
             Label::new(
-                RichText::new("Reads selected local Windows settings: Microsoft Defender, Windows Firewall, Remote Desktop, SMBv1, User Account Control, Secure Boot, Windows Update, and drive encryption. It never changes settings and uses no network. Reading drive encryption status needs Administrator rights.")
+                RichText::new("Checks these Windows settings on this PC: Microsoft Defender, Windows Firewall, Remote Desktop, SMBv1, User Account Control, Secure Boot, Windows Update, and drive encryption. It only reads them and never changes them, and it uses no network. BitLocker status needs Administrator rights.")
                     .size(11.5)
                     .color(p.faint),
             )
@@ -8661,7 +8798,7 @@ impl FerriteApp {
                             ButtonKind::Primary,
                             !self.ram.trimming,
                         )
-                        .on_hover_text("Ask Windows to empty cached working sets for processes Ferrite can open. No programs are closed.")
+                        .on_hover_text("Ask Windows to free cached working sets for processes Ferrite can open. No apps are closed.")
                         .clicked()
                         {
                             trim_clicked = true;
@@ -8672,7 +8809,7 @@ impl FerriteApp {
                     });
                     ui.add(
                         Label::new(
-                            RichText::new("Clearing cached RAM trims process working sets. Windows reloads needed data from disk, so apps can be slower right after.")
+                            RichText::new("This trims cached working sets for processes Ferrite can open. No apps are closed. Windows reloads what it needs from disk, so apps may feel slower for a moment.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -8754,7 +8891,7 @@ impl FerriteApp {
                     }
                     ui.add(
                         Label::new(
-                            RichText::new("The booster runs only while Ferrite is open. It trims working sets; it does not close apps. Settings last for this session.")
+                            RichText::new("The booster runs only while Ferrite is open. It trims working sets and never closes apps. Settings last until you close Ferrite.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -8792,6 +8929,7 @@ impl FerriteApp {
         let nic_busy = self.nic.busy;
         let speed_running = self.speedtest.running;
         let speed_stopping = self.speedtest.stopping;
+        let speed_scanning = self.speedtest.location_scanning;
         let mut start_speedtest = false;
         let mut stop_speedtest = false;
         page_context_menu(ui, "network_page", |ui| {
@@ -8849,13 +8987,20 @@ impl FerriteApp {
                 if stop.clicked() {
                     stop_speedtest = true;
                 }
-            } else if menu_item(ui, "Run speed test", true)
-                .on_hover_text(
-                    "Measures download, upload, and latency to Cloudflare. Sends test data to speed.cloudflare.com.",
-                )
-                .clicked()
-            {
-                start_speedtest = true;
+            } else {
+                let run = menu_item(ui, "Run speed test", !speed_scanning);
+                let run = if speed_scanning {
+                    run.on_disabled_hover_text(
+                        "Checking Speedtest.net servers. Wait for the request to finish.",
+                    )
+                } else {
+                    run.on_hover_text(
+                        "Measures download, upload, and latency to Speedtest.net. Sends test data to the selected Speedtest.net server.",
+                    )
+                };
+                if run.clicked() {
+                    start_speedtest = true;
+                }
             }
         });
 
@@ -8921,7 +9066,7 @@ impl FerriteApp {
                 ui.add_space(10.0);
                 ui.add(
                     Label::new(
-                        RichText::new("The low-latency tweak adds three TCP registry values to the selected adapters. Some games and apps respond faster; CPU use can rise slightly. Restore defaults removes the values. Changes may need a restart or adapter reset.")
+                        RichText::new("The low-latency tweak adds three TCP registry values to the adapters you pick. Some games and apps may respond faster, and CPU use can rise a little. Restore defaults removes the values. You may need to restart Windows or reset the adapter.")
                             .size(11.5)
                             .color(p.faint),
                     )
@@ -8968,6 +9113,12 @@ impl FerriteApp {
         }
         if stop_speedtest || speed_action == Some(SpeedTestAction::Stop) {
             self.stop_speedtest();
+        }
+        if speed_action == Some(SpeedTestAction::DiscoverLocations) {
+            self.start_location_scan(None);
+        }
+        if speed_action == Some(SpeedTestAction::SearchLocations) {
+            self.start_location_search();
         }
         if refresh_clicked {
             self.nic.loaded = false;
@@ -9532,7 +9683,8 @@ fn nav_hover_label(ui: &Ui, p: &Palette, rect: Rect, label: &str) {
                                 .font(semibold(13.5))
                                 .color(p.text),
                         )
-                        .selectable(false),
+                        .selectable(false)
+                        .extend(),
                     );
                 });
         });
@@ -11652,17 +11804,154 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
                     .color(p.text),
             ));
             ui.add_space(4.0);
-            pill(ui, p, Some(IC_NETWORK), "Cloudflare", p.info, p.info_bg);
+            pill(ui, p, Some(IC_NETWORK), "Speedtest.net", p.info, p.info_bg);
         });
         ui.add_space(4.0);
         ui.add(
             Label::new(
-                RichText::new("Measures download speed, upload speed, and idle latency to Cloudflare's speed test service. It runs only when you start it and sends test data to speed.cloudflare.com, up to about 72 MB on fast connections.")
+                RichText::new("Measures download speed, upload speed, and idle latency against Speedtest.net. Auto picks the nearest reachable server. Use Find locations or Search to test another area. It runs only when you start it and sends test data to the servers you pick. Download runs for about 13 seconds and upload for about 11 seconds, so a full test on a 2 Gbps line can use up to about 6 GB.")
                     .size(12.0)
                     .color(p.muted),
             )
             .wrap(),
         );
+        ui.add_space(8.0);
+
+        let scanning = state.location_scanning;
+        let locked = state.running || scanning;
+        let selected_label = state.location_label();
+        let filter = state.location_query.trim().to_lowercase();
+        let locations = state.locations.clone();
+        let finding = scanning && state.location_scan_query.is_none();
+        let searching = scanning && state.location_scan_query.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Location")
+                        .font(semibold(12.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+            ui.add_enabled_ui(!locked, |ui| {
+                let combo = egui::ComboBox::from_id_salt("speedtest_location")
+                    .selected_text(selected_label.clone())
+                    .width(420.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.selected_id,
+                            None,
+                            speedtest::AUTO_LOCATION_LABEL,
+                        );
+                        let mut shown = 0usize;
+                        for location in &locations {
+                            if !filter.is_empty() && !location.matches_query(&filter) {
+                                continue;
+                            }
+                            shown += 1;
+                            ui.selectable_value(
+                                &mut state.selected_id,
+                                Some(location.id.clone()),
+                                location.label(),
+                            );
+                        }
+                        if shown == 0 && !filter.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("No loaded matches. Press Enter or click Search to search Speedtest.net.")
+                                        .size(11.5)
+                                        .color(p.faint),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                let _ = combo.response.on_hover_text(selected_label);
+            });
+            let find = action_button(
+                ui,
+                p,
+                if finding { "Finding…" } else { "Find locations" },
+                ButtonKind::Secondary,
+                !locked,
+            );
+            let find = if scanning {
+                find.on_disabled_hover_text("Wait for the Speedtest.net server request to finish.")
+            } else if locked {
+                find.on_disabled_hover_text("Stop the current test before finding locations.")
+            } else {
+                find.on_hover_text(
+                    "Fetches nearby Speedtest.net servers so you can pick a different location. Auto picks the nearest reachable server.",
+                )
+            };
+            if find.clicked() {
+                action = Some(SpeedTestAction::DiscoverLocations);
+            }
+            if scanning {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                let scanning_text = match state.location_scan_query.as_deref() {
+                    Some(query) => format!("Searching Speedtest.net servers for \"{query}\"…"),
+                    None => "Checking Speedtest.net servers…".to_string(),
+                };
+                ui.add(
+                    Label::new(RichText::new(scanning_text).size(11.5).color(p.faint)).wrap(),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Search location")
+                        .font(semibold(12.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+            let field = ui.add_enabled(
+                !locked,
+                egui::TextEdit::singleline(&mut state.location_query)
+                    .hint_text("City or country, for example Japan")
+                    .desired_width(300.0),
+            );
+            let submitted =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if submitted && !locked {
+                action = Some(SpeedTestAction::SearchLocations);
+            }
+            let can_search = !locked && !state.location_query.trim().is_empty();
+            let search = action_button(
+                ui,
+                p,
+                if searching { "Searching…" } else { "Search" },
+                ButtonKind::Secondary,
+                can_search,
+            );
+            let search = if scanning {
+                search.on_disabled_hover_text("Wait for the Speedtest.net server request to finish.")
+            } else if locked {
+                search.on_disabled_hover_text("Stop the current test before searching locations.")
+            } else if state.location_query.trim().is_empty() {
+                search.on_disabled_hover_text("Type a city or country first.")
+            } else {
+                search.on_hover_text(
+                    "Searches Speedtest.net servers by city or country. Press Enter in the field to search.",
+                )
+            };
+            if search.clicked() {
+                action = Some(SpeedTestAction::SearchLocations);
+            }
+            ui.add(
+                Label::new(
+                    RichText::new("Filters the list as you type; press Enter to search Speedtest.net.")
+                        .size(11.5)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+        });
+
         ui.add_space(8.0);
         if state.running {
             ui.horizontal_wrapped(|ui| {
@@ -11694,12 +11983,21 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                if action_button(ui, p, "Run speed test", ButtonKind::Primary, true)
-                    .on_hover_text(
-                        "Starts a one-time test to Cloudflare. No test runs automatically.",
+                let run = action_button(
+                    ui,
+                    p,
+                    "Run speed test",
+                    ButtonKind::Primary,
+                    !scanning,
+                );
+                let run = if scanning {
+                    run.on_disabled_hover_text("Wait for the location scan to finish.")
+                } else {
+                    run.on_hover_text(
+                        "Starts a one-time test to Speedtest.net. No test runs automatically.",
                     )
-                    .clicked()
-                {
+                };
+                if run.clicked() {
                     action = Some(SpeedTestAction::Start);
                 }
                 ui.add(
@@ -11743,7 +12041,7 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
                 ui.add(
                     Label::new(
                         RichText::new(format!(
-                            "Jitter {:.1} ms · Server {} · Used {} down and {} up. Single-connection estimate; results vary with network load.",
+                            "Jitter {:.1} ms · Server {} · Used {} down and {} up. Four-connection average; results vary with network load.",
                             result.jitter_ms,
                             result.server,
                             format_bytes(result.download_bytes),

@@ -1,4 +1,4 @@
-//! Ferrite: the one-stop shop for everything Windows 11.
+//! Ferrite: the Swiss Army knife for Windows 11.
 //!
 //! Platform-independent logic (cleanup, command parsing, hashing, VirusTotal
 //! response handling, and formatting) is always compiled so it can be tested

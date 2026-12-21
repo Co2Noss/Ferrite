@@ -3,7 +3,7 @@
 //
 // Inputs:
 //   Cargo.toml              package version
-//   README.md               feature list under "## Features"
+//   README.md               About sections and feature list under "## Features"
 //   docs/screenshots/       sanitized screenshots (auto-discovered)
 //   site/media/             optional GIFs and short videos (auto-discovered)
 //   site/content.json       links, summaries, icons, captions, order
@@ -195,6 +195,30 @@ function featuresAtTag(tag) {
   return tagFeatureCache.get(tag);
 }
 
+function parseTopLevelSections(markdown) {
+  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const sections = new Map();
+  let current = null;
+  for (const line of lines) {
+    const heading = line.match(/^##\s+(.+?)\s*$/);
+    if (heading) {
+      current = heading[1].trim();
+      if (!sections.has(current)) sections.set(current, []);
+      continue;
+    }
+    if (current) sections.get(current).push(line);
+  }
+  for (const [title, body] of sections) {
+    sections.set(title, body.join('\n').trim());
+  }
+  return sections;
+}
+
+const readmeSections = parseTopLevelSections(readme);
+const nameStory = readmeSections.get('Why the Name Ferrite?') || '';
+const swissStory = readmeSections.get('The Swiss Army Knife for Windows 11') || '';
+const hasStory = Boolean(nameStory || swissStory);
+
 const currentFeatures = parseFeatureSections(readme);
 
 for (const title of Object.keys(content.features || {})) {
@@ -249,7 +273,7 @@ const renderContext = { repoUrl };
 const featureCards = currentFeatures.map((feature) => {
   const meta = content.features?.[feature.title] || {};
   const badge = featureBadges.get(feature.title) || null;
-  const summary = meta.summary || deriveSummary(feature.markdown) || 'Details are available in the project README.';
+  const summary = meta.summary || deriveSummary(feature.markdown) || 'Details are in the project README.';
   const iconName = meta.icon || pickIcon(feature.title);
   return {
     ...feature,
@@ -537,9 +561,9 @@ const faviconPng = markSmallPng || markLargePng;
 // HTML fragments
 
 function itemAlt(item) {
-  if (item.caption) return `${item.title} — ${item.caption}`;
+  if (item.caption) return `${item.title}: ${item.caption}`;
   const noun = item.isVideo || item.isGif ? 'Ferrite demo' : 'Ferrite screenshot';
-  return `${item.title} — ${noun}`;
+  return `${item.title}: ${noun}`;
 }
 
 function galleryButton(item, group = 'gallery') {
@@ -580,7 +604,7 @@ function featureCardHtml(feature) {
   <p class="feature-summary">${escapeHtml(feature.summary)}</p>
   <div class="feature-foot">
     <details class="feature-details">
-      <summary><span>Explore details</span>${icon('chevron-down')}</summary>
+      <summary><span>Show details</span>${icon('chevron-down')}</summary>
       <div class="feature-body" tabindex="0" role="region" aria-label="${escapeHtml(feature.title)} details">${feature.bodyHtml}</div>
       <p class="feature-source"><a href="${escapeHtml(feature.readmeUrl)}" target="_blank" rel="noopener noreferrer">Read this section in the README ${icon('external')}</a></p>
     </details>
@@ -609,8 +633,8 @@ const heroVisual = heroShot
       <figure class="screen-frame">
         <img src="${escapeHtml(heroShot.src)}" alt="${escapeHtml(itemAlt(heroShot))}"${heroShot.width && heroShot.height ? ` width="${heroShot.width}" height="${heroShot.height}"` : ''} fetchpriority="high" decoding="async">
       </figure>
-      ${featureCards.length ? `<div class="hero-chip hero-chip--count">${icon('sparkles')}<span><strong>${featureCards.length} features</strong> in one window</span></div>` : ''}
-      <div class="hero-chip hero-chip--local">${icon('shield')}<span><strong>Local-first</strong> · no telemetry</span></div>
+      ${featureCards.length ? `<div class="hero-chip hero-chip--count">${icon('sparkles')}<span><strong>${featureCards.length} sections</strong>, one small window</span></div>` : ''}
+      <div class="hero-chip hero-chip--local">${icon('shield')}<span><strong>Stays on your PC</strong> · no telemetry</span></div>
     </div>`
   : '';
 
@@ -619,29 +643,55 @@ const heroReleaseLink = apiLatest
   ? `<a href="${escapeHtml(apiLatest.url)}" target="_blank" rel="noopener noreferrer">Release notes ${icon('external')}</a>`
   : `<a href="${escapeHtml(links.releases)}" target="_blank" rel="noopener noreferrer">All releases ${icon('external')}</a>`;
 
-const statsSection = `<section class="stats" aria-label="Ferrite at a glance">
+const statsSection = `<section class="stats" aria-label="Ferrite quick facts">
   <div class="container">
     <dl class="stat-grid">
-      ${featureCards.length ? `<div class="stat"><dt>${featureCards.length}</dt><dd>features documented in the README</dd></div>` : ''}
-      <div class="stat"><dt>1</dt><dd>portable executable, no installer</dd></div>
-      <div class="stat"><dt>0</dt><dd>telemetry, trackers, or background services</dd></div>
+      ${featureCards.length ? `<div class="stat"><dt>${featureCards.length}</dt><dd>feature sections listed below</dd></div>` : ''}
+      <div class="stat"><dt>1</dt><dd>portable .exe, nothing to install</dd></div>
+      <div class="stat"><dt>0</dt><dd>ads, trackers, or background services</dd></div>
       <div class="stat"><dt>GPL-3.0</dt><dd>free and open source</dd></div>
     </dl>
   </div>
 </section>`;
+
+function storyCardHtml(title, markdown, iconName) {
+  return `<article class="story-card reveal">
+  <div class="feature-top">
+    <span class="feature-icon" aria-hidden="true">${icon(iconName)}</span>
+    <h3>${escapeHtml(title)}</h3>
+  </div>
+  <div class="md">${renderBlocks(markdown, renderContext)}</div>
+</article>`;
+}
+
+const storySection = hasStory
+  ? `<section class="section" id="about" aria-labelledby="about-title">
+  <div class="container">
+    <div class="section-head reveal">
+      <p class="eyebrow">About Ferrite</p>
+      <h2 id="about-title">Why it is called Ferrite</h2>
+      <p class="section-lead">Where the name comes from, and the pile of Windows chores this app is meant to replace.</p>
+    </div>
+    <div class="story-grid">
+      ${nameStory ? storyCardHtml('Why the Name Ferrite?', nameStory, 'zap') : ''}
+      ${swissStory ? storyCardHtml('The Swiss Army Knife for Windows 11', swissStory, 'wrench') : ''}
+    </div>
+  </div>
+</section>`
+  : '';
 
 const featuresSection = featureCards.length
   ? `<section class="section" id="features" aria-labelledby="features-title">
   <div class="container">
     <div class="section-head reveal">
       <p class="eyebrow">Features</p>
-      <h2 id="features-title">Everything in one window</h2>
-      <p class="section-lead">This list is built from the project README on every website update, so new tools and changes appear here with each release.</p>
+      <h2 id="features-title">What Ferrite can do</h2>
+      <p class="section-lead">This list comes straight from the README every time the site rebuilds, so new tools and changes show up here with each release.</p>
     </div>
     <div class="feature-grid">
       ${featureCards.map(featureCardHtml).join('\n')}
     </div>
-    <p class="section-foot">${icon('book')} Want the full documentation? <a href="${escapeHtml(links.readme)}" target="_blank" rel="noopener noreferrer">Read the README on GitHub ${icon('external')}</a></p>
+    <p class="section-foot">${icon('book')} Need the full details? <a href="${escapeHtml(links.readme)}" target="_blank" rel="noopener noreferrer">Read the README on GitHub ${icon('external')}</a></p>
   </div>
 </section>`
   : '';
@@ -662,7 +712,7 @@ const screenshotsSection = hasScreenshotsSection
     <div class="section-head reveal">
       <p class="eyebrow">${screenshots.length ? 'Screenshots' : 'Media'}</p>
       <h2 id="screenshots-title">${screenshots.length ? 'See Ferrite on Windows 11' : 'See Ferrite in action'}</h2>
-      <p class="section-lead">Real screenshots and short clips from the app. New images added to the repository appear here on the next update.</p>
+      <p class="section-lead">Real screenshots and short clips from the app. New images added to the repo show up here on the next update.</p>
     </div>
     ${mediaBlock}
     ${screenshots.length ? `<div class="shot-grid">${screenshots.map((shot) => galleryButton(shot, 'screenshots')).join('\n')}</div>` : ''}
@@ -700,7 +750,7 @@ const releaseHistoryHtml = releaseHistory.length
           )
           .join('\n')}
       </ol>
-      <p class="history-note">${icon('info')} Every build stays available on the <a href="${escapeHtml(links.releases)}" target="_blank" rel="noopener noreferrer">Releases page</a>.</p>
+      <p class="history-note">${icon('info')} Every build stays on the <a href="${escapeHtml(links.releases)}" target="_blank" rel="noopener noreferrer">Releases page</a>.</p>
     </aside>`
   : '';
 
@@ -709,7 +759,7 @@ const downloadSection = `<section class="section" id="download" aria-labelledby=
     <div class="section-head reveal">
       <p class="eyebrow">Download &amp; what's new</p>
       <h2 id="download-title">Get the latest Ferrite</h2>
-      <p class="section-lead">Version, download links, and release notes come from GitHub. The page rebuilds when a new release is published.</p>
+      <p class="section-lead">The version, download link, and release notes come from GitHub. This page rebuilds when a new release goes out.</p>
     </div>
     <div class="release-layout${releaseHistoryHtml ? '' : ' release-layout--solo'}">
       <article class="release-card reveal">
@@ -723,7 +773,7 @@ const downloadSection = `<section class="section" id="download" aria-labelledby=
             ${releaseDate ? `<span class="pill">${escapeHtml(releaseDate)}</span>` : ''}
           </div>
         </div>
-        ${aheadOfRelease ? `<p class="release-next">${icon('info')}<span><code>main</code> is ahead at <strong>${escapeHtml(aheadLabel)}</strong>. The matching release is not published yet.</span></p>` : ''}
+        ${aheadOfRelease ? `<p class="release-next">${icon('info')}<span><code>main</code> is already at <strong>${escapeHtml(aheadLabel)}</strong>. That release is not out yet.</span></p>` : ''}
         ${releaseChangesHtml}
         <div class="download-row">
           <a class="btn btn-primary btn-lg" href="${escapeHtml(downloadUrl)}">${icon('download')}<span>Download ferrite.exe</span></a>
@@ -734,10 +784,10 @@ const downloadSection = `<section class="section" id="download" aria-labelledby=
         </div>
         ${releaseNotesHtml}
         <ul class="req-list">
-          <li>${icon('check')}<span>Windows 11 (64-bit); Windows 10 22H2 should also work</span></li>
-          <li>${icon('check')}<span>Single portable executable: no installer, no background service, no telemetry</span></li>
-          <li>${icon('check')}<span>Runs as a standard user; Administrator tasks use the normal Windows UAC prompt</span></li>
-          <li>${icon('check')}<span>Reports and logs stay on your PC in <code>%LOCALAPPDATA%\\Ferrite\\reports</code></span></li>
+          <li>${icon('check')}<span>Windows 11 (64-bit). Windows 10 22H2 should also work.</span></li>
+          <li>${icon('check')}<span>One portable .exe. No installer, no background service, no telemetry.</span></li>
+          <li>${icon('check')}<span>Opens as a standard user. Admin tasks use the normal Windows UAC prompt.</span></li>
+          <li>${icon('check')}<span>Reports and logs stay on your PC in <code>%LOCALAPPDATA%\\Ferrite\\reports</code>.</span></li>
         </ul>
       </article>
       ${releaseHistoryHtml}
@@ -750,13 +800,13 @@ const actionCards = [
     href: links.newBug,
     iconName: 'bug',
     title: 'Report a bug',
-    text: 'Tell us what went wrong, the steps to reproduce it, and your Windows build.',
+    text: 'Tell us what went wrong, how to reproduce it, and which Windows build you use.',
   },
   {
     href: links.newFeature,
     iconName: 'lightbulb',
     title: 'Suggest a feature',
-    text: 'Share an idea or a tool that would make Ferrite more useful.',
+    text: 'Have an idea or a tool you want to see in Ferrite? Open an issue and describe it.',
   },
   {
     href: links.contributing,
@@ -768,7 +818,7 @@ const actionCards = [
     href: links.issues,
     iconName: 'activity',
     title: 'Browse open issues',
-    text: 'Pick an issue, share a workaround, or help triage reports.',
+    text: 'Pick an issue, share a workaround, or help sort new reports.',
   },
 ];
 
@@ -777,9 +827,9 @@ const sponsorCard = sponsorUrl
       <div class="sponsor-glow" aria-hidden="true"></div>
       <p class="eyebrow">Support the project</p>
       <h3>Sponsor Ferrite</h3>
-      <p>Ferrite has no ads, paid tiers, or telemetry. If it saves you time, you can support development through GitHub Sponsors.</p>
+      <p>Ferrite has no ads, paid tiers, or telemetry. If it saves you some time, you can chip in through GitHub Sponsors.</p>
       <a class="btn btn-primary btn-lg" href="${escapeHtml(sponsorUrl)}" target="_blank" rel="noopener noreferrer">${icon('heart')}<span>Sponsor @${escapeHtml(owner)}</span></a>
-      <p class="sponsor-alt">Not able to donate? <a href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer">Star the repository</a> or share Ferrite with a friend.</p>
+      <p class="sponsor-alt">Can't donate? <a href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer">Star the repository</a> or pass Ferrite on to a friend who fixes PCs.</p>
     </aside>`
   : '';
 
@@ -788,7 +838,7 @@ const contributeSection = `<section class="section section-alt" id="contribute" 
     <div class="section-head reveal">
       <p class="eyebrow">Get involved</p>
       <h2 id="contribute-title">Help keep Ferrite sharp</h2>
-      <p class="section-lead">Ferrite is free and open source under the GPL-3.0. Bug reports, feature ideas, code, and support all help.</p>
+      <p class="section-lead">Ferrite is free software under GPL-3.0. Bug reports, ideas, code, and help spreading the word all count.</p>
     </div>
     <div class="contribute-grid${sponsorCard ? '' : ' contribute-grid--solo'}">
       <div class="action-grid">
@@ -807,7 +857,7 @@ const contributeSection = `<section class="section section-alt" id="contribute" 
     <div class="build-strip reveal">
       <div class="build-copy">
         <h3 class="subhead">${icon('terminal')} Build from source</h3>
-        <p>Rust stable 1.80 or newer, the MSVC toolchain, and the Visual Studio 2022 C++ build tools. Read the <a href="${escapeHtml(links.contributing)}" target="_blank" rel="noopener noreferrer">contributing guide</a> before you send a change.</p>
+        <p>You need Rust stable 1.80 or newer, the MSVC toolchain, and the Visual Studio 2022 C++ build tools. Read the <a href="${escapeHtml(links.contributing)}" target="_blank" rel="noopener noreferrer">contributing guide</a> before you send a change.</p>
       </div>
       <div class="code-box">
         <div class="code-head"><span>PowerShell</span><button class="copy-btn" type="button" data-copy="#build-command">${icon('copy')}<span class="copy-label">Copy</span></button></div>
@@ -829,7 +879,7 @@ const jsonLd = JSON.stringify({
   '@type': 'SoftwareApplication',
   name: 'Ferrite',
   description:
-    'A native Rust Swiss army knife for Windows 11 maintenance: repair, security, cleanup, diagnostics, tuning, and app management.',
+    'A free Rust toolkit for Windows 11: DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.',
   operatingSystem: 'Windows 11',
   applicationCategory: 'UtilitiesApplication',
   softwareVersion: appVersion,
@@ -841,16 +891,16 @@ const jsonLd = JSON.stringify({
 }).replace(/</g, '\\u003c');
 
 const title = 'Ferrite';
-const tagline = 'The one-stop shop for everything Windows 11.';
+const tagline = 'The Swiss Army knife for Windows 11.';
 const description =
-  'Ferrite is a native Rust Swiss army knife for Windows 11 maintenance: repair, security, cleanup, diagnostics, tuning, and app management in one lightweight window.';
+  'Ferrite is a free Rust toolkit for Windows 11 with DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.';
 
 const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(title)} — ${escapeHtml(tagline)}</title>
+  <title>${escapeHtml(title)} - ${escapeHtml(tagline)}</title>
   <meta name="description" content="${escapeHtml(description)}">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0a0d12" media="(prefers-color-scheme: dark)">
@@ -858,7 +908,7 @@ const html = `<!doctype html>
   <link rel="canonical" href="${escapeHtml(siteUrl)}">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ferrite">
-  <meta property="og:title" content="${escapeHtml(`${title} — ${tagline}`)}">
+  <meta property="og:title" content="${escapeHtml(`${title} - ${tagline}`)}">
   <meta property="og:description" content="${escapeHtml(description)}">
   <meta property="og:url" content="${escapeHtml(siteUrl)}">
   <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
@@ -866,7 +916,7 @@ const html = `<!doctype html>
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Ferrite logo">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="${escapeHtml(`${title} — ${tagline}`)}">
+  <meta name="twitter:title" content="${escapeHtml(`${title} - ${tagline}`)}">
   <meta name="twitter:description" content="${escapeHtml(description)}">
   <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">
   ${faviconPng ? '<link rel="icon" type="image/png" href="favicon.png">' : ''}
@@ -886,6 +936,7 @@ const html = `<!doctype html>
         <span class="brand-name">Ferrite</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
+        ${hasStory ? '<a href="#about">About</a>' : ''}
         ${featureCards.length ? '<a href="#features">Features</a>' : ''}
         ${hasScreenshotsSection ? '<a href="#screenshots">Screenshots</a>' : ''}
         <a href="#download">What&rsquo;s new</a>
@@ -912,17 +963,17 @@ const html = `<!doctype html>
       <div class="container hero-grid${heroShot ? '' : ' hero-grid--solo'}">
         <div class="hero-copy">
           <p class="eyebrow eyebrow-pill"><span class="pulse" aria-hidden="true"></span>Free and open source · Windows 11</p>
-          <h1 id="hero-title">The one-stop shop for <span class="grad">everything Windows 11.</span></h1>
-          <p class="lead">Ferrite is a native Rust Swiss army knife for Windows 11 maintenance: repair, security, cleanup, diagnostics, tuning, and app management — in one lightweight window.</p>
+          <h1 id="hero-title">The Swiss Army knife for <span class="grad">Windows 11.</span></h1>
+          <p class="lead">Ferrite is a small Rust app that puts Windows repairs, cleanup, security checks, disk tools, and app management in one place. No installer, no background service, and no telemetry.</p>
           <div class="hero-cta">
             <a class="btn btn-primary btn-lg" href="${escapeHtml(downloadUrl)}">${icon('download')}<span>Download ferrite.exe</span></a>
             <a class="btn btn-ghost btn-lg" href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer">${icon('github')}<span>View on GitHub</span></a>
           </div>
           <p class="hero-meta"><span class="version-tag">${escapeHtml(releaseTag)}</span><span class="dot-sep">·</span><span>${heroSizeMeta}Windows 11 x64</span><span class="dot-sep">·</span>${heroReleaseLink}</p>
           <ul class="hero-points" aria-label="Highlights">
-            <li>${icon('check')}Single portable .exe</li>
+            <li>${icon('check')}One portable .exe</li>
             <li>${icon('check')}No installer or background service</li>
-            <li>${icon('check')}No telemetry</li>
+            <li>${icon('check')}No ads, trackers, or telemetry</li>
           </ul>
         </div>
         ${heroVisual}
@@ -930,6 +981,8 @@ const html = `<!doctype html>
     </section>
 
     ${statsSection}
+
+    ${storySection}
 
     ${featuresSection}
 
@@ -947,10 +1000,11 @@ const html = `<!doctype html>
           <img src="assets/mark-128.png" alt="" width="32" height="32">
           <span class="brand-name">Ferrite</span>
         </a>
-        <p>${escapeHtml(tagline)} Native Rust, one portable executable, no telemetry.</p>
+        <p>${escapeHtml(tagline)} Written in Rust, shipped as one .exe, with no telemetry.</p>
       </div>
       <nav class="footer-col" aria-label="Product">
         <h3>Product</h3>
+        ${hasStory ? '<a href="#about">About</a>' : ''}
         ${featureCards.length ? '<a href="#features">Features</a>' : ''}
         ${hasScreenshotsSection ? '<a href="#screenshots">Screenshots</a>' : ''}
         <a href="#download">Download</a>

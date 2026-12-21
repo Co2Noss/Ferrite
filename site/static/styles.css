@@ -821,6 +821,35 @@ a:hover {
   vertical-align: 0;
 }
 
+/* ---------------------------------------------------------------- About */
+
+.story-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.story-card {
+  padding: 26px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.story-card .feature-top {
+  margin-bottom: 14px;
+}
+
+.story-card .md {
+  font-size: 0.95rem;
+}
+
+.story-card .md strong {
+  color: var(--text);
+}
+
 /* ---------------------------------------------------------------- Features */
 
 .feature-grid {
@@ -2225,6 +2254,10 @@ body.lightbox-open {
 
   .nav-toggle {
     display: inline-flex;
+  }
+
+  .story-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .hero-grid {
