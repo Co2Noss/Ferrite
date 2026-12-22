@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { headingWords, parseFeatureSections, parseTopLevelSections } from './lib/readme.mjs';
+import { slugify } from './lib/markdown.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
@@ -121,6 +122,14 @@ check(
     'About elevated cleanup categories',
   ),
   'emoji top-level heading should be stored by its words',
+);
+check(
+  slugify('Event log & reliability') === 'event-log--reliability',
+  'README anchors should keep the double hyphen GitHub makes for an ampersand',
+);
+check(
+  slugify('Files, caches & privacy') === 'files-caches--privacy',
+  'README anchors should match GitHub punctuation handling',
 );
 
 console.log(`README parser tests passed (${checks} checks).`);

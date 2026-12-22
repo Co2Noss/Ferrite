@@ -13,13 +13,13 @@ export function escapeHtml(value) {
 }
 
 export function slugify(text) {
+  // Match GitHub heading anchors: drop punctuation, turn each space into a
+  // hyphen, and keep repeated hyphens (for example `&` leaves `--`).
   return String(text)
     .toLowerCase()
     .trim()
-    .replace(/[^\p{L}\p{N}\s-]/gu, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s/g, '-');
 }
 
 function safeUrl(raw, ctx) {

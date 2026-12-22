@@ -19,6 +19,7 @@ use crate::bsod;
 use crate::cleaner::{self, CleanCategory, CleanResult, ScanResult};
 use crate::diagnostics::{self, DiagEvent, DiagOutcome, DiagnosticKind};
 use crate::disk;
+use crate::eventlog;
 use crate::appcache::{self, AppCache};
 use crate::filestools::{self, ScanFolder};
 use crate::netusage;
@@ -27,6 +28,7 @@ use crate::privacy::{self, PrivacyApp, PrivacyCategory};
 use crate::processes::{self, HashEvent, HashState, ProcessInfo, ResourceUsage};
 use crate::profile;
 use crate::ram::{self, MemoryStatus};
+use crate::restore;
 use crate::savings;
 use crate::secrets;
 use crate::security;
@@ -63,6 +65,8 @@ const IC_STARTUP: &str = "\u{E945}";
 const IC_RAM: &str = "\u{E950}";
 const IC_NETWORK: &str = "\u{E968}";
 const IC_DISK: &str = "\u{E88E}";
+const IC_RESTORE: &str = "\u{E777}";
+const IC_EVENTLOG: &str = "\u{E9D9}";
 const IC_COLLAPSE: &str = "\u{E76B}";
 const IC_EXPAND: &str = "\u{E76C}";
 
@@ -80,23 +84,32 @@ fn rgb(hex: u32) -> Color32 {
     )
 }
 
+fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     bg: Color32,
     sidebar: Color32,
     card: Color32,
     card_hover: Color32,
+    raised: Color32,
     inset: Color32,
     border: Color32,
     border_strong: Color32,
+    accent_border: Color32,
     text: Color32,
+    text_soft: Color32,
     muted: Color32,
     faint: Color32,
     accent: Color32,
-    accent_hover: Color32,
+    accent_bright: Color32,
     on_accent: Color32,
     accent_soft: Color32,
     selection: Color32,
+    primary: Color32,
+    primary_hover: Color32,
     success: Color32,
     success_bg: Color32,
     danger: Color32,
@@ -107,71 +120,93 @@ struct Palette {
     warning_bg: Color32,
     info: Color32,
     info_bg: Color32,
-    hero_bg: Color32,
-    hero_border: Color32,
 }
 
 impl Palette {
     fn for_dark(dark: bool) -> Self {
         if dark {
             Self {
-                bg: rgb(0x1C1C1C),
-                sidebar: rgb(0x171717),
-                card: rgb(0x272727),
-                card_hover: rgb(0x303030),
-                inset: rgb(0x1E1E1E),
-                border: rgb(0x3A3A3A),
-                border_strong: rgb(0x4E4E4E),
-                text: rgb(0xF4F4F4),
-                muted: rgb(0xB6B6B6),
-                faint: rgb(0x8A8A8A),
-                accent: rgb(0x60CDFF),
-                accent_hover: rgb(0x7CD8FF),
-                on_accent: rgb(0x002A42),
-                accent_soft: rgb(0x1B3746),
-                selection: rgb(0x2A4759),
-                success: rgb(0x6CCB5F),
-                success_bg: rgb(0x1F3820),
-                danger: rgb(0xFF99A4),
-                danger_bg: rgb(0x43242A),
-                danger_solid: rgb(0xC42B1C),
-                danger_solid_hover: rgb(0xD63A2A),
-                warning: rgb(0xF2D049),
-                warning_bg: rgb(0x3B3418),
-                info: rgb(0x7AD7FF),
-                info_bg: rgb(0x1B3645),
-                hero_bg: rgb(0x193442),
-                hero_border: rgb(0x2B5A73),
+                bg: rgb(0x0F1115),
+                sidebar: rgb(0x15181F),
+                card: rgb(0x181B21),
+                card_hover: rgb(0x1E222A),
+                raised: rgb(0x252A34),
+                inset: rgb(0x111419),
+                border: rgb(0x2A2F3A),
+                border_strong: rgb(0x3D4554),
+                accent_border: rgb(0x5A3E2E),
+                text: rgb(0xE6EDF3),
+                text_soft: rgb(0xC9D1D9),
+                muted: rgb(0x9AA6B5),
+                faint: rgb(0x7F8A9A),
+                accent: rgb(0xE86C3A),
+                accent_bright: rgb(0xF08A56),
+                on_accent: rgb(0x1C1208),
+                accent_soft: rgb(0x2A1E1A),
+                selection: rgb(0x3A2820),
+                primary: rgb(0xE86C3A),
+                primary_hover: rgb(0xF07B4B),
+                success: rgb(0x4ADE80),
+                success_bg: rgb(0x163326),
+                danger: rgb(0xFF9AA5),
+                danger_bg: rgb(0x3D2228),
+                danger_solid: rgb(0xC9382B),
+                danger_solid_hover: rgb(0xDB4B3D),
+                warning: rgb(0xF4C95D),
+                warning_bg: rgb(0x3A3118),
+                info: rgb(0x3BB2B8),
+                info_bg: rgb(0x163236),
             }
         } else {
             Self {
-                bg: rgb(0xF3F3F3),
-                sidebar: rgb(0xEAEAEA),
+                bg: rgb(0xF5F6F8),
+                sidebar: rgb(0xEEF0F4),
                 card: rgb(0xFFFFFF),
-                card_hover: rgb(0xF8F8F8),
-                inset: rgb(0xF5F5F5),
-                border: rgb(0xE0E0E0),
-                border_strong: rgb(0xC6C6C6),
-                text: rgb(0x1A1A1A),
-                muted: rgb(0x5A5A5A),
-                faint: rgb(0x7C7C7C),
-                accent: rgb(0x0F6CBD),
-                accent_hover: rgb(0x115EA3),
-                on_accent: rgb(0xFFFFFF),
-                accent_soft: rgb(0xE5F1FB),
-                selection: rgb(0xD8EAF8),
-                success: rgb(0x0F7B0F),
-                success_bg: rgb(0xDFF6DD),
-                danger: rgb(0xC42B1C),
-                danger_bg: rgb(0xFDE7E9),
+                card_hover: rgb(0xF2F4F8),
+                raised: rgb(0xE7EBF2),
+                inset: rgb(0xF2F4F8),
+                border: rgb(0xE3E7EE),
+                border_strong: rgb(0xC9D0DA),
+                accent_border: rgb(0xEAC7B2),
+                text: rgb(0x10151D),
+                text_soft: rgb(0x2D3745),
+                muted: rgb(0x566274),
+                faint: rgb(0x5F6C7F),
+                accent: rgb(0xC2581B),
+                accent_bright: rgb(0xA8460F),
+                on_accent: rgb(0x1C1208),
+                accent_soft: rgb(0xFAEEE6),
+                selection: rgb(0xF4DFD0),
+                primary: rgb(0xE56F2D),
+                primary_hover: rgb(0xF0803A),
+                success: rgb(0x14683A),
+                success_bg: rgb(0xE4F4EA),
+                danger: rgb(0xB3261E),
+                danger_bg: rgb(0xFDE8E6),
                 danger_solid: rgb(0xC42B1C),
                 danger_solid_hover: rgb(0xA92519),
                 warning: rgb(0x7A5200),
                 warning_bg: rgb(0xFFF4CE),
-                info: rgb(0x0F6CBD),
-                info_bg: rgb(0xE5F1FB),
-                hero_bg: rgb(0xE8F3FB),
-                hero_border: rgb(0xC7E0F4),
+                info: rgb(0x176C98),
+                info_bg: rgb(0xE5F1F9),
+            }
+        }
+    }
+
+    fn card_shadow(&self) -> egui::Shadow {
+        if self.bg.r() < 128 {
+            egui::Shadow {
+                offset: egui::vec2(0.0, 6.0),
+                blur: 18.0,
+                spread: -8.0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 34),
+            }
+        } else {
+            egui::Shadow {
+                offset: egui::vec2(0.0, 6.0),
+                blur: 16.0,
+                spread: -8.0,
+                color: Color32::from_rgba_unmultiplied(15, 23, 42, 16),
             }
         }
     }
@@ -209,16 +244,18 @@ fn configure_fonts(ctx: &egui::Context) {
     let font_dir = winutil::windows_dir().join("Fonts");
     let load = |name: &str| std::fs::read(font_dir.join(name)).ok();
 
-    if let Some(bytes) = load("segoeui.ttf") {
-        fonts.font_data.insert(
-            "segoe_ui".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
+    if let Some((name, bytes)) = load("SegUIVar.ttf")
+        .map(|bytes| ("segoe_variable", bytes))
+        .or_else(|| load("segoeui.ttf").map(|bytes| ("segoe_ui", bytes)))
+    {
+        fonts
+            .font_data
+            .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
         fonts
             .families
             .entry(FontFamily::Proportional)
             .or_default()
-            .insert(0, "segoe_ui".to_owned());
+            .insert(0, name.to_owned());
     }
 
     let proportional = fonts
@@ -281,56 +318,86 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         egui::Visuals::light()
     };
 
+    let (window_shadow_color, popup_shadow_color) = if dark {
+        (
+            Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(15, 23, 42, 52),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 28),
+        )
+    };
+
     visuals.panel_fill = p.bg;
     visuals.window_fill = p.card;
     visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.window_rounding = Rounding::same(12.0);
-    visuals.menu_rounding = Rounding::same(8.0);
+    visuals.window_rounding = Rounding::same(16.0);
+    visuals.window_shadow = egui::Shadow {
+        offset: egui::vec2(0.0, 18.0),
+        blur: 44.0,
+        spread: -4.0,
+        color: window_shadow_color,
+    };
+    visuals.popup_shadow = egui::Shadow {
+        offset: egui::vec2(0.0, 10.0),
+        blur: 26.0,
+        spread: -4.0,
+        color: popup_shadow_color,
+    };
+    visuals.menu_rounding = Rounding::same(12.0);
     visuals.extreme_bg_color = p.inset;
     visuals.faint_bg_color = p.card_hover;
     visuals.code_bg_color = p.inset;
-    visuals.hyperlink_color = p.accent;
+    visuals.hyperlink_color = p.info;
+    visuals.warn_fg_color = p.warning;
+    visuals.error_fg_color = p.danger;
     visuals.selection.bg_fill = p.selection;
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.text);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent_border);
+    visuals.interact_cursor = Some(CursorIcon::PointingHand);
+    visuals.override_text_color = None;
 
     visuals.widgets.noninteractive.bg_fill = p.card;
     visuals.widgets.noninteractive.weak_bg_fill = p.card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.muted);
-    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    visuals.widgets.noninteractive.rounding = Rounding::same(10.0);
+    visuals.widgets.noninteractive.expansion = 0.0;
 
-    visuals.widgets.inactive.bg_fill = p.card;
-    visuals.widgets.inactive.weak_bg_fill = p.card;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.bg_fill = p.raised;
+    visuals.widgets.inactive.weak_bg_fill = p.card_hover;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = Rounding::same(10.0);
     visuals.widgets.inactive.expansion = 0.0;
 
-    visuals.widgets.hovered.bg_fill = p.card_hover;
-    visuals.widgets.hovered.weak_bg_fill = p.card_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.widgets.hovered.bg_fill = p.border_strong;
+    visuals.widgets.hovered.weak_bg_fill = p.raised;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = Rounding::same(10.0);
     visuals.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = p.accent_soft;
+    visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.weak_bg_fill = p.accent_soft;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.widgets.active.rounding = Rounding::same(10.0);
     visuals.widgets.active.expansion = 0.0;
 
-    visuals.widgets.open.bg_fill = p.card_hover;
-    visuals.widgets.open.weak_bg_fill = p.card_hover;
+    visuals.widgets.open.bg_fill = p.raised;
+    visuals.widgets.open.weak_bg_fill = p.raised;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.open.rounding = Rounding::same(6.0);
+    visuals.widgets.open.rounding = Rounding::same(10.0);
+    visuals.widgets.open.expansion = 0.0;
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.interact_size = egui::vec2(40.0, 30.0);
-    style.spacing.window_margin = Margin::same(16.0);
+    style.spacing.window_margin = Margin::same(18.0);
     style.interaction.selectable_labels = true;
     style.text_styles = [
         (egui::TextStyle::Body, FontId::proportional(14.0)),
@@ -385,44 +452,66 @@ fn action_button(
     kind: ButtonKind,
     enabled: bool,
 ) -> egui::Response {
-    let (fill, hover, fg, stroke, hover_stroke) = match kind {
-        ButtonKind::Primary => (
-            p.accent,
-            p.accent_hover,
-            p.on_accent,
-            p.accent,
-            p.accent_hover,
-        ),
-        ButtonKind::Secondary => (p.card, p.card_hover, p.text, p.border, p.border_strong),
-        ButtonKind::Tonal => (
-            p.accent_soft,
-            p.accent,
-            p.accent,
-            p.accent_soft,
-            p.accent_hover,
-        ),
-        ButtonKind::Danger => (
-            p.danger_solid,
-            p.danger_solid_hover,
-            Color32::WHITE,
-            p.danger_solid,
-            p.danger_solid_hover,
-        ),
-        ButtonKind::Ghost => (
-            Color32::TRANSPARENT,
+    let (fill, hover, fg, hover_fg, stroke, hover_stroke) = if enabled {
+        match kind {
+            ButtonKind::Primary => (
+                p.primary,
+                p.primary_hover,
+                p.on_accent,
+                p.on_accent,
+                p.primary,
+                p.primary_hover,
+            ),
+            ButtonKind::Secondary => (
+                p.card_hover,
+                p.raised,
+                p.text,
+                p.text,
+                p.border_strong,
+                p.accent,
+            ),
+            ButtonKind::Tonal => (
+                p.accent_soft,
+                p.selection,
+                p.accent_bright,
+                p.accent_bright,
+                p.accent_border,
+                p.accent,
+            ),
+            ButtonKind::Danger => (
+                p.danger_solid,
+                p.danger_solid_hover,
+                Color32::WHITE,
+                Color32::WHITE,
+                p.danger_solid,
+                p.danger_solid_hover,
+            ),
+            ButtonKind::Ghost => (
+                Color32::TRANSPARENT,
+                p.card_hover,
+                p.text_soft,
+                p.text,
+                Color32::TRANSPARENT,
+                p.border_strong,
+            ),
+        }
+    } else {
+        (
             p.card_hover,
-            p.text,
-            Color32::TRANSPARENT,
+            p.card_hover,
+            p.faint,
+            p.faint,
             p.border,
-        ),
-    };
-    let hover_fg = match kind {
-        ButtonKind::Tonal => p.on_accent,
-        _ => fg,
+            p.border,
+        )
     };
 
     ui.scope(|ui| {
         let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.noninteractive.weak_bg_fill = fill;
+        widgets.noninteractive.bg_fill = fill;
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, stroke);
+        widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, fg);
         widgets.inactive.weak_bg_fill = fill;
         widgets.inactive.bg_fill = fill;
         widgets.inactive.bg_stroke = Stroke::new(1.0_f32, stroke);
@@ -446,8 +535,8 @@ fn action_button(
         ui.add_enabled(
             enabled,
             egui::Button::new(RichText::new(label).font(semibold(13.0)))
-                .rounding(Rounding::same(6.0))
-                .min_size(egui::vec2(0.0, 32.0)),
+                .rounding(Rounding::same(10.0))
+                .min_size(egui::vec2(0.0, 33.0)),
         )
     })
     .inner
@@ -464,15 +553,22 @@ fn pill(
     let _ = p;
     egui::Frame::none()
         .fill(bg)
-        .rounding(Rounding::same(11.0))
-        .inner_margin(Margin::symmetric(8.0, 3.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(fg, 80)))
+        .rounding(Rounding::same(20.0))
+        .inner_margin(Margin::symmetric(9.0, 3.5))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 5.0;
             ui.horizontal(|ui| {
                 if let Some(icon) = icon {
-                    ui.add(Label::new(RichText::new(icon).font(icon_font(11.0)).color(fg)));
+                    ui.add(
+                        Label::new(RichText::new(icon).font(icon_font(11.0)).color(fg))
+                            .selectable(false),
+                    );
                 }
-                ui.add(Label::new(RichText::new(text).font(semibold(11.0)).color(fg)));
+                ui.add(
+                    Label::new(RichText::new(text).font(semibold(11.0)).color(fg))
+                        .selectable(false),
+                );
             });
         });
 }
@@ -481,12 +577,17 @@ fn banner(ui: &mut Ui, p: &Palette, tone: Tone, text: &str) {
     let (fg, bg, icon) = tone.colors(p);
     egui::Frame::none()
         .fill(bg)
-        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(fg, 80)))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.add(Label::new(RichText::new(icon).font(icon_font(14.0)).color(fg)));
+                ui.add(
+                    Label::new(RichText::new(icon).font(icon_font(14.0)).color(fg))
+                        .selectable(false),
+                );
                 ui.add(Label::new(RichText::new(text).size(12.5).color(fg)).wrap());
             });
         });
@@ -500,8 +601,9 @@ fn card<R>(
     egui::Frame::none()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .rounding(Rounding::same(10.0))
+        .rounding(Rounding::same(12.0))
         .inner_margin(Margin::same(16.0))
+        .shadow(p.card_shadow())
         .show(ui, add_contents)
 }
 
@@ -510,26 +612,191 @@ fn inset_frame<R>(
     p: &Palette,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    let _ = p;
     egui::Frame::none()
         .fill(p.inset)
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(10.0, 7.0))
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(11.0, 8.0))
         .show(ui, add_contents)
+}
+
+fn copper_checkbox(
+    ui: &mut Ui,
+    p: &Palette,
+    checked: &mut bool,
+    enabled: bool,
+    label: &str,
+) -> egui::Response {
+    copper_checkbox_named(ui, p, checked, enabled, label, label)
+}
+
+fn copper_checkbox_named(
+    ui: &mut Ui,
+    p: &Palette,
+    checked: &mut bool,
+    enabled: bool,
+    label: &str,
+    accessible_label: &str,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let box_size = 20.0_f32;
+    let label_color = if enabled { p.text } else { p.faint };
+    let galley = (!label.is_empty()).then(|| {
+        ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(13.5),
+            label_color,
+        )
+    });
+    let width = match &galley {
+        Some(galley) => box_size + 8.0 + galley.size().x,
+        None => 24.0,
+    };
+    let height = ui.spacing().interact_size.y.max(box_size);
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    if enabled && response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            enabled,
+            *checked,
+            accessible_label,
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let box_rect = if galley.is_some() {
+            Rect::from_min_size(
+                Pos2::new(rect.left(), rect.center().y - box_size * 0.5),
+                egui::vec2(box_size, box_size),
+            )
+        } else {
+            Rect::from_center_size(rect.center(), egui::vec2(box_size, box_size))
+        };
+        let rounding = Rounding::same(6.0);
+        let (fill, stroke) = if *checked {
+            if !enabled {
+                (p.border_strong, Stroke::new(1.5_f32, p.border_strong))
+            } else if response.hovered() {
+                (p.accent, Stroke::new(1.5_f32, p.accent_bright))
+            } else {
+                (p.accent, Stroke::new(1.5_f32, p.accent))
+            }
+        } else if !enabled {
+            (p.inset, Stroke::new(1.5_f32, p.border))
+        } else if response.hovered() {
+            (p.raised, Stroke::new(1.5_f32, p.accent))
+        } else {
+            (p.card_hover, Stroke::new(1.5_f32, p.border_strong))
+        };
+        ui.painter().rect_filled(box_rect, rounding, fill);
+        ui.painter().rect_stroke(box_rect, rounding, stroke);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                box_rect.expand(2.0),
+                Rounding::same(8.0),
+                Stroke::new(2.0_f32, p.accent_bright),
+            );
+        }
+        if *checked {
+            let color = if enabled { p.on_accent } else { p.muted };
+            let stroke = Stroke::new(2.0_f32, color);
+            let center = box_rect.center();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(center.x - 4.0, center.y + 0.2),
+                    Pos2::new(center.x - 1.0, center.y + 3.2),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(center.x - 1.0, center.y + 3.2),
+                    Pos2::new(center.x + 4.4, center.y - 3.0),
+                ],
+                stroke,
+            );
+        }
+        if let Some(galley) = galley {
+            let pos = Pos2::new(
+                rect.left() + box_size + 8.0,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(pos, galley, label_color);
+        }
+    }
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 fn icon_tile(ui: &mut Ui, p: &Palette, icon: &str, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let rounding = Rounding::same(size * 0.28);
+    ui.painter().rect_filled(rect, rounding, p.accent_soft);
     ui.painter()
-        .rect_filled(rect, Rounding::same(size * 0.26), p.accent_soft);
+        .rect_stroke(rect, rounding, Stroke::new(1.0_f32, p.accent_border));
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         icon,
         icon_font(size * 0.46),
-        p.accent,
+        p.accent_bright,
     );
     response
+}
+
+/// Warning-toned tile used for the access shield in the sidebar footer, matching
+/// the website preview's elevation card.
+fn warning_icon_tile(ui: &mut Ui, p: &Palette, icon: &str, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let rounding = Rounding::same(size * 0.28);
+    ui.painter().rect_filled(rect, rounding, p.warning_bg);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0_f32, with_alpha(p.warning, 80)),
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        icon_font(size * 0.46),
+        p.warning,
+    );
+    response
+}
+
+fn warning_shield_button(ui: &mut Ui, p: &Palette, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let rounding = Rounding::same(8.4);
+        ui.painter().rect_filled(rect, rounding, p.warning_bg);
+        let stroke = if response.hovered() {
+            Stroke::new(1.0_f32, p.warning)
+        } else {
+            Stroke::new(1.0_f32, with_alpha(p.warning, 80))
+        };
+        ui.painter().rect_stroke(rect, rounding, stroke);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            IC_SHIELD,
+            icon_font(13.8),
+            p.warning,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 fn brand_mark(ui: &mut Ui, logo: &egui::TextureHandle, size: f32) -> egui::Response {
@@ -548,15 +815,18 @@ fn brand_mark(ui: &mut Ui, logo: &egui::TextureHandle, size: f32) -> egui::Respo
 fn nav_toggle_button(ui: &mut Ui, p: &Palette, icon: &str, tooltip: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::click());
     if ui.is_rect_visible(rect) {
+        let rounding = Rounding::same(9.0);
         if response.hovered() {
-            ui.painter().rect_filled(rect, Rounding::same(6.0), p.card_hover);
+            ui.painter().rect_filled(rect, rounding, p.card_hover);
+            ui.painter()
+                .rect_stroke(rect, rounding, Stroke::new(1.0_f32, p.border_strong));
         }
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
             icon,
             icon_font(13.0),
-            if response.hovered() { p.text } else { p.muted },
+            if response.hovered() { p.text } else { p.text_soft },
         );
     }
     response
@@ -614,6 +884,188 @@ fn notice_text(ui: &mut Ui, p: &Palette, notice: &Notice) {
     ui.add(Label::new(RichText::new(&notice.text).size(12.0).color(fg)).wrap());
 }
 
+fn priority_pill(ui: &mut Ui, p: &Palette, priority: eventlog::EventPriority) {
+    use eventlog::EventPriority::{NeedsAttention, Untranslated, UsuallyHarmless, WorthChecking};
+    let (fg, bg, icon) = match priority {
+        NeedsAttention => (p.danger, p.danger_bg, Some(IC_WARN)),
+        WorthChecking => (p.info, p.info_bg, Some(IC_INFO)),
+        UsuallyHarmless => (p.muted, p.inset, None),
+        Untranslated => (p.warning, p.warning_bg, None),
+    };
+    pill(ui, p, icon, priority.label(), fg, bg);
+}
+
+fn event_copy_text(event: &eventlog::LogEvent, explanation: &eventlog::EventExplanation) -> String {
+    let mut text = String::new();
+    text.push_str(&format!("{}\n", explanation.title));
+    text.push_str(&format!("Priority: {}\n", explanation.priority.label()));
+    text.push_str(&format!("What happened: {}\n", explanation.what));
+    text.push_str(&format!("Why it matters: {}\n", explanation.matters));
+    text.push_str(&format!("What to try: {}\n", explanation.next_step));
+    let when = event
+        .time_secs
+        .map(short_timestamp)
+        .unwrap_or_else(|| event.time_utc.clone());
+    text.push_str(&format!(
+        "\nSource: {} · Event ID {} · {} · {} · {}\n",
+        event.provider,
+        event.event_id,
+        event.level_label(),
+        event.log,
+        when
+    ));
+    if !event.data.is_empty() {
+        text.push_str("Details:\n");
+        for (name, value) in &event.data {
+            text.push_str(&format!("  {name}: {value}\n"));
+        }
+    }
+    text
+}
+
+fn reliability_copy_text(
+    record: &eventlog::ReliabilityRecord,
+    explanation: &eventlog::EventExplanation,
+) -> String {
+    format!(
+        "{}\nPriority: {}\nWhat happened: {}\nWhy it matters: {}\nWhat to try: {}\n\nSource: {} · Event ID {} · {}\nWindows record: {}\n",
+        explanation.title,
+        explanation.priority.label(),
+        explanation.what,
+        explanation.matters,
+        explanation.next_step,
+        record.source,
+        record.event_id,
+        record.time_utc,
+        record.message
+    )
+}
+
+fn eventlog_copy_summary(
+    report: &eventlog::EventReport,
+    filter: Option<eventlog::EventPriority>,
+) -> String {
+    let counts = eventlog::priority_counts(&report.events);
+    let mut text = format!(
+        "Ferrite event log summary\n{} need attention, {} worth checking, {} usually harmless, {} not translated yet.\n\n",
+        counts[0], counts[1], counts[2], counts[3]
+    );
+    for event in &report.events {
+        let explanation = event.explanation();
+        if filter.is_some_and(|filter| explanation.priority != filter) {
+            continue;
+        }
+        text.push_str(&event_copy_text(event, &explanation));
+        text.push('\n');
+    }
+    text
+}
+
+fn reliability_copy_summary(report: &eventlog::EventReport) -> String {
+    let mut text = String::from("Ferrite reliability history\n\n");
+    for record in &report.reliability {
+        let explanation = record.explanation();
+        text.push_str(&reliability_copy_text(record, &explanation));
+        text.push('\n');
+    }
+    text
+}
+
+fn restore_copy_text(points: &[restore::RestorePoint]) -> String {
+    let mut text = String::from("Ferrite restore points\n");
+    for point in points {
+        text.push_str(&format!(
+            "#{} · {} · {} · {}\n",
+            point.sequence,
+            point.date_text(),
+            point.type_label(),
+            point.description
+        ));
+    }
+    text
+}
+
+fn stability_chart(ui: &mut Ui, p: &Palette, points: &[eventlog::StabilityPoint]) {
+    let width = ui.available_width().max(320.0);
+    let height = 150.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, Rounding::same(10.0), p.inset);
+    painter.rect_stroke(
+        rect,
+        Rounding::same(10.0),
+        Stroke::new(1.0_f32, p.border),
+    );
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 34.0, rect.top() + 10.0),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 20.0),
+    );
+    if plot.width() <= 1.0 || plot.height() <= 1.0 {
+        return;
+    }
+    for (value, label) in [(10.0_f32, "10"), (5.0, "5"), (0.0, "0")] {
+        let y = plot.bottom() - (value / 10.0) * plot.height();
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0_f32, p.border),
+        );
+        painter.text(
+            Pos2::new(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            label,
+            FontId::proportional(10.0),
+            p.faint,
+        );
+    }
+    let Some(first_point) = points.first() else {
+        return;
+    };
+    let first = first_point.time_secs;
+    let last = points.last().map(|point| point.time_secs).unwrap_or(first);
+    let span = last.saturating_sub(first).max(1) as f32;
+    let coords: Vec<Pos2> = points
+        .iter()
+        .map(|point| {
+            let x = (point.time_secs.saturating_sub(first) as f32 / span) * plot.width();
+            let y = (1.0 - point.index.clamp(0.0, 10.0) / 10.0) * plot.height();
+            Pos2::new(plot.left() + x, plot.top() + y)
+        })
+        .collect();
+    if coords.len() >= 2 {
+        painter.add(egui::Shape::line(
+            coords.clone(),
+            Stroke::new(1.8_f32, p.accent),
+        ));
+    }
+    for (point, position) in points.iter().zip(coords.iter()) {
+        if point.index < 5.0 {
+            painter.circle_filled(*position, 2.4, p.danger);
+        }
+    }
+    if let Some(position) = coords.last() {
+        painter.circle_filled(*position, 3.4, p.accent);
+    }
+    let start_label: String = short_timestamp(first).chars().take(10).collect();
+    let end_label: String = short_timestamp(last).chars().take(10).collect();
+    painter.text(
+        Pos2::new(plot.left(), rect.bottom() - 5.0),
+        Align2::LEFT_BOTTOM,
+        start_label,
+        FontId::proportional(10.0),
+        p.faint,
+    );
+    painter.text(
+        Pos2::new(plot.right(), rect.bottom() - 5.0),
+        Align2::RIGHT_BOTTOM,
+        end_label,
+        FontId::proportional(10.0),
+        p.faint,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Application state
 // ---------------------------------------------------------------------------
@@ -624,6 +1076,8 @@ enum Section {
     Diagnostics,
     Security,
     Bsod,
+    Restore,
+    EventLog,
     Disks,
     Cleaner,
     Files,
@@ -635,27 +1089,14 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 12] = [
-        Section::Overview,
-        Section::Diagnostics,
-        Section::Security,
-        Section::Bsod,
-        Section::Disks,
-        Section::Cleaner,
-        Section::Files,
-        Section::Processes,
-        Section::Uninstaller,
-        Section::Startup,
-        Section::Ram,
-        Section::Network,
-    ];
-
     fn title(self) -> &'static str {
         match self {
             Section::Overview => "System overview",
             Section::Diagnostics => "Repair & diagnostics",
             Section::Security => "Security checks",
             Section::Bsod => "BSOD analyzer",
+            Section::Restore => "System Restore",
+            Section::EventLog => "Event log & reliability",
             Section::Disks => "Disk tools",
             Section::Cleaner => "Cleanup",
             Section::Files => "Files, caches & privacy",
@@ -673,12 +1114,14 @@ impl Section {
             Section::Diagnostics => "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic and watch the output as it comes in.",
             Section::Security => "Check selected Windows security settings. Ferrite only reads them and never changes a thing.",
             Section::Bsod => "Look through Windows bug checks and crash dump files on this PC. Nothing gets uploaded.",
-            Section::Disks => "Check drive health, temperature, and S.M.A.R.T. data on this PC. Nothing gets uploaded.",
+            Section::Restore => "See your restore points, create one before a change, or go back to an earlier point.",
+            Section::EventLog => "Read recent Windows errors and warnings in plain English. See what happened, what matters, and what to try.",
+            Section::Disks => "Check drive health, temperature, and S.M.A.R.T. or NVMe data on this PC. Nothing gets uploaded.",
             Section::Cleaner => "Measure temp files and caches first. Then delete only what you picked.",
             Section::Files => "Find big files and duplicates, clear app caches, and clean browser and app data.",
-            Section::Processes => "See what is running and check executable hashes with VirusTotal.",
+            Section::Processes => "See what is running and check executable hashes with VirusTotal when you ask.",
             Section::Uninstaller => "Look through installed apps and start their official uninstallers.",
-            Section::Startup => "See what starts with Windows and switch entries on or off.",
+            Section::Startup => "See what starts with Windows and switch entries on or off without deleting anything.",
             Section::Ram => "Trim cached RAM when you click, or let the booster do it when free memory runs low.",
             Section::Network => "Check adapters, run a speed test, and change TCP settings.",
         }
@@ -690,13 +1133,15 @@ impl Section {
             Section::Diagnostics => "Diagnostics",
             Section::Security => "Security",
             Section::Bsod => "BSOD analyzer",
+            Section::Restore => "System Restore",
+            Section::EventLog => "Event log",
             Section::Disks => "Disk tools",
             Section::Cleaner => "Cleaner",
             Section::Files => "Files",
             Section::Processes => "Processes",
             Section::Uninstaller => "Uninstaller",
             Section::Startup => "Startup",
-            Section::Ram => "RAM",
+            Section::Ram => "RAM booster",
             Section::Network => "Network",
         }
     }
@@ -707,6 +1152,8 @@ impl Section {
             Section::Diagnostics => IC_DIAGNOSTICS,
             Section::Security => IC_SHIELD,
             Section::Bsod => IC_WARN,
+            Section::Restore => IC_RESTORE,
+            Section::EventLog => IC_EVENTLOG,
             Section::Disks => IC_DISK,
             Section::Cleaner => IC_CLEANER,
             Section::Files => IC_FILES,
@@ -715,6 +1162,57 @@ impl Section {
             Section::Startup => IC_STARTUP,
             Section::Ram => IC_RAM,
             Section::Network => IC_NETWORK,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionGroup {
+    Home,
+    DiagnosticsRepair,
+    DiskCleanup,
+    SecurityMonitoring,
+    PerformanceNetwork,
+}
+
+impl SectionGroup {
+    const ALL: [SectionGroup; 5] = [
+        SectionGroup::Home,
+        SectionGroup::DiagnosticsRepair,
+        SectionGroup::DiskCleanup,
+        SectionGroup::SecurityMonitoring,
+        SectionGroup::PerformanceNetwork,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SectionGroup::Home => "HOME",
+            SectionGroup::DiagnosticsRepair => "DIAGNOSTICS & REPAIR",
+            SectionGroup::DiskCleanup => "DISK & CLEANUP",
+            SectionGroup::SecurityMonitoring => "SECURITY & MONITORING",
+            SectionGroup::PerformanceNetwork => "PERFORMANCE & NETWORK",
+        }
+    }
+
+    fn sections(self) -> &'static [Section] {
+        match self {
+            SectionGroup::Home => &[Section::Overview],
+            SectionGroup::DiagnosticsRepair => &[
+                Section::Diagnostics,
+                Section::Bsod,
+                Section::Restore,
+                Section::EventLog,
+            ],
+            SectionGroup::DiskCleanup => &[
+                Section::Cleaner,
+                Section::Disks,
+                Section::Files,
+                Section::Uninstaller,
+            ],
+            SectionGroup::SecurityMonitoring => &[Section::Security, Section::Processes],
+            SectionGroup::PerformanceNetwork => {
+                &[Section::Startup, Section::Ram, Section::Network]
+            }
         }
     }
 }
@@ -1405,13 +1903,20 @@ enum FilesEvent {
     DuplicatesDone(filestools::DuplicateScan),
     CachesDone(Vec<(AppCache, ScanResult)>),
     DeleteDone(filestools::DeleteOutcome),
+    SingleDeleteDone {
+        path: PathBuf,
+        folder: bool,
+        outcome: filestools::DeleteOutcome,
+    },
     CachesCleaned(Vec<(AppCache, CleanResult)>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum FilesConfirm {
     DeleteDuplicates,
     ClearCaches,
+    DeleteFile { path: PathBuf, size: u64 },
+    DeleteFolder { path: PathBuf, size: u64, files: u64 },
 }
 
 struct CacheRow {
@@ -1429,11 +1934,14 @@ enum UsageView {
 struct FilesState {
     tab: FilesTab,
     folders: Vec<(ScanFolder, bool)>,
+    drives: Vec<PathBuf>,
+    selected_drive: Option<PathBuf>,
     min_size_mb: u64,
     busy: bool,
     rx: Option<Receiver<FilesEvent>>,
     cancel: Option<Arc<AtomicBool>>,
     large: Option<filestools::LargeScan>,
+    large_roots: Vec<PathBuf>,
     usage: Option<filestools::UsageScan>,
     usage_view: UsageView,
     usage_expanded: HashSet<PathBuf>,
@@ -1447,7 +1955,7 @@ struct FilesState {
 }
 
 impl FilesState {
-    fn new() -> Self {
+    fn new(drives: Vec<PathBuf>) -> Self {
         let selected_folders = [ScanFolder::Downloads, ScanFolder::Documents];
         let folders = ScanFolder::ALL
             .into_iter()
@@ -1464,11 +1972,14 @@ impl FilesState {
         Self {
             tab: FilesTab::LargeFiles,
             folders,
+            drives,
+            selected_drive: None,
             min_size_mb: 100,
             busy: false,
             rx: None,
             cancel: None,
             large: None,
+            large_roots: Vec::new(),
             usage: None,
             usage_view: UsageView::TreeMap,
             usage_expanded: HashSet::new(),
@@ -1483,11 +1994,16 @@ impl FilesState {
     }
 
     fn selected_roots(&self) -> Vec<PathBuf> {
-        self.folders
+        let mut roots: Vec<PathBuf> = self
+            .folders
             .iter()
             .filter(|(_, selected)| *selected)
             .filter_map(|(folder, _)| folder.root())
-            .collect()
+            .collect();
+        if let Some(drive) = &self.selected_drive {
+            roots.push(drive.clone());
+        }
+        filestools::normalize_roots(roots)
     }
 }
 
@@ -1712,6 +2228,85 @@ struct BsodState {
     analyze_rx: Option<Receiver<Result<bsod::WindbgAnalysis, String>>>,
     analyze_cancel: Option<Arc<AtomicBool>>,
     analysis: Option<(PathBuf, Result<bsod::WindbgAnalysis, String>)>,
+}
+
+// --- System Restore page state ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreActionKind {
+    Create,
+    Restore,
+    Enable,
+}
+
+#[derive(Clone)]
+struct RestoreConfirm {
+    kind: RestoreActionKind,
+    sequence: Option<u32>,
+    /// Creation text for Create, or a short point summary for Restore.
+    description: String,
+}
+
+struct RestoreState {
+    points: Vec<restore::RestorePoint>,
+    rx: Option<Receiver<Result<Vec<restore::RestorePoint>, String>>>,
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+    description: String,
+    action_running: Option<RestoreActionKind>,
+    action_rx: Option<Receiver<Result<String, String>>>,
+    confirm: Option<RestoreConfirm>,
+    notice: Option<Notice>,
+}
+
+impl RestoreState {
+    fn new() -> Self {
+        Self {
+            points: Vec::new(),
+            rx: None,
+            loading: false,
+            loaded: false,
+            error: None,
+            description: String::new(),
+            action_running: None,
+            action_rx: None,
+            confirm: None,
+            notice: None,
+        }
+    }
+}
+
+// --- Event log and reliability page state ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventLogTab {
+    Events,
+    Reliability,
+}
+
+struct EventLogState {
+    report: Option<eventlog::EventReport>,
+    rx: Option<Receiver<eventlog::EventReport>>,
+    loading: bool,
+    loaded: bool,
+    tab: EventLogTab,
+    filter: Option<eventlog::EventPriority>,
+    notice: Option<Notice>,
+}
+
+impl EventLogState {
+    fn new() -> Self {
+        Self {
+            report: None,
+            rx: None,
+            loading: false,
+            loaded: false,
+            tab: EventLogTab::Events,
+            filter: None,
+            notice: None,
+        }
+    }
 }
 
 // --- Disk tools page state ---
@@ -2087,6 +2682,8 @@ struct FerriteApp {
     apps: UninstallerState,
     startup: StartupState,
     bsod: BsodState,
+    restore: RestoreState,
+    eventlog: EventLogState,
     disks: DiskState,
     security: SecurityState,
     ram: RamState,
@@ -2231,7 +2828,7 @@ impl FerriteApp {
             profile_path,
             active_diag: None,
             cleaner,
-            files: FilesState::new(),
+            files: FilesState::new(filestools::fixed_drive_roots()),
             privacy: PrivacyState::new(),
             startup: StartupState {
                 entries: Vec::new(),
@@ -2257,6 +2854,8 @@ impl FerriteApp {
                 analyze_cancel: None,
                 analysis: None,
             },
+            restore: RestoreState::new(),
+            eventlog: EventLogState::new(),
             disks,
             security: SecurityState::new(),
             ram: RamState {
@@ -2504,6 +3103,9 @@ impl FerriteApp {
             || self.nic.busy
             || self.speedtest.running
             || self.speedtest.location_scanning
+            || self.restore.loading
+            || self.restore.action_rx.is_some()
+            || self.eventlog.loading
     }
 
     // --- Worker starts ---
@@ -2799,9 +3401,10 @@ impl FerriteApp {
         let roots = self.files.selected_roots();
         if roots.is_empty() {
             self.files.notice =
-                Some(Notice::warning("Select at least one folder to scan first."));
+                Some(Notice::warning("Select at least one folder or drive to scan first."));
             return;
         }
+        self.files.large_roots = roots.clone();
         let min_bytes = self.files.min_size_mb.saturating_mul(1024 * 1024);
         let cancel = Arc::new(AtomicBool::new(false));
         self.files.cancel = Some(cancel.clone());
@@ -2828,7 +3431,7 @@ impl FerriteApp {
         let roots = self.files.selected_roots();
         if roots.is_empty() {
             self.files.notice =
-                Some(Notice::warning("Select at least one folder to scan first."));
+                Some(Notice::warning("Select at least one folder or drive to scan first."));
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2902,6 +3505,40 @@ impl FerriteApp {
         thread::spawn(move || {
             let outcome = filestools::delete_files_in_roots(&paths, &roots);
             let _ = tx.send(FilesEvent::DeleteDone(outcome));
+        });
+    }
+
+    fn start_path_delete(&mut self, path: PathBuf, folder: bool) {
+        if self.files.busy {
+            self.files.confirm = None;
+            return;
+        }
+        let roots = self.files.large_roots.clone();
+        if roots.is_empty() {
+            self.files.confirm = None;
+            self.files.notice = Some(Notice::warning(
+                "Scan again before deleting files.",
+            ));
+            return;
+        }
+        self.files.busy = true;
+        self.files.confirm = None;
+        self.files.notice = None;
+        self.files.cancel = None;
+        self.files.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.files.rx = Some(rx);
+        thread::spawn(move || {
+            let outcome = if folder {
+                filestools::delete_folder_in_roots(&path, &roots)
+            } else {
+                filestools::delete_files_in_roots(std::slice::from_ref(&path), &roots)
+            };
+            let _ = tx.send(FilesEvent::SingleDeleteDone {
+                path,
+                folder,
+                outcome,
+            });
         });
     }
 
@@ -3756,10 +4393,20 @@ impl FerriteApp {
             FilesEvent::LargeDone(scan, usage) => {
                 let min_text =
                     format_bytes(self.files.min_size_mb.saturating_mul(1024 * 1024));
+                let skipped_note = if usage.skipped > 0 {
+                    format!(
+                        " {} items were skipped (unreadable or over the scan limit), so totals may be incomplete.",
+                        usage.skipped
+                    )
+                } else {
+                    String::new()
+                };
                 self.files.notice = Some(if scan.cancelled || usage.cancelled {
                     Notice::warning("Folder scan stopped; results are partial.")
                 } else if usage.total_files == 0 {
-                    Notice::info("No files were found in the selected folders.")
+                    Notice::info(format!(
+                        "No files were found in the selected locations.{skipped_note}"
+                    ))
                 } else {
                     let mut text = format!(
                         "Scanned {} files ({} total).",
@@ -3779,6 +4426,7 @@ impl FerriteApp {
                             text.push_str(" The largest 400 are listed.");
                         }
                     }
+                    text.push_str(&skipped_note);
                     Notice::info(text)
                 });
                 self.files.usage_expanded = usage
@@ -3840,6 +4488,100 @@ impl FerriteApp {
                         format_bytes(outcome.freed_bytes),
                         total_note
                     ))
+                });
+            }
+            FilesEvent::SingleDeleteDone {
+                path,
+                folder,
+                outcome,
+            } => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let folder_removed = folder && outcome.skipped == 0 && !path.exists();
+                let mut refreshed = false;
+                if outcome.deleted > 0 || folder_removed {
+                    self.record_savings(outcome.freed_bytes);
+                    if folder {
+                        if outcome.skipped == 0 {
+                            if let Some(usage) = self.files.usage.as_mut() {
+                                filestools::usage_remove_node(usage, &path);
+                            }
+                            if let Some(scan) = self.files.large.as_mut() {
+                                scan.files.retain(|file| !file.path.starts_with(&path));
+                            }
+                            refreshed = true;
+                        }
+                    } else {
+                        let size = self
+                            .files
+                            .large
+                            .as_ref()
+                            .and_then(|scan| scan.files.iter().find(|file| file.path == path))
+                            .map(|file| file.size)
+                            .unwrap_or(outcome.freed_bytes);
+                        if let Some(usage) = self.files.usage.as_mut() {
+                            filestools::usage_remove_file(usage, &path, size);
+                        }
+                        if let Some(scan) = self.files.large.as_mut() {
+                            scan.files.retain(|file| file.path != path);
+                        }
+                        if outcome.skipped == 0 {
+                            refreshed = true;
+                        }
+                    }
+                }
+                if folder && outcome.skipped > 0 && outcome.deleted > 0 {
+                    self.files.usage = None;
+                    self.files.large = None;
+                }
+                if refreshed
+                    && self
+                        .files
+                        .usage_selected
+                        .as_deref()
+                        .is_some_and(|selected| selected.starts_with(&path))
+                {
+                    self.files.usage_selected = None;
+                }
+                let action = if folder {
+                    if outcome.deleted == 0 {
+                        format!("Deleted empty folder {name}")
+                    } else {
+                        format!("Deleted {} files from {name}", outcome.deleted)
+                    }
+                } else {
+                    format!("Deleted {name}")
+                };
+                let refresh_note = if refreshed {
+                    " The folder map and list were updated."
+                } else if folder && outcome.deleted > 0 {
+                    " Scan again to refresh the results."
+                } else {
+                    ""
+                };
+                let freed = format_bytes(outcome.freed_bytes);
+                let result_text = if outcome.freed_bytes > 0 {
+                    format!("{action} and freed {freed}.")
+                } else {
+                    format!("{action}.")
+                };
+                let total_note = self.savings_total_note();
+                self.files.notice = Some(if outcome.deleted == 0 && !folder_removed {
+                    Notice::warning(format!(
+                        "Could not delete {name}. {} items were skipped.{}",
+                        outcome.skipped,
+                        error_suffix(&outcome.errors)
+                    ))
+                } else if outcome.skipped > 0 || !outcome.errors.is_empty() {
+                    Notice::warning(format!(
+                        "{result_text} {} items were skipped. {total_note}{refresh_note}{}",
+                        outcome.skipped,
+                        error_suffix(&outcome.errors)
+                    ))
+                } else {
+                    Notice::success(format!("{result_text} {total_note}{refresh_note}"))
                 });
             }
             FilesEvent::CachesCleaned(results) => {
@@ -4121,6 +4863,154 @@ impl FerriteApp {
                         ));
                     }
                 }
+            }
+        }
+    }
+
+    fn start_restore_load(&mut self) {
+        if self.restore.loading {
+            return;
+        }
+        self.restore.loading = true;
+        self.restore.error = None;
+        self.restore.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.restore.rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(restore::list_restore_points());
+        });
+    }
+
+    fn start_restore_action(
+        &mut self,
+        kind: RestoreActionKind,
+        sequence: Option<u32>,
+        description: String,
+    ) {
+        if self.restore.action_running.is_some() {
+            return;
+        }
+        self.restore.confirm = None;
+        self.restore.notice = None;
+        self.restore.action_running = Some(kind);
+        self.restore.action_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.restore.action_rx = Some(rx);
+        thread::spawn(move || {
+            let result = match kind {
+                RestoreActionKind::Create => match restore::create_restore_point(&description) {
+                    Ok(sequence) => Ok(format!(
+                        "Restore point #{sequence} created. It is in the list below."
+                    )),
+                    Err(message) => Err(message),
+                },
+                RestoreActionKind::Restore => {
+                    match restore::restore_to_point(sequence.unwrap_or(0)) {
+                        Ok(()) => Ok("Windows accepted the restore request. Save your work now. Your PC will restart to finish the restore. If nothing happens within a few minutes, restart Ferrite before you try again.".to_string()),
+                        Err(message) => Err(message),
+                    }
+                }
+                RestoreActionKind::Enable => match restore::enable_system_protection() {
+                    Ok(()) => Ok("System Protection is now on for the system drive.".to_string()),
+                    Err(message) => Err(message),
+                },
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_restore(&mut self) {
+        if self.restore.rx.is_some() {
+            let received = self.restore.rx.as_ref().map(|rx| rx.try_recv());
+            match received {
+                Some(Ok(result)) => {
+                    self.restore.rx = None;
+                    self.restore.loading = false;
+                    match result {
+                        Ok(points) => {
+                            self.restore.points = points;
+                            self.restore.error = None;
+                        }
+                        Err(message) => {
+                            self.restore.error = Some(message);
+                        }
+                    }
+                }
+                Some(Err(TryRecvError::Empty)) => {}
+                Some(Err(TryRecvError::Disconnected)) | None => {
+                    self.restore.rx = None;
+                    self.restore.loading = false;
+                    self.restore.error = Some(
+                        "The System Restore worker stopped unexpectedly. Press Refresh to try again."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if self.restore.action_rx.is_some() {
+            let received = self.restore.action_rx.as_ref().map(|rx| rx.try_recv());
+            match received {
+                Some(Ok(result)) => {
+                    self.restore.action_rx = None;
+                    let kind = self.restore.action_running.take();
+                    match result {
+                        Ok(message) => {
+                            self.restore.notice = Some(Notice::success(message));
+                            if kind != Some(RestoreActionKind::Restore) {
+                                self.start_restore_load();
+                            }
+                        }
+                        Err(message) => {
+                            self.restore.notice = Some(Notice::error(message));
+                        }
+                    }
+                }
+                Some(Err(TryRecvError::Empty)) => {}
+                Some(Err(TryRecvError::Disconnected)) | None => {
+                    self.restore.action_rx = None;
+                    self.restore.action_running = None;
+                    self.restore.notice = Some(Notice::error(
+                        "The System Restore worker stopped unexpectedly. Try again, or check System Protection in Windows."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn start_eventlog_load(&mut self) {
+        if self.eventlog.loading {
+            return;
+        }
+        self.eventlog.loading = true;
+        self.eventlog.notice = None;
+        self.eventlog.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.eventlog.rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(eventlog::load_report());
+        });
+    }
+
+    fn poll_eventlog(&mut self) {
+        if self.eventlog.rx.is_none() {
+            return;
+        }
+        let received = self.eventlog.rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(report)) => {
+                self.eventlog.rx = None;
+                self.eventlog.loading = false;
+                self.eventlog.report = Some(report);
+            }
+            Some(Err(TryRecvError::Empty)) => {}
+            Some(Err(TryRecvError::Disconnected)) | None => {
+                self.eventlog.rx = None;
+                self.eventlog.loading = false;
+                self.eventlog.notice = Some(Notice::error(
+                    "The event log worker stopped unexpectedly. Press Refresh to try again."
+                        .to_string(),
+                ));
             }
         }
     }
@@ -4458,10 +5348,13 @@ impl FerriteApp {
             .resizable(false)
             .exact_width(if collapsed { 64.0 } else { 220.0 })
             .frame(
-                egui::Frame::none().fill(p.sidebar).inner_margin(Margin::symmetric(
-                    if collapsed { 8.0 } else { 12.0 },
-                    16.0,
-                )),
+                egui::Frame::none()
+                    .fill(p.sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(
+                        if collapsed { 8.0 } else { 12.0 },
+                        16.0,
+                    )),
             )
             .show(ctx, |ui| {
                 if collapsed {
@@ -4489,7 +5382,7 @@ impl FerriteApp {
                                 ui.add(Label::new(
                                     RichText::new("Swiss Army knife")
                                         .size(11.0)
-                                        .color(p.faint),
+                                        .color(p.muted),
                                 ));
                             },
                         );
@@ -4500,42 +5393,93 @@ impl FerriteApp {
                             }
                         });
                     });
-                    ui.add_space(22.0);
-                    ui.add(Label::new(
-                        RichText::new("TOOLS")
-                            .font(semibold(10.5))
-                            .color(p.faint),
-                    ));
-                    ui.add_space(4.0);
+                    ui.add_space(14.0);
                 }
 
                 let nav_spacing = ui.spacing().item_spacing.y;
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for section in Section::ALL {
-                    if nav_item(
-                        ui,
-                        p,
-                        self.section == section,
-                        section.icon(),
-                        section.nav_label(),
-                        collapsed,
-                    )
-                    .clicked()
-                    {
-                        select = Some(section);
-                    }
+                let footer_reserve = if collapsed {
+                    44.0
+                } else if self.is_admin {
+                    86.0
+                } else {
+                    130.0
+                };
+                let nav_max_height = (ui.available_height() - footer_reserve).max(120.0);
+                let nav_short = nav_max_height < 570.0;
+                let saved_scroll_style = ui.spacing().scroll;
+                if nav_short {
+                    ui.spacing_mut().scroll.dormant_handle_opacity = 0.45;
+                    ui.spacing_mut().scroll.foreground_color = true;
                 }
+                ScrollArea::vertical()
+                    .id_salt("sidebar_nav_scroll")
+                    .max_height(nav_max_height)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(if nav_short {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    })
+                    .show(ui, |ui| {
+                        let mut first_group = true;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for group in SectionGroup::ALL {
+                            if collapsed {
+                                if !first_group {
+                                    ui.add_space(4.0);
+                                    let (divider, _) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    let line = Rect::from_min_max(
+                                        Pos2::new(divider.left() + 10.0, divider.top()),
+                                        Pos2::new(divider.right() - 10.0, divider.bottom()),
+                                    );
+                                    ui.painter().rect_filled(line, 0.0, p.border);
+                                    ui.add_space(4.0);
+                                }
+                            } else {
+                                if !first_group {
+                                    ui.add_space(9.0);
+                                }
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(group.label())
+                                            .font(semibold(10.0))
+                                            .color(p.faint),
+                                    )
+                                    .selectable(false),
+                                );
+                                ui.add_space(3.0);
+                            }
+                            for section in group.sections() {
+                                if nav_item(
+                                    ui,
+                                    p,
+                                    self.section == *section,
+                                    section.icon(),
+                                    section.nav_label(),
+                                    collapsed,
+                                )
+                                .clicked()
+                                {
+                                    select = Some(*section);
+                                }
+                            }
+                            first_group = false;
+                        }
+                    });
+                ui.spacing_mut().scroll = saved_scroll_style;
                 ui.spacing_mut().item_spacing.y = nav_spacing;
 
                 if collapsed {
                     ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                         if self.is_admin {
-                            icon_tile(ui, p, IC_SHIELD, 30.0)
+                            warning_icon_tile(ui, p, IC_SHIELD, 30.0)
                                 .on_hover_text("Administrator · Elevated session");
-                        } else if nav_toggle_button(
+                        } else if warning_shield_button(
                             ui,
                             p,
-                            IC_SHIELD,
                             "Standard user · Click to run as administrator",
                         )
                         .clicked()
@@ -4554,47 +5498,49 @@ impl FerriteApp {
                         egui::Frame::none()
                             .fill(p.card)
                             .stroke(Stroke::new(1.0_f32, p.border))
-                            .rounding(Rounding::same(8.0))
+                            .rounding(Rounding::same(12.0))
                             .inner_margin(Margin::same(10.0))
                             .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    icon_tile(ui, p, IC_SHIELD, 28.0);
-                                    ui.vertical(|ui| {
-                                        ui.add(Label::new(
-                                            RichText::new(if self.is_admin {
-                                                "Administrator"
-                                            } else {
-                                                "Standard user"
-                                            })
-                                            .font(semibold(12.5))
-                                            .color(p.text),
-                                        ));
-                                        ui.add(Label::new(
-                                            RichText::new(if self.is_admin {
-                                                "Elevated session"
-                                            } else {
-                                                "Limited access"
-                                            })
-                                            .size(11.0)
-                                            .color(p.muted),
-                                        ));
+                                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        warning_icon_tile(ui, p, IC_SHIELD, 28.0);
+                                        ui.vertical(|ui| {
+                                            ui.add(Label::new(
+                                                RichText::new(if self.is_admin {
+                                                    "Administrator"
+                                                } else {
+                                                    "Standard user"
+                                                })
+                                                .font(semibold(12.5))
+                                                .color(p.text),
+                                            ));
+                                            ui.add(Label::new(
+                                                RichText::new(if self.is_admin {
+                                                    "Elevated session"
+                                                } else {
+                                                    "Limited access"
+                                                })
+                                                .size(11.0)
+                                                .color(p.muted),
+                                            ));
+                                        });
                                     });
-                                });
-                                if !self.is_admin {
-                                    ui.add_space(6.0);
-                                    if action_button(
-                                        ui,
-                                        p,
-                                        "Run as administrator",
-                                        ButtonKind::Secondary,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        elevate = true;
+                                    if !self.is_admin {
+                                        ui.add_space(6.0);
+                                        if action_button(
+                                            ui,
+                                            p,
+                                            "Run as administrator",
+                                            ButtonKind::Secondary,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            elevate = true;
+                                        }
                                     }
-                                }
+                                });
                             });
                     });
                 }
@@ -4624,61 +5570,70 @@ impl FerriteApp {
         let section = self.section;
         let mut elevate = false;
 
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 330.0).max(240.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(left_width);
-                ui.add(Label::new(
-                    RichText::new(section.title())
-                        .font(semibold(23.0))
-                        .color(p.text),
-                ));
-                ui.add(
-                    Label::new(
-                        RichText::new(section.subtitle())
-                            .size(12.5)
-                            .color(p.muted),
-                    )
-                    .wrap(),
-                );
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(16.0))
+            .inner_margin(Margin::symmetric(16.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let left_width = (ui.available_width() - 330.0).max(240.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(left_width);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.add(Label::new(
+                            RichText::new(section.title())
+                                .font(semibold(23.0))
+                                .color(p.text),
+                        ));
+                        ui.add(
+                            Label::new(
+                                RichText::new(section.subtitle())
+                                    .size(12.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pill(
+                            ui,
+                            p,
+                            Some(IC_SHIELD),
+                            if self.is_admin {
+                                "Administrator"
+                            } else {
+                                "Standard user"
+                            },
+                            if self.is_admin { p.success } else { p.warning },
+                            if self.is_admin {
+                                p.success_bg
+                            } else {
+                                p.warning_bg
+                            },
+                        );
+                        if !self.is_admin
+                            && action_button(
+                                ui,
+                                p,
+                                "Run as administrator",
+                                ButtonKind::Secondary,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            elevate = true;
+                        }
+                    });
+                });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                pill(
-                    ui,
-                    p,
-                    Some(IC_SHIELD),
-                    if self.is_admin {
-                        "Administrator"
-                    } else {
-                        "Standard user"
-                    },
-                    if self.is_admin { p.success } else { p.muted },
-                    if self.is_admin {
-                        p.success_bg
-                    } else {
-                        p.inset
-                    },
-                );
-                if !self.is_admin
-                    && action_button(
-                        ui,
-                        p,
-                        "Run as administrator",
-                        ButtonKind::Secondary,
-                        true,
-                    )
-                    .clicked()
-                {
-                    elevate = true;
-                }
-            });
-        });
 
         if let Some((notice, _)) = &self.global_notice {
             ui.add_space(8.0);
             banner(ui, p, notice.tone, &notice.text);
         }
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         if elevate {
             self.request_elevation_ui(None, ctx);
@@ -4689,7 +5644,7 @@ impl FerriteApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(p.bg)
+                    .fill(p.inset)
                     .inner_margin(Margin::symmetric(24.0, 16.0)),
             )
             .show(ctx, |ui| {
@@ -4699,6 +5654,8 @@ impl FerriteApp {
                     Section::Diagnostics => self.page_diagnostics(ui, ctx, p),
                     Section::Security => self.page_security(ui, p),
                     Section::Bsod => self.page_bsod(ui, ctx, p),
+                    Section::Restore => self.page_restore(ui, p),
+                    Section::EventLog => self.page_eventlog(ui, p),
                     Section::Disks => self.page_disks(ui, p),
                     Section::Cleaner => self.page_cleaner(ui, ctx, p),
                     Section::Files => self.page_files(ui, p),
@@ -4740,15 +5697,17 @@ impl FerriteApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::none()
-                    .fill(p.hero_bg)
-                    .stroke(Stroke::new(1.0_f32, p.hero_border))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::same(22.0))
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(Margin::same(24.0))
+                    .shadow(p.card_shadow())
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.add(
                             Label::new(
                                 RichText::new(APP_TAGLINE)
-                                    .font(semibold(23.0))
+                                    .font(semibold(24.0))
                                     .color(p.text),
                             )
                             .wrap(),
@@ -4758,7 +5717,7 @@ impl FerriteApp {
                             Label::new(
                                 RichText::new("Fix Windows, clear junk, check what is running, and keep an eye on your drives without bouncing between a dozen tools.")
                                     .size(13.5)
-                                    .color(p.muted),
+                                    .color(p.text_soft),
                             )
                             .wrap(),
                         );
@@ -4812,8 +5771,8 @@ impl FerriteApp {
                             ));
                             ui.add(Label::new(
                                 RichText::new(format_bytes(savings_total.bytes_freed))
-                                    .font(semibold(20.0))
-                                    .color(p.text),
+                                    .font(semibold(22.0))
+                                    .color(p.accent_bright),
                             ));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4873,6 +5832,20 @@ impl FerriteApp {
                         "Application uninstaller",
                         "Browse installed apps from every registry view and start the app's own uninstaller.",
                         "Open uninstaller",
+                    ),
+                    (
+                        Section::Restore,
+                        IC_RESTORE,
+                        "System Restore",
+                        "See Windows restore points, create one before a driver or app change, or go back to an earlier point.",
+                        "Open System Restore",
+                    ),
+                    (
+                        Section::EventLog,
+                        IC_EVENTLOG,
+                        "Event log & reliability",
+                        "Read recent errors and warnings in plain English. See what matters, what is routine, and what to try next.",
+                        "Open event log",
                     ),
                 ];
 
@@ -5679,7 +6652,7 @@ impl FerriteApp {
                 export_clicked = true;
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.processes.search)
                     .hint_text("Search name, PID, path, or hash")
@@ -5749,17 +6722,15 @@ impl FerriteApp {
             {
                 export_clicked = true;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.processes.loading
-                    || self.processes.hashing
-                    || self.processes.vt_rx.is_some()
-                {
-                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-                }
-                ui.add(Label::new(
-                    RichText::new(&status_text).size(12.0).color(p.muted),
-                ));
-            });
+            if self.processes.loading
+                || self.processes.hashing
+                || self.processes.vt_rx.is_some()
+            {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+            }
+            ui.add(Label::new(
+                RichText::new(&status_text).size(12.0).color(p.muted),
+            ));
         });
 
         if view_changed {
@@ -5838,8 +6809,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(14.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(14.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 self.process_detail_panel(ui, p, &mut detail_actions, &groups);
@@ -5850,8 +6822,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(12.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(12.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 let (clicked, action) = self.process_table_ui(ui, p, &groups);
@@ -5960,8 +6933,9 @@ impl FerriteApp {
         egui::Frame::none()
             .fill(p.card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
+            .rounding(Rounding::same(12.0))
             .inner_margin(Margin::same(14.0))
+            .shadow(p.card_shadow())
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -6144,13 +7118,13 @@ impl FerriteApp {
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(88.0).at_least(68.0).clip(true))
+            .column(Column::initial(70.0).at_least(54.0).clip(true))
+            .column(Column::initial(38.0).at_least(34.0).clip(true))
             .column(Column::initial(42.0).at_least(36.0).clip(true))
-            .column(Column::initial(44.0).at_least(38.0).clip(true))
-            .column(Column::initial(52.0).at_least(46.0).clip(true))
-            .column(Column::initial(56.0).at_least(48.0).clip(true))
-            .column(Column::initial(82.0).at_least(72.0).clip(true))
-            .column(Column::remainder().at_least(64.0).clip(true))
+            .column(Column::initial(46.0).at_least(40.0).clip(true))
+            .column(Column::initial(54.0).at_least(48.0).clip(true))
+            .column(Column::initial(74.0).at_least(66.0).clip(true))
+            .column(Column::remainder().at_least(68.0).clip(true))
             .auto_shrink([false, false])
             .max_scroll_height(body_height)
             .header(28.0, |mut header| {
@@ -6762,8 +7736,11 @@ impl FerriteApp {
                     .hint_text("Search name, publisher, version, or location")
                     .desired_width(310.0),
             );
-            ui.checkbox(
+            copper_checkbox(
+                ui,
+                p,
                 &mut self.apps.show_hidden,
+                true,
                 "Show updates & system components",
             );
             if action_button(ui, p, "Refresh", ButtonKind::Secondary, true).clicked() {
@@ -6833,8 +7810,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(14.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(14.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 app_detail_panel(ui, p, selected_app.as_ref(), &mut uninstall_clicked);
@@ -6845,8 +7823,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(12.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(12.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 if self.apps.apps.is_empty() {
@@ -6916,6 +7895,7 @@ impl FerriteApp {
         let mut clear_clicked = false;
         let mut cancel_clicked = false;
         let mut open_file: Option<PathBuf> = None;
+        let mut pending_confirm: Option<FilesConfirm> = None;
         let mut privacy_scan_clicked = false;
         let mut privacy_clear_clicked = false;
         let mut privacy_cancel_clicked = false;
@@ -6944,7 +7924,7 @@ impl FerriteApp {
         let privacy_scanning = self.privacy.scanning;
         page_context_menu(ui, "files_page", |ui| match active_tab {
             FilesTab::LargeFiles => {
-                if menu_item(ui, "Scan folders", !files_busy).clicked() {
+                if menu_item(ui, "Scan locations", !files_busy).clicked() {
                     scan_clicked = true;
                 }
                 if menu_item(ui, "Cancel scan", files_busy).clicked() {
@@ -7028,12 +8008,59 @@ impl FerriteApp {
         card(ui, p, |ui| {
             ui.set_min_width(ui.available_width());
             if matches!(self.files.tab, FilesTab::LargeFiles | FilesTab::Duplicates) {
-                detail_caption(ui, p, "SCAN FOLDERS");
+                detail_caption(ui, p, "SCAN LOCATIONS");
                 ui.horizontal_wrapped(|ui| {
                     for (folder, selected) in &mut self.files.folders {
-                        ui.checkbox(selected, folder.name());
+                        copper_checkbox(ui, p, selected, true, folder.name());
                     }
                 });
+                ui.add_space(6.0);
+                let drives = self.files.drives.clone();
+                let drive_enabled = !self.files.busy && !drives.is_empty();
+                let selected_text = self
+                    .files
+                    .selected_drive
+                    .as_ref()
+                    .map(|drive| filestools::drive_label(drive))
+                    .unwrap_or_else(|| {
+                        if drives.is_empty() {
+                            "No fixed drives".to_string()
+                        } else {
+                            "None".to_string()
+                        }
+                    });
+                let mut chosen_drive = self.files.selected_drive.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        RichText::new("Whole drive").size(12.5).color(p.muted),
+                    ));
+                    ui.add_enabled_ui(drive_enabled, |ui| {
+                        egui::ComboBox::from_id_salt("files_scan_drive")
+                            .selected_text(selected_text)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut chosen_drive, None, "None");
+                                for drive in &drives {
+                                    ui.selectable_value(
+                                        &mut chosen_drive,
+                                        Some(drive.clone()),
+                                        filestools::drive_label(drive),
+                                    );
+                                }
+                            });
+                    });
+                });
+                if chosen_drive != self.files.selected_drive {
+                    self.files.selected_drive = chosen_drive;
+                }
+                ui.add(
+                    Label::new(
+                        RichText::new("Pick at most one whole drive. Whole-drive scans can take a while and turn off Delete folder.")
+                            .size(11.5)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
                 ui.add_space(6.0);
             }
             match self.files.tab {
@@ -7056,7 +8083,7 @@ impl FerriteApp {
                         if action_button(
                             ui,
                             p,
-                            "Scan folders",
+                            "Scan locations",
                             ButtonKind::Primary,
                             !self.files.busy,
                         )
@@ -7073,7 +8100,7 @@ impl FerriteApp {
                     });
                     ui.add(
                         Label::new(
-                            RichText::new("The folder map shows each folder's share of the scanned space and lets you click blocks or rows to select folders. The minimum size applies only to the Large files list. Nothing is changed.")
+                            RichText::new("The folder map shows each folder's share of the scanned space and lets you click blocks or rows to select folders. The minimum size applies only to the Large files list. Right-click a folder, block, or large file to open, copy, or delete it. Scans only read metadata.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -7166,36 +8193,33 @@ impl FerriteApp {
                 FilesTab::Privacy => {
                     detail_caption(ui, p, "DATA TO CLEAR");
                     ui.horizontal_wrapped(|ui| {
-                        let cache_changed = ui
-                            .add_enabled(
-                                !privacy_busy,
-                                egui::Checkbox::new(
-                                    &mut self.privacy.cache,
-                                    PrivacyCategory::Cache.name(),
-                                ),
-                            )
-                            .on_hover_text(PrivacyCategory::Cache.note())
-                            .changed();
-                        let cookies_changed = ui
-                            .add_enabled(
-                                !privacy_busy,
-                                egui::Checkbox::new(
-                                    &mut self.privacy.cookies,
-                                    PrivacyCategory::Cookies.name(),
-                                ),
-                            )
-                            .on_hover_text(PrivacyCategory::Cookies.note())
-                            .changed();
-                        let history_changed = ui
-                            .add_enabled(
-                                !privacy_busy,
-                                egui::Checkbox::new(
-                                    &mut self.privacy.history,
-                                    PrivacyCategory::History.name(),
-                                ),
-                            )
-                            .on_hover_text(PrivacyCategory::History.note())
-                            .changed();
+                        let cache_changed = copper_checkbox(
+                            ui,
+                            p,
+                            &mut self.privacy.cache,
+                            !privacy_busy,
+                            PrivacyCategory::Cache.name(),
+                        )
+                        .on_hover_text(PrivacyCategory::Cache.note())
+                        .changed();
+                        let cookies_changed = copper_checkbox(
+                            ui,
+                            p,
+                            &mut self.privacy.cookies,
+                            !privacy_busy,
+                            PrivacyCategory::Cookies.name(),
+                        )
+                        .on_hover_text(PrivacyCategory::Cookies.note())
+                        .changed();
+                        let history_changed = copper_checkbox(
+                            ui,
+                            p,
+                            &mut self.privacy.history,
+                            !privacy_busy,
+                            PrivacyCategory::History.name(),
+                        )
+                        .on_hover_text(PrivacyCategory::History.note())
+                        .changed();
                         if cache_changed || cookies_changed || history_changed {
                             privacy_categories_changed = true;
                         }
@@ -7305,6 +8329,7 @@ impl FerriteApp {
         let mut usage_view = self.files.usage_view;
         let mut usage_expanded = self.files.usage_expanded.clone();
         let mut usage_selected = self.files.usage_selected.clone();
+        let large_roots = self.files.large_roots.clone();
 
         ScrollArea::vertical()
             .id_salt("files_results")
@@ -7314,14 +8339,14 @@ impl FerriteApp {
                     FilesTab::LargeFiles => {
                         let Some(usage) = self.files.usage.as_ref() else {
                             if self.files.busy {
-                                spinner_message(ui, p, "Scanning folders…");
+                                spinner_message(ui, p, "Scanning locations…");
                             } else {
-                                centered_message(ui, p, IC_FILES, "No folder scan yet", "Choose folders and select Scan folders to see folder sizes and the folder map.");
+                                centered_message(ui, p, IC_FILES, "No scan yet", "Tick folders or pick a whole drive, then select Scan locations to see folder sizes and the folder map.");
                             }
                             return;
                         };
                         if usage.roots.is_empty() {
-                            centered_message(ui, p, IC_FILES, "No folders to show", "The selected folders could not be read. Check the folder selection and try again.");
+                            centered_message(ui, p, IC_FILES, "No locations to show", "The selected locations could not be read. Check the selection and try again.");
                             return;
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -7408,6 +8433,8 @@ impl FerriteApp {
                                 });
                                 ui.separator();
                                 let mut toggle_path: Option<PathBuf> = None;
+                                let mut tree_open: Option<PathBuf> = None;
+                                let mut tree_delete: Option<FilesConfirm> = None;
                                 for (depth, node, parent_size) in &rows {
                                     let is_selected =
                                         selected_path.as_deref() == Some(node.path.as_path());
@@ -7531,13 +8558,55 @@ impl FerriteApp {
                                     if row_response.secondary_clicked() {
                                         usage_selected = Some(node.path.clone());
                                     }
+                                    let mut row_open = false;
+                                    let mut row_delete = false;
                                     let _ = row_response.context_menu(|ui| {
+                                        if menu_item(ui, "Show in File Explorer", true).clicked() {
+                                            row_open = true;
+                                        }
                                         if menu_item(ui, "Copy folder path", true).clicked() {
                                             ui.ctx().copy_text(
                                                 node.path.to_string_lossy().into_owned(),
                                             );
                                         }
+                                        ui.separator();
+                                        let can_delete = !files_busy
+                                            && filestools::folder_can_delete(
+                                                &node.path,
+                                                &large_roots,
+                                            );
+                                        let delete = menu_item(ui, "Delete folder…", can_delete);
+                                        let delete = if files_busy {
+                                            delete.on_disabled_hover_text(
+                                                "Wait for the current scan or delete to finish.",
+                                            )
+                                        } else if !can_delete {
+                                            delete.on_disabled_hover_text(
+                                                "Scan locations, folders that contain another scan location, and folders during a whole-drive scan cannot be deleted.",
+                                            )
+                                        } else {
+                                            delete
+                                        };
+                                        if delete.clicked() {
+                                            row_delete = true;
+                                        }
                                     });
+                                    if row_open {
+                                        tree_open = Some(node.path.clone());
+                                    }
+                                    if row_delete {
+                                        tree_delete = Some(FilesConfirm::DeleteFolder {
+                                            path: node.path.clone(),
+                                            size: node.size,
+                                            files: node.files,
+                                        });
+                                    }
+                                }
+                                if let Some(path) = tree_open {
+                                    open_file = Some(path);
+                                }
+                                if let Some(kind) = tree_delete {
+                                    pending_confirm = Some(kind);
                                 }
                                 if let Some(path) = toggle_path {
                                     if !usage_expanded.remove(&path) {
@@ -7597,21 +8666,39 @@ impl FerriteApp {
                                 });
                                 ui.add(
                                     Label::new(
-                                        RichText::new("Block size is the share of the selected folder. Click a block to select that folder; use the tree or Up one folder to move around.")
+                                        RichText::new("Block size is the share of the selected folder. Click a block to select that folder; right-click a folder block or tree row to open, copy, or delete it. Use the tree or Up one folder to move around.")
                                             .size(11.0)
                                             .color(p.faint),
                                     )
                                     .wrap(),
                                 );
                                 ui.add_space(4.0);
-                                if let Some(path) = usage_treemap(
+                                let treemap = usage_treemap(
                                     ui,
                                     p,
                                     selected_node,
                                     selected_path.as_deref(),
-                                ) {
+                                    files_busy,
+                                    &large_roots,
+                                );
+                                if let Some(path) = treemap.clicked {
                                     usage_expand_to(&usage.roots, &path, &mut usage_expanded);
                                     usage_selected = Some(path);
+                                }
+                                if let Some(path) = treemap.secondary {
+                                    usage_selected = Some(path);
+                                }
+                                if let Some(path) = treemap.open {
+                                    open_file = Some(path);
+                                }
+                                if let Some(path) = treemap.delete {
+                                    if let Some(target) = usage_find(&usage.roots, &path) {
+                                        pending_confirm = Some(FilesConfirm::DeleteFolder {
+                                            path,
+                                            size: target.size,
+                                            files: target.files,
+                                        });
+                                    }
                                 }
                             }
                             UsageView::LargeList => {
@@ -7634,25 +8721,55 @@ impl FerriteApp {
                                         .parent()
                                         .map(|parent| parent.to_string_lossy().into_owned())
                                         .unwrap_or_default();
+                                    let mut row_open = false;
+                                    let mut row_delete = false;
                                     ui.horizontal(|ui| {
-                                        ui.allocate_ui_with_layout(
+                                        let name_area = ui.allocate_ui_with_layout(
                                             egui::vec2((row_width - 210.0).max(120.0), 24.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
                                                 ui.add(
                                                     Label::new(
-                                                        RichText::new(name)
+                                                        RichText::new(&name)
                                                             .size(12.5)
                                                             .color(p.text),
                                                     )
                                                     .truncate()
                                                     .selectable(false),
-                                                )
-                                                .on_hover_text(
-                                                    file.path.to_string_lossy().into_owned(),
                                                 );
                                             },
                                         );
+                                        let row_response = ui
+                                            .interact(
+                                                name_area.response.rect,
+                                                ui.id().with(("large_file_row", &file.path)),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_text(
+                                                file.path.to_string_lossy().into_owned(),
+                                            );
+                                        let _ = row_response.context_menu(|ui| {
+                                            if menu_item(ui, "Show in File Explorer", true).clicked() {
+                                                row_open = true;
+                                            }
+                                            if menu_item(ui, "Copy file path", true).clicked() {
+                                                ui.ctx().copy_text(
+                                                    file.path.to_string_lossy().into_owned(),
+                                                );
+                                            }
+                                            ui.separator();
+                                            let delete = menu_item(ui, "Delete file…", !files_busy);
+                                            let delete = if files_busy {
+                                                delete.on_disabled_hover_text(
+                                                    "Wait for the current scan or delete to finish.",
+                                                )
+                                            } else {
+                                                delete
+                                            };
+                                            if delete.clicked() {
+                                                row_delete = true;
+                                            }
+                                        });
                                         ui.add(
                                             Label::new(
                                                 RichText::new(format_bytes(file.size))
@@ -7672,9 +8789,18 @@ impl FerriteApp {
                                         .on_hover_text(parent.as_str())
                                         .clicked()
                                         {
-                                            open_file = Some(file.path.clone());
+                                            row_open = true;
                                         }
                                     });
+                                    if row_open {
+                                        open_file = Some(file.path.clone());
+                                    }
+                                    if row_delete {
+                                        pending_confirm = Some(FilesConfirm::DeleteFile {
+                                            path: file.path.clone(),
+                                            size: file.size,
+                                        });
+                                    }
                                     ui.add(
                                         Label::new(
                                             RichText::new(&parent)
@@ -7696,12 +8822,12 @@ impl FerriteApp {
                             if self.files.busy {
                                 spinner_message(ui, p, "Comparing files by size and SHA-256…");
                             } else {
-                                centered_message(ui, p, IC_FILES, "No duplicate results yet", "Choose folders and select Scan for duplicates.");
+                                centered_message(ui, p, IC_FILES, "No duplicate results yet", "Tick folders or pick a whole drive, then select Scan for duplicates.");
                             }
                             return;
                         };
                         if scan.groups.is_empty() {
-                            centered_message(ui, p, IC_FILES, "No duplicate files found", "Try more folders. Files smaller than 1 KB are skipped.");
+                            centered_message(ui, p, IC_FILES, "No duplicate files found", "Try more folders or another drive. Files smaller than 1 KB are skipped.");
                             return;
                         }
                         let mut toggles: Vec<(PathBuf, bool)> = Vec::new();
@@ -7727,7 +8853,7 @@ impl FerriteApp {
                                             pill(ui, p, Some(IC_CHECK), "Keep", p.success, p.success_bg);
                                         } else {
                                             let mut checked = self.files.dup_checked.contains(&file.path);
-                                            if ui.checkbox(&mut checked, "Delete").changed() {
+                                            if copper_checkbox(ui, p, &mut checked, true, "Delete").changed() {
                                                 toggles.push((file.path.clone(), checked));
                                             }
                                         }
@@ -7769,7 +8895,14 @@ impl FerriteApp {
                             card(ui, p, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_top(|ui| {
-                                    ui.add_enabled(!cache.requires_admin() || is_admin, egui::Checkbox::without_text(selected));
+                                    copper_checkbox_named(
+                                        ui,
+                                        p,
+                                        selected,
+                                        !cache.requires_admin() || is_admin,
+                                        "",
+                                        cache.name(),
+                                    );
                                     ui.vertical(|ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.add(Label::new(RichText::new(cache.name()).font(semibold(14.0)).color(p.text)));
@@ -7835,9 +8968,13 @@ impl FerriteApp {
                             card(ui, p, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_top(|ui| {
-                                    ui.add_enabled(
+                                    copper_checkbox_named(
+                                        ui,
+                                        p,
+                                        &mut row.selected,
                                         !rows_busy,
-                                        egui::Checkbox::without_text(&mut row.selected),
+                                        "",
+                                        row.app.name(),
                                     );
                                     ui.vertical(|ui| {
                                         ui.horizontal_wrapped(|ui| {
@@ -7922,6 +9059,9 @@ impl FerriteApp {
         self.files.usage_expanded = usage_expanded;
         self.files.usage_selected = usage_selected;
 
+        if let Some(kind) = pending_confirm {
+            self.files.confirm = Some(kind);
+        }
         if let Some(path) = open_file {
             if let Err(message) = reveal_in_explorer(&path) {
                 self.files.notice = Some(Notice::error(format!(
@@ -7932,10 +9072,10 @@ impl FerriteApp {
     }
 
     fn files_confirm_window(&mut self, ctx: &egui::Context, p: &Palette) {
-        let Some(kind) = self.files.confirm else {
+        let Some(kind) = self.files.confirm.clone() else {
             return;
         };
-        let (title, body, items, warning, button_label) = match kind {
+        let (title, body, items, warning, button_label) = match &kind {
             FilesConfirm::DeleteDuplicates => {
                 let paths: Vec<PathBuf> = {
                     let known: HashSet<PathBuf> = self
@@ -8027,6 +9167,27 @@ impl FerriteApp {
                     "Clear caches",
                 )
             }
+            FilesConfirm::DeleteFile { path, size } => (
+                "Delete this file?",
+                format!(
+                    "Ferrite will permanently delete this file ({}).",
+                    format_bytes(*size)
+                ),
+                vec![path.to_string_lossy().into_owned()],
+                "This cannot be undone. Files in use or locked are skipped. Links are never followed.",
+                "Delete file",
+            ),
+            FilesConfirm::DeleteFolder { path, size, files } => (
+                "Delete this folder?",
+                format!(
+                    "Ferrite will permanently delete this folder and its contents ({} files, {}).",
+                    files,
+                    format_bytes(*size)
+                ),
+                vec![path.to_string_lossy().into_owned()],
+                "This cannot be undone. Files in use or locked are skipped. Links are never followed.",
+                "Delete folder",
+            ),
         };
 
         let mut open = true;
@@ -8079,6 +9240,8 @@ impl FerriteApp {
             match kind {
                 FilesConfirm::DeleteDuplicates => self.start_duplicate_delete(),
                 FilesConfirm::ClearCaches => self.start_cache_clean(),
+                FilesConfirm::DeleteFile { path, .. } => self.start_path_delete(path, false),
+                FilesConfirm::DeleteFolder { path, .. } => self.start_path_delete(path, true),
             }
         } else if cancel || !open {
             self.files.confirm = None;
@@ -8167,8 +9330,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(14.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(14.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 ScrollArea::vertical()
@@ -8259,8 +9423,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(12.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(12.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 if self.startup.entries.is_empty() {
@@ -8688,8 +9853,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(10.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(10.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -8720,7 +9886,7 @@ impl FerriteApp {
                                     1.0_f32,
                                     if is_selected { p.accent } else { p.border },
                                 ))
-                                .rounding(Rounding::same(8.0))
+                                .rounding(Rounding::same(10.0))
                                 .inner_margin(Margin::same(9.0))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
@@ -8842,8 +10008,9 @@ impl FerriteApp {
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(14.0)),
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(14.0))
+                    .shadow(p.card_shadow()),
             )
             .show_inside(ui, |ui| {
                 ScrollArea::vertical()
@@ -9312,7 +10479,7 @@ impl FerriteApp {
                                 1.0_f32,
                                 if is_selected { p.accent } else { p.border },
                             ))
-                            .rounding(Rounding::same(8.0))
+                            .rounding(Rounding::same(12.0))
                             .inner_margin(Margin::same(10.0));
                         let inner = frame.show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -9988,12 +11155,14 @@ impl FerriteApp {
                             .color(p.text),
                     ));
                     ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut self.ram.booster_enabled,
-                            "Run the booster while Ferrite is open",
-                        )
-                        .changed()
+                    if copper_checkbox(
+                        ui,
+                        p,
+                        &mut self.ram.booster_enabled,
+                        true,
+                        "Run the booster while Ferrite is open",
+                    )
+                    .changed()
                     {
                         boost_changed = true;
                     }
@@ -10089,6 +11258,999 @@ impl FerriteApp {
                 }
                 self.save_profile();
             }
+        }
+    }
+
+    fn page_restore(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.restore.loaded {
+            self.restore.loaded = true;
+            self.start_restore_load();
+        }
+        let is_admin = self.is_admin;
+        let loading = self.restore.loading;
+        let action_running = self.restore.action_running;
+        let busy = loading || action_running.is_some();
+        let can_act = is_admin && !busy;
+        let points = self.restore.points.clone();
+        let error = self.restore.error.clone();
+        let mut refresh_clicked = false;
+        let mut copy_clicked = false;
+        let mut ask_create = false;
+        let mut ask_enable = false;
+        let mut ask_restore: Option<restore::RestorePoint> = None;
+
+        page_context_menu(ui, "restore_page", |ui| {
+            if menu_item(ui, "Refresh restore points", !loading).clicked() {
+                refresh_clicked = true;
+            }
+            let copy = menu_item(ui, "Copy restore point list", !points.is_empty());
+            let copy = if points.is_empty() {
+                copy.on_disabled_hover_text("No restore points are listed yet.")
+            } else {
+                copy
+            };
+            if copy.clicked() {
+                copy_clicked = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, p, "Refresh", ButtonKind::Secondary, !loading).clicked() {
+                refresh_clicked = true;
+            }
+            if action_running.is_some() {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(
+                    Label::new(
+                        RichText::new("Working on your restore point…")
+                            .size(12.0)
+                            .color(p.muted),
+                    ),
+                );
+            } else if loading {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(
+                    Label::new(
+                        RichText::new("Reading restore points…")
+                            .size(12.0)
+                            .color(p.muted),
+                    ),
+                );
+            }
+        });
+        if refresh_clicked {
+            self.start_restore_load();
+        }
+        if copy_clicked {
+            ui.ctx().copy_text(restore_copy_text(&points));
+            self.restore.notice = Some(Notice::info(
+                "Restore point list copied to the clipboard.",
+            ));
+        }
+        if let Some(notice) = self.restore.notice.clone() {
+            ui.add_space(8.0);
+            banner(ui, p, notice.tone, &notice.text);
+        }
+        if !is_admin {
+            ui.add_space(8.0);
+            banner(
+                ui,
+                p,
+                Tone::Warning,
+                "System Restore needs Administrator rights. Use Run as administrator in the sidebar, then try again.",
+            );
+        }
+        ui.add_space(8.0);
+
+        ScrollArea::vertical()
+            .id_salt("restore_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new("Restore points let you roll back system files, drivers, and settings to an earlier date. Your personal files stay put, but apps and drivers installed after the point may be removed. Restoring restarts your PC. Ferrite lists and creates points, and starts a restore, only when you ask.")
+                            .size(12.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(
+                        RichText::new("Create a restore point")
+                            .font(semibold(15.0))
+                            .color(p.text),
+                    ));
+                    ui.add_space(3.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Name it after the change you are about to make, such as a driver or app update. Leave it blank to use \"Ferrite restore point\".")
+                                .size(12.5)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled(
+                            can_act,
+                            egui::TextEdit::singleline(&mut self.restore.description)
+                                .hint_text("Before driver update")
+                                .desired_width(320.0),
+                        );
+                        let create = action_button(
+                            ui,
+                            p,
+                            "Create restore point…",
+                            ButtonKind::Primary,
+                            can_act,
+                        );
+                        let create = if !is_admin {
+                            create.on_disabled_hover_text("Run Ferrite as Administrator first.")
+                        } else if busy {
+                            create.on_disabled_hover_text(
+                                "Wait for the current System Restore action to finish.",
+                            )
+                        } else {
+                            create
+                        };
+                        if create.clicked() {
+                            ask_create = true;
+                        }
+                        let enable = action_button(
+                            ui,
+                            p,
+                            "Turn on System Protection…",
+                            ButtonKind::Secondary,
+                            can_act,
+                        );
+                        let enable = if !is_admin {
+                            enable.on_disabled_hover_text("Run Ferrite as Administrator first.")
+                        } else if busy {
+                            enable.on_disabled_hover_text(
+                                "Wait for the current System Restore action to finish.",
+                            )
+                        } else {
+                            enable
+                        };
+                        if enable.clicked() {
+                            ask_enable = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Needs System Protection turned on for the system drive. Creating a point can take up to a minute.")
+                                .size(11.5)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(10.0);
+
+                detail_caption(ui, p, &format!("RESTORE POINTS ({})", points.len()));
+                if loading && points.is_empty() {
+                    spinner_message(ui, p, "Reading restore points…");
+                } else if let Some(error) = error {
+                    if is_admin {
+                        banner(
+                            ui,
+                            p,
+                            Tone::Warning,
+                            &format!("Restore points could not be read: {error}"),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new("System Protection may be turned off, or Windows denied access. Turn on System Protection for the system drive, then press Refresh.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            Label::new(
+                                RichText::new("Restore points are not listed for standard users. Use Run as administrator in the sidebar, then press Refresh.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                } else if points.is_empty() {
+                    card(ui, p, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            Label::new(
+                                RichText::new("No restore points were found. System Protection may be turned off, or Windows may not have created any points yet. Turn on System Protection, then create a point above.")
+                                    .size(12.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                } else {
+                    for point in &points {
+                        egui::Frame::none()
+                            .fill(p.card)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(Margin::same(12.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&point.description)
+                                                .font(semibold(13.5))
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    pill(ui, p, None, point.type_label(), p.info, p.info_bg);
+                                });
+                                ui.add_space(2.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!(
+                                            "Point #{} · {}",
+                                            point.sequence,
+                                            point.date_text()
+                                        ))
+                                        .size(11.5)
+                                        .color(p.muted),
+                                    )
+                                    .selectable(false),
+                                );
+                                if can_act {
+                                    ui.add_space(8.0);
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Restore to this point…",
+                                        ButtonKind::Secondary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        ask_restore = Some(point.clone());
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+                ui.add_space(4.0);
+            });
+
+        if ask_create {
+            self.restore.confirm = Some(RestoreConfirm {
+                kind: RestoreActionKind::Create,
+                sequence: None,
+                description: self.restore.description.clone(),
+            });
+        }
+        if ask_enable {
+            self.restore.confirm = Some(RestoreConfirm {
+                kind: RestoreActionKind::Enable,
+                sequence: None,
+                description: String::new(),
+            });
+        }
+        if let Some(point) = ask_restore {
+            self.restore.confirm = Some(RestoreConfirm {
+                kind: RestoreActionKind::Restore,
+                sequence: Some(point.sequence),
+                description: format!(
+                    "{} · {} · {}",
+                    point.description,
+                    point.date_text(),
+                    point.type_label()
+                ),
+            });
+        }
+    }
+
+    fn page_eventlog(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.eventlog.loaded {
+            self.eventlog.loaded = true;
+            self.start_eventlog_load();
+        }
+        let loading = self.eventlog.loading;
+        let tab = self.eventlog.tab;
+        let active_filter = self.eventlog.filter;
+        let report = self.eventlog.report.clone();
+        let mut refresh_clicked = false;
+        let mut switch_tab: Option<EventLogTab> = None;
+        let mut set_filter: Option<Option<eventlog::EventPriority>> = None;
+        let mut copy_clicked = false;
+
+        let has_events = report.as_ref().is_some_and(|report| !report.events.is_empty());
+        let has_reliability = report
+            .as_ref()
+            .is_some_and(|report| !report.reliability.is_empty());
+        page_context_menu(ui, "eventlog_page", |ui| {
+            if menu_item(ui, "Refresh event log and reliability history", !loading).clicked() {
+                refresh_clicked = true;
+            }
+            ui.separator();
+            let (label, enabled) = match tab {
+                EventLogTab::Events => ("Copy event explanations", has_events),
+                EventLogTab::Reliability => ("Copy reliability explanations", has_reliability),
+            };
+            let copy = menu_item(ui, label, enabled);
+            let copy = if enabled {
+                copy
+            } else {
+                copy.on_disabled_hover_text("Load the logs first, then try again.")
+            };
+            if copy.clicked() {
+                copy_clicked = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, p, "Refresh", ButtonKind::Secondary, !loading).clicked() {
+                refresh_clicked = true;
+            }
+            let events_label = match &report {
+                Some(report) => format!("Event log ({})", report.events.len()),
+                None => "Event log".to_string(),
+            };
+            let events_kind = if tab == EventLogTab::Events {
+                ButtonKind::Tonal
+            } else {
+                ButtonKind::Secondary
+            };
+            if action_button(ui, p, &events_label, events_kind, true).clicked() {
+                switch_tab = Some(EventLogTab::Events);
+            }
+            let reliability_label = match &report {
+                Some(report) => format!("Reliability history ({})", report.reliability.len()),
+                None => "Reliability history".to_string(),
+            };
+            let reliability_kind = if tab == EventLogTab::Reliability {
+                ButtonKind::Tonal
+            } else {
+                ButtonKind::Secondary
+            };
+            if action_button(ui, p, &reliability_label, reliability_kind, true).clicked() {
+                switch_tab = Some(EventLogTab::Reliability);
+            }
+            if loading {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(
+                    Label::new(
+                        RichText::new("Reading Windows logs…")
+                            .size(12.0)
+                            .color(p.muted),
+                    ),
+                );
+            }
+        });
+        if refresh_clicked {
+            self.start_eventlog_load();
+        }
+        if let Some(tab) = switch_tab {
+            self.eventlog.tab = tab;
+        }
+        if copy_clicked {
+            if let Some(report) = report.as_ref() {
+                let text = match tab {
+                    EventLogTab::Events => eventlog_copy_summary(report, active_filter),
+                    EventLogTab::Reliability => reliability_copy_summary(report),
+                };
+                ui.ctx().copy_text(text);
+                self.eventlog.notice = Some(Notice::info("Explanations copied to the clipboard."));
+            }
+        }
+        if let Some(notice) = self.eventlog.notice.clone() {
+            ui.add_space(8.0);
+            banner(ui, p, notice.tone, &notice.text);
+        }
+        ui.add_space(8.0);
+        ui.add(
+            Label::new(
+                RichText::new("Reads recent Critical, Error, and Warning events from the System and Application logs, plus Reliability Monitor scores and problem records. Ferrite only reads these logs; it never clears, edits, or uploads them. Each entry gets a plain-English note, and events outside the built-in list are marked Not translated yet rather than guessed. Nothing here changes your PC.")
+                    .size(12.0)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+
+        let Some(report) = report.as_ref() else {
+            if loading {
+                spinner_message(ui, p, "Reading event logs and reliability history…");
+            } else {
+                centered_message(
+                    ui,
+                    p,
+                    IC_EVENTLOG,
+                    "No event log loaded",
+                    "Press Refresh to read recent Windows errors, warnings, and reliability records.",
+                );
+            }
+            return;
+        };
+
+        match tab {
+            EventLogTab::Events => {
+                if let Some(error) = &report.events_error {
+                    banner(
+                        ui,
+                        p,
+                        Tone::Warning,
+                        &format!("Some event logs could not be read: {error}"),
+                    );
+                    ui.add_space(8.0);
+                }
+                let counts = eventlog::priority_counts(&report.events);
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(
+                        RichText::new("What matters here")
+                            .font(semibold(15.0))
+                            .color(p.text),
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        pill(
+                            ui,
+                            p,
+                            Some(IC_WARN),
+                            &format!("{} need attention", counts[0]),
+                            if counts[0] > 0 { p.danger } else { p.muted },
+                            if counts[0] > 0 { p.danger_bg } else { p.inset },
+                        );
+                        pill(
+                            ui,
+                            p,
+                            Some(IC_INFO),
+                            &format!("{} worth checking", counts[1]),
+                            if counts[1] > 0 { p.info } else { p.muted },
+                            if counts[1] > 0 { p.info_bg } else { p.inset },
+                        );
+                        pill(
+                            ui,
+                            p,
+                            None,
+                            &format!("{} usually harmless", counts[2]),
+                            p.muted,
+                            p.inset,
+                        );
+                        pill(
+                            ui,
+                            p,
+                            None,
+                            &format!("{} not translated yet", counts[3]),
+                            p.muted,
+                            p.inset,
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Start with Needs attention. Those events often point to a real problem. Worth checking events matter when they repeat or line up with something you noticed. Usually harmless events are routine noise on most PCs.")
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(RichText::new("Show").size(12.0).color(p.muted)));
+                    let all_active = active_filter.is_none();
+                    let all_kind = if all_active {
+                        ButtonKind::Tonal
+                    } else {
+                        ButtonKind::Secondary
+                    };
+                    if action_button(
+                        ui,
+                        p,
+                        &format!("All ({})", report.events.len()),
+                        all_kind,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        set_filter = Some(None);
+                    }
+                    for (index, priority) in eventlog::EventPriority::ALL.iter().enumerate() {
+                        let active = active_filter == Some(*priority);
+                        let label = format!("{} ({})", priority.label(), counts[index]);
+                        let kind = if active {
+                            ButtonKind::Tonal
+                        } else {
+                            ButtonKind::Secondary
+                        };
+                        if action_button(ui, p, &label, kind, true)
+                            .on_hover_text(priority.hint())
+                            .clicked()
+                        {
+                            set_filter = Some(if active { None } else { Some(*priority) });
+                        }
+                    }
+                });
+                if let Some(filter) = set_filter {
+                    self.eventlog.filter = filter;
+                }
+                let filter = set_filter.unwrap_or(active_filter);
+                ui.add_space(2.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Right-click an event title to copy its explanation. Open Event details for the raw Windows fields.")
+                            .size(11.0)
+                            .color(p.faint),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+
+                ScrollArea::vertical()
+                    .id_salt("eventlog_events_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if report.events.is_empty() {
+                            card(ui, p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("No Critical, Error, or Warning events were found in the System and Application logs.")
+                                            .size(12.5)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            return;
+                        }
+                        let mut shown = 0usize;
+                        for (index, event) in report.events.iter().enumerate() {
+                            let explanation = event.explanation();
+                            if filter.is_some_and(|filter| explanation.priority != filter) {
+                                continue;
+                            }
+                            shown += 1;
+                            egui::Frame::none()
+                                .fill(p.card)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(Margin::same(12.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        priority_pill(ui, p, explanation.priority);
+                                        pill(ui, p, None, event.level_label(), p.muted, p.inset);
+                                        let when = event
+                                            .time_secs
+                                            .map(short_timestamp)
+                                            .unwrap_or_else(|| event.time_utc.clone());
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!(
+                                                    "{} · Event {} · {}",
+                                                    event.log, event.event_id, when
+                                                ))
+                                                .size(11.0)
+                                                .color(p.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    let title = ui.add(
+                                        Label::new(
+                                            RichText::new(&explanation.title)
+                                                .font(semibold(14.0))
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    let _ = title.context_menu(|ui| {
+                                        if menu_item(ui, "Copy explanation", true).clicked() {
+                                            ui.ctx().copy_text(event_copy_text(event, &explanation));
+                                        }
+                                        if menu_item(ui, "Copy Windows fields", true).clicked() {
+                                            let mut text = format!(
+                                                "{} · Event {} · {} · {} · {}\n",
+                                                event.provider,
+                                                event.event_id,
+                                                event.level_label(),
+                                                event.log,
+                                                event.time_utc
+                                            );
+                                            for (name, value) in &event.data {
+                                                text.push_str(&format!("{name}: {value}\n"));
+                                            }
+                                            ui.ctx().copy_text(text);
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&explanation.what)
+                                                .size(12.5)
+                                                .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !explanation.known && !event.summary.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!(
+                                                    "Recorded details: {}",
+                                                    event.summary
+                                                ))
+                                                .size(11.5)
+                                                .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!(
+                                                "What it means: {}",
+                                                explanation.matters
+                                            ))
+                                            .size(12.0)
+                                            .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!(
+                                                "What to try: {}",
+                                                explanation.next_step
+                                            ))
+                                            .size(12.0)
+                                            .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !event.data.is_empty() || !event.provider.is_empty() {
+                                        ui.add_space(4.0);
+                                        egui::CollapsingHeader::new(
+                                            RichText::new("Event details")
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        )
+                                        .id_salt(("event_details", index))
+                                        .show(ui, |ui| {
+                                            info_row(ui, p, "Source", &event.provider);
+                                            info_row(ui, p, "Event ID", &event.event_id.to_string());
+                                            info_row(ui, p, "Level", event.level_label());
+                                            info_row(ui, p, "Log", &event.log);
+                                            if event.record_id > 0 {
+                                                info_row(ui, p, "Record", &event.record_id.to_string());
+                                            }
+                                            if !event.time_utc.is_empty() {
+                                                info_row(ui, p, "Time", &event.time_utc);
+                                            }
+                                            for (name, value) in &event.data {
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(format!("{name}: {value}"))
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(p.muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if shown == 0 {
+                            card(ui, p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("No events match this filter. Pick another filter or press Refresh.")
+                                            .size(12.5)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    });
+            }
+            EventLogTab::Reliability => {
+                if let Some(error) = &report.stability_error {
+                    banner(
+                        ui,
+                        p,
+                        Tone::Warning,
+                        &format!("Stability scores could not be read: {error}"),
+                    );
+                    ui.add_space(8.0);
+                }
+                let stability = &report.stability;
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(
+                        RichText::new("Reliability score")
+                            .font(semibold(15.0))
+                            .color(p.text),
+                    ));
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Windows Reliability Monitor records a score from 0 (worst) to 10 (best) about once an hour. Red dots mark hours below 5.")
+                                .size(11.5)
+                                .color(p.faint),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if stability.is_empty() {
+                        let text = if report.stability_error.is_some() {
+                            "No stability scores were shown because the scores could not be read on this PC."
+                        } else {
+                            "No stability scores have been recorded on this PC yet."
+                        };
+                        ui.add(Label::new(RichText::new(text).size(12.5).color(p.muted)).wrap());
+                    } else {
+                        let latest = stability.last().map(|point| point.index).unwrap_or(0.0);
+                        let lowest = stability
+                            .iter()
+                            .map(|point| point.index)
+                            .fold(10.0_f32, f32::min);
+                        let average = stability
+                            .iter()
+                            .map(|point| f64::from(point.index))
+                            .sum::<f64>()
+                            / stability.len() as f64;
+                        ui.horizontal_wrapped(|ui| {
+                            pill(
+                                ui,
+                                p,
+                                None,
+                                &format!("Latest {latest:.1} / 10"),
+                                p.info,
+                                p.info_bg,
+                            );
+                            pill(
+                                ui,
+                                p,
+                                None,
+                                &format!("7-day average {average:.1} / 10"),
+                                p.muted,
+                                p.inset,
+                            );
+                            pill(
+                                ui,
+                                p,
+                                None,
+                                &format!("Lowest {lowest:.1} / 10"),
+                                if lowest < 5.0 { p.danger } else { p.muted },
+                                if lowest < 5.0 { p.danger_bg } else { p.inset },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        stability_chart(ui, p, stability);
+                    }
+                });
+                ui.add_space(10.0);
+                detail_caption(ui, p, &format!("RECENT PROBLEMS ({})", report.reliability.len()));
+                if let Some(error) = &report.reliability_error {
+                    banner(
+                        ui,
+                        p,
+                        Tone::Warning,
+                        &format!("Reliability records could not be read: {error}"),
+                    );
+                    ui.add_space(8.0);
+                }
+                ScrollArea::vertical()
+                    .id_salt("eventlog_reliability_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if report.reliability.is_empty() {
+                            card(ui, p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let text = if report.reliability_error.is_some() {
+                                    "No problem records were shown because Reliability Monitor could not be read on this PC."
+                                } else {
+                                    "No problem records were found in Reliability Monitor. Successful updates and app installs are left out."
+                                };
+                                ui.add(Label::new(RichText::new(text).size(12.5).color(p.muted)).wrap());
+                            });
+                            return;
+                        }
+                        for (index, record) in report.reliability.iter().enumerate() {
+                            let explanation = record.explanation();
+                            egui::Frame::none()
+                                .fill(p.card)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(Margin::same(12.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        priority_pill(ui, p, explanation.priority);
+                                        pill(ui, p, None, &record.time_utc, p.muted, p.inset);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!(
+                                                    "{} · Event {}",
+                                                    record.source, record.event_id
+                                                ))
+                                                .size(11.0)
+                                                .color(p.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    let title = ui.add(
+                                        Label::new(
+                                            RichText::new(&explanation.title)
+                                                .font(semibold(14.0))
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    let _ = title.context_menu(|ui| {
+                                        if menu_item(ui, "Copy explanation", true).clicked() {
+                                            ui.ctx().copy_text(reliability_copy_text(record, &explanation));
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&explanation.what)
+                                                .size(12.5)
+                                                .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!(
+                                                "What it means: {}",
+                                                explanation.matters
+                                            ))
+                                            .size(12.0)
+                                            .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!(
+                                                "What to try: {}",
+                                                explanation.next_step
+                                            ))
+                                            .size(12.0)
+                                            .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                    egui::CollapsingHeader::new(
+                                        RichText::new("Original Windows record")
+                                            .size(11.5)
+                                            .color(p.faint),
+                                    )
+                                    .id_salt(("reliability_details", index))
+                                    .show(ui, |ui| {
+                                        info_row(ui, p, "Source", &record.source);
+                                        info_row(ui, p, "Event ID", &record.event_id.to_string());
+                                        if !record.logfile.is_empty() {
+                                            info_row(ui, p, "Log", &record.logfile);
+                                        }
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&record.message)
+                                                    .size(11.5)
+                                                    .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+            }
+        }
+    }
+
+    fn restore_confirm_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(confirm) = self.restore.confirm.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancel = false;
+        let (window_title, heading, body, warning, confirm_label, confirm_kind) = match confirm.kind {
+            RestoreActionKind::Create => (
+                "Create a restore point",
+                "Create this restore point?",
+                format!(
+                    "Windows will create a restore point named \"{}\". This can take up to a minute and changes nothing else.",
+                    restore::normalize_description(&confirm.description)
+                ),
+                "Needs Administrator rights and System Protection turned on for the system drive.",
+                "Create restore point",
+                ButtonKind::Primary,
+            ),
+            RestoreActionKind::Enable => (
+                "Turn on System Protection",
+                "Turn on System Protection?",
+                "Windows will turn on System Protection for the system drive and reserve disk space for restore points. You can turn it off again in Windows System Protection settings.".to_string(),
+                "This changes a Windows setting and needs Administrator rights.",
+                "Turn on System Protection",
+                ButtonKind::Primary,
+            ),
+            RestoreActionKind::Restore => (
+                "Confirm System Restore",
+                "Restore Windows to this point?",
+                format!(
+                    "Restore point: {}. Windows will restart your PC to finish. Personal files are not changed, but apps, drivers, and settings installed or changed after this point may be removed.",
+                    confirm.description
+                ),
+                "Save your work and close other apps first. Do not turn off the PC during the restore.",
+                "Restore now",
+                ButtonKind::Danger,
+            ),
+        };
+        egui::Window::new(window_title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .default_width(470.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(470.0);
+                ui.add(
+                    Label::new(RichText::new(heading).font(semibold(18.0)).color(p.text)).wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new(body).size(13.0).color(p.muted)).wrap());
+                ui.add_space(8.0);
+                let warning_color = if confirm.kind == RestoreActionKind::Restore {
+                    p.danger
+                } else {
+                    p.faint
+                };
+                ui.add(
+                    Label::new(RichText::new(warning).size(12.0).color(warning_color)).wrap(),
+                );
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, p, confirm_label, confirm_kind, true).clicked() {
+                        confirmed = true;
+                    }
+                    if action_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            self.restore.confirm = None;
+            self.start_restore_action(confirm.kind, confirm.sequence, confirm.description.clone());
+        } else if cancel || !open {
+            self.restore.confirm = None;
         }
     }
 
@@ -10255,7 +12417,16 @@ impl FerriteApp {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_top(|ui| {
                             let mut checked = selected.contains(&interface.guid);
-                            if ui.checkbox(&mut checked, "").changed() {
+                            if copper_checkbox_named(
+                                ui,
+                                p,
+                                &mut checked,
+                                true,
+                                "",
+                                &interface.name,
+                            )
+                            .changed()
+                            {
                                 if checked {
                                     selected.insert(interface.guid.clone());
                                 } else {
@@ -10951,10 +13122,11 @@ fn nav_hover_label(ui: &Ui, p: &Palette, rect: Rect, label: &str) {
         .interactable(false)
         .show(ui.ctx(), |ui| {
             egui::Frame::none()
-                .fill(p.card)
+                .fill(p.card_hover)
                 .stroke(Stroke::new(1.0_f32, p.border_strong))
-                .rounding(Rounding::same(8.0))
+                .rounding(Rounding::same(10.0))
                 .inner_margin(Margin::symmetric(12.0, 7.0))
+                .shadow(p.card_shadow())
                 .show(ui, |ui| {
                     ui.add(
                         Label::new(
@@ -10978,32 +13150,27 @@ fn nav_item(
     collapsed: bool,
 ) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let bg = if selected {
-            p.selection
-        } else if response.hovered() {
-            p.card_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
-        }
+        let rounding = Rounding::same(10.0);
         if selected {
-            let bar = Rect::from_min_size(
-                rect.min + egui::vec2(0.0, 7.0),
-                egui::vec2(3.0, rect.height() - 14.0),
-            );
+            ui.painter().rect_filled(rect, rounding, p.accent_soft);
             ui.painter()
-                .rect_filled(bar, Rounding::same(2.0), p.accent);
+                .rect_stroke(rect, rounding, Stroke::new(1.0_f32, p.accent_border));
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
+                egui::vec2(3.0, rect.height() - 12.0),
+            );
+            ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
+        } else if response.hovered() {
+            ui.painter().rect_filled(rect, rounding, p.card_hover);
         }
         let icon_color = if selected {
-            p.accent
-        } else if collapsed && response.hovered() {
+            p.accent_bright
+        } else if response.hovered() {
             p.text
         } else {
-            p.muted
+            p.text_soft
         };
         if collapsed {
             ui.painter().text(
@@ -11026,11 +13193,17 @@ fn nav_item(
                 Align2::LEFT_CENTER,
                 label,
                 if selected {
-                    semibold(14.0)
+                    semibold(13.5)
                 } else {
-                    FontId::proportional(14.0)
+                    FontId::proportional(13.5)
                 },
-                if selected { p.text } else { p.muted },
+                if selected {
+                    p.accent_bright
+                } else if response.hovered() {
+                    p.text
+                } else {
+                    p.text_soft
+                },
             );
         }
     }
@@ -11049,30 +13222,27 @@ fn overview_tool_card(
     cta: &str,
 ) -> bool {
     let mut clicked = false;
-    egui::Frame::none()
-        .fill(p.card)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(18.0))
-        .show(ui, |ui| {
-            ui.set_min_height(158.0);
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                icon_tile(ui, p, icon, 36.0);
-                ui.add_space(2.0);
-                ui.add(Label::new(
-                    RichText::new(title)
-                        .font(semibold(16.0))
-                        .color(p.text),
-                ));
-            });
-            ui.add_space(8.0);
-            ui.add(Label::new(RichText::new(description).size(12.5).color(p.muted)).wrap());
-            ui.add_space(10.0);
+    card(ui, p, |ui| {
+        ui.set_min_height(158.0);
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            icon_tile(ui, p, icon, 38.0);
+            ui.add_space(2.0);
+            ui.add(Label::new(
+                RichText::new(title)
+                    .font(semibold(16.0))
+                    .color(p.text),
+            ));
+        });
+        ui.add_space(8.0);
+        ui.add(Label::new(RichText::new(description).size(12.5).color(p.muted)).wrap());
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
             if action_button(ui, p, cta, ButtonKind::Tonal, true).clicked() {
                 clicked = true;
             }
         });
+    });
     clicked
 }
 
@@ -11265,6 +13435,8 @@ impl eframe::App for FerriteApp {
         self.poll_apps();
         self.poll_startup();
         self.poll_bsod();
+        self.poll_restore();
+        self.poll_eventlog();
         self.poll_disks();
         self.poll_disk_maintenance();
         self.poll_security();
@@ -11286,6 +13458,7 @@ impl eframe::App for FerriteApp {
         let p = Palette::for_dark(dark);
         self.sidebar(ctx, &p);
         self.central(ctx, &p);
+        self.restore_confirm_window(ctx, &p);
         self.cleaner_confirm_window(ctx, &p);
         self.files_confirm_window(ctx, &p);
         self.privacy_confirm_window(ctx, &p);
@@ -11339,9 +13512,13 @@ fn cleaner_card(
         ui.set_min_width(ui.available_width());
         ui.horizontal_top(|ui| {
             let before = row.selected;
-            let response = ui.add_enabled(
+            let response = copper_checkbox_named(
+                ui,
+                p,
+                &mut row.selected,
                 can_toggle,
-                egui::Checkbox::without_text(&mut row.selected),
+                "",
+                row.category.name(),
             );
             if locked_admin {
                 row.selected = false;
@@ -11625,7 +13802,7 @@ fn disk_metric_tile(
 ) {
     egui::Frame::none()
         .fill(p.inset)
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(9.0, 7.0))
         .show(ui, |ui| {
             ui.set_width(124.0);
@@ -11649,7 +13826,7 @@ fn disk_metric_tile(
 fn disk_smart_table(ui: &mut Ui, p: &Palette, attributes: &[disk::SmartAttribute]) {
     egui::Frame::none()
         .fill(p.inset)
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -11828,7 +14005,7 @@ fn disk_history_ui(
     let chart_size = egui::vec2(ui.available_width().max(240.0), 156.0);
     let (rect, _) = ui.allocate_exact_size(chart_size, Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, Rounding::same(8.0), p.inset);
+    painter.rect_filled(rect, Rounding::same(10.0), p.inset);
     let plot = Rect::from_min_max(
         egui::pos2(rect.left() + 58.0, rect.top() + 12.0),
         egui::pos2(rect.right() - 12.0, rect.bottom() - 24.0),
@@ -12001,7 +14178,7 @@ fn disk_detail_ui(
     let (health_fg, health_bg) = disk_health_colors(disk.health, p);
     egui::Frame::none()
         .fill(health_bg)
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -12202,7 +14379,7 @@ fn disk_detail_ui(
         detail_caption(ui, p, "NVME HEALTH LOG");
         egui::Frame::none()
             .fill(p.inset)
-            .rounding(Rounding::same(8.0))
+            .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(10.0, 8.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -12248,7 +14425,7 @@ fn disk_detail_ui(
 
 fn table_header(ui: &mut Ui, p: &Palette, text: &str) {
     ui.add(
-        Label::new(RichText::new(text).font(semibold(11.0)).color(p.muted))
+        Label::new(RichText::new(text).font(semibold(11.0)).color(p.text_soft))
             .selectable(false),
     );
 }
@@ -12468,13 +14645,30 @@ fn treemap_color(index: usize) -> Color32 {
     COLORS[index % COLORS.len()]
 }
 
-/// Draw the squarified folder map for `node` and return a clicked child path.
+#[derive(Default)]
+struct TreemapActions {
+    clicked: Option<PathBuf>,
+    secondary: Option<PathBuf>,
+    open: Option<PathBuf>,
+    delete: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct TreemapMenuTarget {
+    path: PathBuf,
+    folder_block: bool,
+}
+
+/// Draw the squarified folder map for `node` and return its click and menu actions.
 fn usage_treemap(
     ui: &mut Ui,
     p: &Palette,
     node: &filestools::UsageNode,
     selected: Option<&Path>,
-) -> Option<PathBuf> {
+    files_busy: bool,
+    scan_roots: &[PathBuf],
+) -> TreemapActions {
+    let mut actions = TreemapActions::default();
     let height = 220.0_f32;
     let width = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
@@ -12504,7 +14698,7 @@ fn usage_treemap(
         paths.push(None);
     }
     if labels.is_empty() {
-        ui.painter().rect_filled(rect, Rounding::same(8.0), p.inset);
+        ui.painter().rect_filled(rect, Rounding::same(10.0), p.inset);
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -12512,7 +14706,7 @@ fn usage_treemap(
             FontId::proportional(12.0),
             p.muted,
         );
-        return None;
+        return actions;
     }
     let weights: Vec<f64> = sizes.iter().map(|size| *size as f64).collect();
     let layout = filestools::squarify_rects(
@@ -12587,7 +14781,6 @@ fn usage_treemap(
             }
         }
     }
-    let mut clicked = None;
     if response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             for (index, block) in layout.iter().enumerate() {
@@ -12596,15 +14789,64 @@ fn usage_treemap(
                     && paths[index].is_some()
                     && block_rect(block).contains(pos)
                 {
-                    clicked = paths[index].map(Path::to_path_buf);
+                    actions.clicked = paths[index].map(Path::to_path_buf);
                     break;
                 }
             }
         }
     }
+    let menu_target_id = response.id.with("treemap_menu_target");
+    if response.secondary_clicked() {
+        let folder_block = response.interact_pointer_pos().and_then(|pos| {
+            layout.iter().enumerate().find_map(|(index, block)| {
+                (block.w > 0.0
+                    && block.h > 0.0
+                    && paths[index].is_some()
+                    && block_rect(block).contains(pos))
+                .then(|| paths[index].map(Path::to_path_buf))
+                .flatten()
+            })
+        });
+        let target = TreemapMenuTarget {
+            path: folder_block.clone().unwrap_or_else(|| node.path.clone()),
+            folder_block: folder_block.is_some(),
+        };
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(menu_target_id, target);
+        });
+        if let Some(path) = folder_block {
+            actions.secondary = Some(path);
+        }
+    }
     let _ = response.context_menu(|ui| {
-        if menu_item(ui, "Copy selected folder path", true).clicked() {
-            ui.ctx().copy_text(node.path.to_string_lossy().into_owned());
+        let target: Option<TreemapMenuTarget> =
+            ui.ctx().data(|data| data.get_temp(menu_target_id));
+        let Some(target) = target else {
+            return;
+        };
+        if menu_item(ui, "Show in File Explorer", true).clicked() {
+            actions.open = Some(target.path.clone());
+        }
+        if menu_item(ui, "Copy folder path", true).clicked() {
+            ui.ctx().copy_text(target.path.to_string_lossy().into_owned());
+        }
+        if !target.folder_block {
+            return;
+        }
+        ui.separator();
+        let can_delete = !files_busy && filestools::folder_can_delete(&target.path, scan_roots);
+        let delete = menu_item(ui, "Delete folder…", can_delete);
+        let delete = if files_busy {
+            delete.on_disabled_hover_text("Wait for the current scan or delete to finish.")
+        } else if !can_delete {
+            delete.on_disabled_hover_text(
+                "Scan locations, folders that contain another scan location, and folders during a whole-drive scan cannot be deleted.",
+            )
+        } else {
+            delete
+        };
+        if delete.clicked() {
+            actions.delete = Some(target.path.clone());
         }
     });
     if response.hovered() && hovered.is_some_and(|index| paths[index].is_some()) {
@@ -12626,7 +14868,7 @@ fn usage_treemap(
         );
         let _ = response.on_hover_text(text);
     }
-    clicked
+    actions
 }
 
 fn sort_header(ui: &mut Ui, p: &Palette, text: &str, active: bool, desc: bool) -> bool {
@@ -12639,7 +14881,7 @@ fn sort_header(ui: &mut Ui, p: &Palette, text: &str, active: bool, desc: bool) -
     } else {
         ""
     };
-    let color = if active { p.text } else { p.muted };
+    let color = if active { p.accent_bright } else { p.text_soft };
     // Use the whole header cell as the click target, not only the label text.
     let cell = ui.max_rect();
     let label = Label::new(
@@ -12878,7 +15120,7 @@ fn vt_report_ui(
 
     egui::Frame::none()
         .fill(bg)
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::same(10.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -13518,7 +15760,7 @@ fn speedtest_metric_tile(
 ) {
     egui::Frame::none()
         .fill(p.inset)
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -13602,6 +15844,7 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
                 let combo = egui::ComboBox::from_id_salt("speedtest_location")
                     .selected_text(selected_label.clone())
                     .width(420.0)
+                    .height(232.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut state.selected_id,

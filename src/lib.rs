@@ -12,6 +12,7 @@ pub mod cleaner;
 pub mod diagnostics;
 #[cfg(windows)]
 pub mod disk;
+pub mod eventlog;
 pub mod filestools;
 #[cfg(windows)]
 pub mod netusage;
@@ -22,6 +23,7 @@ pub mod processes;
 pub mod profile;
 #[cfg(windows)]
 pub mod ram;
+pub mod restore;
 #[cfg(windows)]
 pub mod secrets;
 #[cfg(windows)]
@@ -36,3 +38,4 @@ pub mod virustotal;
 pub mod ui;
 #[cfg(windows)]
 pub mod winutil;
+pub mod wmiutil;

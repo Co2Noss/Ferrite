@@ -34,7 +34,7 @@
   "features": {
     "Navigation and right-click menus": {
       "icon": "mouse",
-      "summary": "Right-click any page or row for the actions you need. The sidebar folds down to icons when you want more room."
+      "summary": "Tools are grouped into five sidebar sections, and the rail folds down to icons when you want more room. Right-click any page or row for the actions you need."
     },
     "Storage freed total": {
       "icon": "pie",
@@ -52,6 +52,14 @@
       "icon": "alert",
       "summary": "Read past crash codes and dump files. If WinDbg is installed, send a dump through !analyze and see the likely driver."
     },
+    "System Restore": {
+      "icon": "history",
+      "summary": "See Windows restore points, create one before a driver or app change, or go back to an earlier point after a confirmation."
+    },
+    "Event log & reliability": {
+      "icon": "list",
+      "summary": "Read recent Windows errors and warnings in plain English. See reliability scores and problem records, what matters, and what to try next."
+    },
     "Disk tools": {
       "icon": "hard-drive",
       "summary": "Check drive health, temperature, power-on hours, S.M.A.R.T. or NVMe data, and a health history chart. Then defragment an HDD or trim an SSD with Windows' own defrag.exe."
@@ -62,7 +70,7 @@
     },
     "Files, duplicates, and app caches": {
       "icon": "folder",
-      "summary": "Map folder sizes, find big files and duplicates, clear app caches, and clean browser and app data, including Brave, Vivaldi, Opera, Epic, Ubisoft, and Battle.net caches."
+      "summary": "Map folder sizes, find big files and duplicates, clear app caches, and clean browser and app data. Tick folders or pick one whole drive from a dropdown, then select Scan locations."
     },
     "Startup apps": {
       "icon": "power",

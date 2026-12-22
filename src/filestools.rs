@@ -1,7 +1,7 @@
 //! Duplicate-file and large-file scanning for the Files page.
 //!
 //! Scanning never changes files. Deletion is separate, checks that every path
-//! is inside one of the scanned folders, and never follows links.
+//! is inside one of the scanned locations, and never follows links.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 const MAX_DEPTH: usize = 64;
 const MAX_FILES: usize = 300_000;
+const MAX_USAGE_NODES: usize = 300_000;
 const MAX_ERRORS: usize = 8;
 
 /// Files smaller than this are not compared for duplicates.
@@ -90,6 +91,67 @@ impl ScanFolder {
             })
         }
     }
+}
+
+/// Local fixed drives (for example `C:\`) offered as scan locations.
+pub fn fixed_drive_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+        // GetDriveTypeW returns DRIVE_FIXED (3) for local fixed disks.
+        const DRIVE_FIXED: u32 = 3;
+        let mut buffer = [0u16; 512];
+        // SAFETY: `buffer` is a valid writable slice for the call; the API
+        // writes null-terminated UTF-16 drive roots into it and returns the count.
+        let length = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) } as usize;
+        let length = length.min(buffer.len());
+        let mut roots = Vec::new();
+        for chunk in buffer[..length]
+            .split(|unit| *unit == 0)
+            .filter(|chunk| !chunk.is_empty())
+        {
+            let root = String::from_utf16_lossy(chunk);
+            let mut wide: Vec<u16> = root.encode_utf16().collect();
+            wide.push(0);
+            // SAFETY: `wide` is a null-terminated UTF-16 string for the call.
+            let kind = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+            if kind == DRIVE_FIXED {
+                roots.push(PathBuf::from(root));
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Short label for a scan drive in the drive dropdown, for example `Drive C:`.
+pub fn drive_label(root: &Path) -> String {
+    let text = root.to_string_lossy();
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("Drive {trimmed}")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Drop duplicate scan roots and any root that is inside another selected root.
+pub fn normalize_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if out.iter().any(|kept| root.starts_with(kept)) {
+            continue;
+        }
+        out.retain(|kept| !kept.starts_with(&root));
+        out.push(root);
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -328,6 +390,7 @@ fn walk_usage(
     cancel: &AtomicBool,
     skipped: &mut u64,
     cancelled: &mut bool,
+    node_count: &mut usize,
 ) -> UsageNode {
     let mut node = UsageNode {
         path: dir.to_path_buf(),
@@ -343,10 +406,11 @@ fn walk_usage(
         *cancelled = true;
         return node;
     }
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || *node_count >= MAX_USAGE_NODES {
         *skipped = skipped.saturating_add(1);
         return node;
     }
+    *node_count += 1;
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => {
@@ -372,8 +436,20 @@ fn walk_usage(
             continue;
         }
         if meta.is_dir() {
+            if *node_count >= MAX_USAGE_NODES {
+                *skipped = skipped.saturating_add(1);
+                continue;
+            }
             let child_name = entry.file_name().to_string_lossy().into_owned();
-            let child = walk_usage(&path, child_name, depth + 1, cancel, skipped, cancelled);
+            let child = walk_usage(
+                &path,
+                child_name,
+                depth + 1,
+                cancel,
+                skipped,
+                cancelled,
+                node_count,
+            );
             node.size = node.size.saturating_add(child.size);
             node.files = node.files.saturating_add(child.files);
             node.children.push(child);
@@ -396,6 +472,7 @@ pub fn scan_usage(roots: &[PathBuf], cancel: &AtomicBool) -> UsageScan {
     let mut nodes = Vec::new();
     let mut skipped = 0u64;
     let mut cancelled = false;
+    let mut node_count = 0usize;
     for root in roots {
         let Ok(meta) = fs::symlink_metadata(root) else {
             skipped = skipped.saturating_add(1);
@@ -417,6 +494,7 @@ pub fn scan_usage(roots: &[PathBuf], cancel: &AtomicBool) -> UsageScan {
             cancel,
             &mut skipped,
             &mut cancelled,
+            &mut node_count,
         ));
         if cancelled {
             break;
@@ -587,7 +665,7 @@ pub fn delete_files_in_roots(paths: &[PathBuf], roots: &[PathBuf]) -> DeleteOutc
             push_error(
                 &mut outcome.errors,
                 format!(
-                    "Refused to delete a file outside the scan folders: {}",
+                    "Refused to delete a file outside the scan locations: {}",
                     path.display()
                 ),
             );
@@ -605,6 +683,230 @@ pub fn delete_files_in_roots(paths: &[PathBuf], roots: &[PathBuf]) -> DeleteOutc
         }
     }
     outcome
+}
+
+/// True when `path` is a filesystem root such as `C:\`, `C:/`, `\\?\C:\`,
+/// or `/`. Folder deletion is disabled during whole-drive scans.
+fn is_filesystem_root(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    let plain = trimmed.strip_prefix("\\\\?\\").unwrap_or(trimmed);
+    let bytes = plain.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let mut components = path.components();
+    matches!(components.next(), Some(std::path::Component::RootDir)) && components.next().is_none()
+}
+
+/// True when `path` is a folder inside one of the scanned roots, is not a
+/// scanned root itself, does not contain another scanned root, and no scanned
+/// root is a whole drive. Whole-drive scans never allow folder deletion.
+pub fn folder_can_delete(path: &Path, roots: &[PathBuf]) -> bool {
+    if roots.iter().any(|root| is_filesystem_root(root)) {
+        return false;
+    }
+    let inside = roots
+        .iter()
+        .any(|root| path.starts_with(root) && path != root);
+    let contains_root = roots.iter().any(|root| root.starts_with(path));
+    inside && !contains_root
+}
+
+fn delete_folder_tree(dir: &Path, depth: usize, outcome: &mut DeleteOutcome) -> bool {
+    if depth > MAX_DEPTH {
+        outcome.skipped = outcome.skipped.saturating_add(1);
+        push_error(
+            &mut outcome.errors,
+            format!("Skipped a folder nested too deeply: {}", dir.display()),
+        );
+        return false;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            push_error(&mut outcome.errors, format!("{}: {error}", dir.display()));
+            return false;
+        }
+    };
+    let mut clean = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            clean = false;
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            clean = false;
+            continue;
+        };
+        if crate::cleaner::is_link_like(&meta) {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            clean = false;
+            continue;
+        }
+        if meta.is_dir() {
+            if !delete_folder_tree(&path, depth + 1, outcome) {
+                clean = false;
+            }
+        } else if meta.is_file() {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    outcome.deleted = outcome.deleted.saturating_add(1);
+                    outcome.freed_bytes = outcome.freed_bytes.saturating_add(meta.len());
+                }
+                Err(error) => {
+                    outcome.skipped = outcome.skipped.saturating_add(1);
+                    clean = false;
+                    push_error(&mut outcome.errors, format!("{}: {error}", path.display()));
+                }
+            }
+        } else {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            clean = false;
+        }
+    }
+    if clean {
+        if let Err(error) = fs::remove_dir(dir) {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            push_error(&mut outcome.errors, format!("{}: {error}", dir.display()));
+            return false;
+        }
+    }
+    clean
+}
+
+/// Permanently delete a folder and its files. The folder must be strictly
+/// inside `roots` and must not contain another scanned root. Folder deletion
+/// is refused when any root is a whole drive. Links are never followed or
+/// deleted, and locked or inaccessible items are skipped.
+pub fn delete_folder_in_roots(path: &Path, roots: &[PathBuf]) -> DeleteOutcome {
+    let canonical_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .collect();
+    let mut outcome = DeleteOutcome::default();
+    let whole_drive = roots.iter().any(|root| is_filesystem_root(root))
+        || canonical_roots.iter().any(|root| is_filesystem_root(root));
+    if whole_drive {
+        outcome.skipped = outcome.skipped.saturating_add(1);
+        push_error(
+            &mut outcome.errors,
+            format!(
+                "Refused to delete a folder during a whole-drive scan: {}",
+                path.display()
+            ),
+        );
+        return outcome;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            push_error(&mut outcome.errors, format!("{}: {error}", path.display()));
+            return outcome;
+        }
+    };
+    if !meta.is_dir() || crate::cleaner::is_link_like(&meta) {
+        outcome.skipped = outcome.skipped.saturating_add(1);
+        push_error(
+            &mut outcome.errors,
+            format!(
+                "Refused to delete a link or a path that is not a folder: {}",
+                path.display()
+            ),
+        );
+        return outcome;
+    }
+    let canonical = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error) => {
+            outcome.skipped = outcome.skipped.saturating_add(1);
+            push_error(&mut outcome.errors, format!("{}: {error}", path.display()));
+            return outcome;
+        }
+    };
+    let inside = canonical_roots
+        .iter()
+        .any(|root| canonical.starts_with(root) && canonical != *root);
+    let contains_root = canonical_roots
+        .iter()
+        .any(|root| root.starts_with(&canonical));
+    if !inside || contains_root {
+        outcome.skipped = outcome.skipped.saturating_add(1);
+        push_error(
+            &mut outcome.errors,
+            format!(
+                "Refused to delete a folder outside the scan locations or inside a protected scan location: {}",
+                path.display()
+            ),
+        );
+        return outcome;
+    }
+    let _ = delete_folder_tree(&canonical, 0, &mut outcome);
+    outcome
+}
+
+/// Remove one deleted file from the folder tree totals. Returns true when the
+/// file counted toward at least one scanned root.
+pub fn usage_remove_file(usage: &mut UsageScan, path: &Path, size: u64) -> bool {
+    fn descend(node: &mut UsageNode, path: &Path, size: u64) {
+        node.size = node.size.saturating_sub(size);
+        node.files = node.files.saturating_sub(1);
+        for child in node.children.iter_mut() {
+            if path.starts_with(&child.path) {
+                descend(child, path, size);
+            }
+        }
+    }
+    let mut roots_hit = 0u64;
+    for root in usage.roots.iter_mut() {
+        if path.starts_with(&root.path) {
+            descend(root, path, size);
+            roots_hit += 1;
+        }
+    }
+    if roots_hit > 0 {
+        usage.total_bytes = usage
+            .total_bytes
+            .saturating_sub(size.saturating_mul(roots_hit));
+        usage.total_files = usage.total_files.saturating_sub(roots_hit);
+    }
+    roots_hit > 0
+}
+
+/// Remove a deleted folder and its whole subtree from the folder tree.
+pub fn usage_remove_node(usage: &mut UsageScan, path: &Path) -> bool {
+    fn remove(nodes: &mut Vec<UsageNode>, path: &Path) -> Option<(u64, u64)> {
+        if let Some(index) = nodes.iter().position(|node| node.path == path) {
+            let node = nodes.remove(index);
+            return Some((node.size, node.files));
+        }
+        for node in nodes.iter_mut() {
+            if let Some((size, files)) = remove(&mut node.children, path) {
+                node.size = node.size.saturating_sub(size);
+                node.files = node.files.saturating_sub(files);
+                return Some((size, files));
+            }
+        }
+        None
+    }
+    let mut removed = false;
+    let mut total_size = 0u64;
+    let mut total_files = 0u64;
+    while let Some((size, files)) = remove(&mut usage.roots, path) {
+        removed = true;
+        total_size = total_size.saturating_add(size);
+        total_files = total_files.saturating_add(files);
+    }
+    if removed {
+        usage.total_bytes = usage.total_bytes.saturating_sub(total_size);
+        usage.total_files = usage.total_files.saturating_sub(total_files);
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -743,5 +1045,160 @@ mod tests {
         assert_eq!(outcome.skipped, 1);
         assert!(!inside_file.exists());
         assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn drive_labels_are_short() {
+        assert_eq!(drive_label(Path::new(r"C:\")), "Drive C:");
+        assert_eq!(drive_label(Path::new(r"d:\\")), "Drive d:");
+        assert_eq!(drive_label(Path::new("/tmp/scan")), "/tmp/scan");
+    }
+
+    #[test]
+    fn folder_delete_scope_checks_roots() {
+        let root = PathBuf::from("scan-root");
+        let sub = root.join("sub");
+        let deep = sub.join("deep");
+        let outside = PathBuf::from("elsewhere");
+        assert!(!folder_can_delete(&root, std::slice::from_ref(&root)));
+        assert!(folder_can_delete(&sub, std::slice::from_ref(&root)));
+        assert!(!folder_can_delete(&outside, std::slice::from_ref(&root)));
+        assert!(!folder_can_delete(&sub, &[root.clone(), sub.clone()]));
+        assert!(!folder_can_delete(&sub, &[root.clone(), deep.clone()]));
+        assert!(folder_can_delete(&deep, &[root.clone(), sub.clone()]));
+
+        let drive = PathBuf::from(r"C:\");
+        let documents = drive.join("Users").join("Ada").join("Documents");
+        let windows = drive.join("Windows");
+        assert!(is_filesystem_root(Path::new(r"C:\")));
+        assert!(is_filesystem_root(Path::new(r"C:/")));
+        assert!(is_filesystem_root(Path::new("\\\\?\\C:\\")));
+        assert!(is_filesystem_root(Path::new("/")));
+        assert!(!is_filesystem_root(&windows));
+        assert!(!is_filesystem_root(Path::new("/tmp/scan")));
+        assert!(!folder_can_delete(&windows, std::slice::from_ref(&drive)));
+        assert!(!folder_can_delete(&windows, &[drive.clone(), documents.clone()]));
+        assert!(!folder_can_delete(&documents, &[drive.clone(), documents.clone()]));
+        assert!(!folder_can_delete(
+            &documents.join("sub"),
+            &[drive.clone(), documents.clone()]
+        ));
+        assert!(!folder_can_delete(&drive.join("Program Files"), &[drive]));
+    }
+
+    #[test]
+    fn delete_folder_refuses_whole_drive_scan() {
+        let tree = TempTree::new("whole-drive-folder");
+        let target = tree.root.join("target");
+        let file = tree.write("target/keep.bin", b"keep");
+        let outcome = delete_folder_in_roots(&target, &[PathBuf::from(r"C:\"), tree.root.clone()]);
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.skipped, 1);
+        assert!(target.exists());
+        assert!(file.exists());
+        assert!(outcome.errors.iter().any(|error| error.contains("whole-drive")));
+    }
+
+    #[test]
+    fn delete_folder_removes_files_and_subfolders() {
+        let root = TempTree::new("folder-delete");
+        let target = root.root.join("target");
+        let payload = vec![b'z'; 2048];
+        let nested = root.write("target/nested/deep.bin", &payload);
+        let top = root.write("target/top.bin", &payload);
+        let keep = root.write("keep.bin", b"stay");
+        let outcome = delete_folder_in_roots(&target, std::slice::from_ref(&root.root));
+        assert_eq!(outcome.deleted, 2);
+        assert_eq!(outcome.freed_bytes, 4096);
+        assert_eq!(outcome.skipped, 0);
+        assert!(!target.exists());
+        assert!(!nested.exists() && !top.exists());
+        assert!(keep.exists());
+    }
+
+    #[test]
+    fn delete_folder_refuses_protected_paths() {
+        let root = TempTree::new("folder-guard");
+        let parent = root.root.join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).expect("create child root");
+        let file = root.write("parent/child/keep.bin", b"keep");
+        let as_root = delete_folder_in_roots(&root.root, std::slice::from_ref(&root.root));
+        assert_eq!(as_root.deleted, 0);
+        assert!(as_root.skipped >= 1);
+        assert!(root.root.exists());
+        let as_ancestor = delete_folder_in_roots(&parent, &[root.root.clone(), child.clone()]);
+        assert_eq!(as_ancestor.deleted, 0);
+        assert!(as_ancestor.skipped >= 1);
+        assert!(file.exists());
+        let outside_root = TempTree::new("folder-outside");
+        let outside = delete_folder_in_roots(&outside_root.root, std::slice::from_ref(&root.root));
+        assert_eq!(outside.deleted, 0);
+        assert!(outside.skipped >= 1);
+        assert!(outside_root.root.exists());
+    }
+
+    #[test]
+    fn usage_totals_follow_deleted_file_and_folder() {
+        let tree = TempTree::new("usage-delete");
+        let loose = tree.write("loose.bin", &[0u8; 100]);
+        tree.write("sub/inner.bin", &[0u8; 300]);
+        let cancel = AtomicBool::new(false);
+        let mut usage = scan_usage(&[tree.root.clone()], &cancel);
+        assert!(usage_remove_file(&mut usage, &loose, 100));
+        assert_eq!(usage.total_bytes, 300);
+        assert_eq!(usage.total_files, 1);
+        assert_eq!(usage.roots[0].size, 300);
+        assert_eq!(usage.roots[0].files, 1);
+        let sub = tree.root.join("sub");
+        assert!(usage_remove_node(&mut usage, &sub));
+        assert_eq!(usage.total_bytes, 0);
+        assert_eq!(usage.total_files, 0);
+        assert_eq!(usage.roots[0].size, 0);
+        assert!(usage.roots[0].children.is_empty());
+    }
+
+    #[test]
+    fn nested_roots_are_normalized() {
+        let outer = PathBuf::from("scan-root");
+        let inner = outer.join("inner");
+        let deep = inner.join("deep");
+        let other = PathBuf::from("other-root");
+        let roots = normalize_roots(vec![
+            inner.clone(),
+            outer.clone(),
+            deep,
+            other.clone(),
+            inner,
+        ]);
+        assert_eq!(roots, vec![outer, other]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_folder_skips_junctions_and_keeps_target() {
+        use std::os::windows::process::CommandExt;
+        let tree = TempTree::new("folder-junction");
+        let target = tree.root.join("target");
+        let outside = tree.root.join("outside");
+        fs::create_dir_all(&target).expect("create target");
+        fs::create_dir_all(&outside).expect("create outside");
+        tree.write("target/keep.bin", b"inside");
+        let victim = tree.write("outside/victim.txt", b"victim");
+        let link = target.join("link");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .creation_flags(0x0800_0000)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "could not create test junction");
+        let outcome = delete_folder_in_roots(&target, std::slice::from_ref(&tree.root));
+        assert_eq!(outcome.deleted, 1);
+        assert!(outcome.skipped >= 1);
+        assert!(victim.exists(), "junction target must stay intact");
+        assert!(target.exists(), "folder with a skipped junction stays");
+        let _ = fs::remove_dir(&link);
     }
 }

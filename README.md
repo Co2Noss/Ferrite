@@ -75,7 +75,7 @@ $${\color{orange}Download \space \color{gray}ferrite.exe}$$
 Invoke-WebRequest https://github.com/Co2Noss/Ferrite/releases/latest/download/ferrite.exe -OutFile ferrite.exe -UseBasicParsing # saves ferrite.exe to the current folder
 ```
 
-Or grab the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Noss/Ferrite/releases/latest). It is one portable file, so there is nothing to install. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`. The [project website](https://co2noss.github.io/Ferrite/) is built from this repository and has the feature list, screenshots, and latest download.
+Or grab the latest `ferrite.exe` from the [Releases page](https://github.com/Co2Noss/Ferrite/releases/latest). It is one portable file, so there is nothing to install. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`. The [project website](https://co2noss.github.io/Ferrite/) is built from this repository and has an interactive preview, the feature list, screenshots, and latest download.
 
 ## 🛡️ VirusTotal
 
@@ -156,7 +156,9 @@ Click a screenshot or its caption to enlarge it in place. Click the caption agai
 
 - Right-click empty page space for actions that fit that page, such as refresh, scan, clean, or start and stop the speed test.
 - Right-click rows in Processes, Uninstaller, Startup, BSOD, Disk tools, and Files for item actions and copy commands. The clicked item stays selected.
-- Use the sidebar chevron to fold the 220 px sidebar down to a 64 px icon rail. Hover an icon for its page name. The shield at the bottom shows your access level and, for standard users, how to run as administrator.
+- The sidebar groups tools under **Home** (Overview), **Diagnostics & Repair** (Diagnostics, BSOD analyzer, System Restore, Event log), **Disk & Cleanup** (Cleaner, Disk tools, Files, Uninstaller), **Security & Monitoring** (Security, Processes), and **Performance & Network** (Startup, RAM booster, Network).
+- Use the sidebar chevron to fold the 220 px sidebar down to a 64 px icon rail. Hover an icon for its page name. The shield at the bottom shows your access level and, for standard users, how to run as administrator. The list scrolls at short window heights, with a visible scroll bar when more tools are below.
+- Ferrite follows the Windows light or dark setting. The dark theme uses flat charcoal surfaces with rust and cyan accents. The sidebar and controls match the website preview: grouped uppercase headings, a copper-tinted active row with a thin copper border and a 3 px left copper bar, an amber shield tile for standard users, a flat inset page, 12 px cards, a 16 px top bar and hero, solid rust primary buttons with dark text, and muted secondary surfaces.
 
 ### Storage freed total
 
@@ -181,6 +183,18 @@ Click a screenshot or its caption to enlarge it in place. Click the caption agai
 - Reads System event log bug checks (Event ID 1001) and lists crash dumps in `C:\Windows\Minidump` and `C:\Windows\MEMORY.DMP`, with stop code explanations and dump header times.
 - **Analyze with WinDbg** runs installed `kd.exe` on an explicit click with `-z <dump> -y <local symbols folder> -c "!analyze -v;q"`, a 180-second timeout, and cancel support. It uses local symbols only and downloads nothing.
 - `Unknown_Image` and `ANALYSIS_INCONCLUSIVE` never name a driver. Dumps under `C:\Windows` may need Administrator rights. Nothing is uploaded.
+
+### System Restore
+
+- Lists restore points from Windows with description, date, and type, newest first (up to 50).
+- **Create restore point…** asks for a name and opens a confirmation dialog, then creates a manual restore point with `SRSetRestorePointW`. **Restore to this point…** asks for confirmation, warns that Windows restarts, and calls `SystemRestore.Restore`. **Turn on System Protection…** turns on System Protection for the system drive after confirmation.
+- Listing points, creating a point, restoring, and turning on System Protection need Administrator rights. Creating and restoring also need System Protection turned on for the system drive. Ferrite never creates or restores a point without your click and confirmation, and uploads nothing.
+
+### Event log & reliability
+
+- **Event log** shows up to 120 events from the System and Application logs with hidden `wevtutil.exe`. It reads Critical, Error, and Warning events, then keeps the ones that need attention first, then worth checking, then not translated yet, and fills the rest with usually harmless events, so a burst of routine errors or warnings cannot hide real problems. Each event gets a plain-English note: what happened, why it matters, and what to try. Filter by Needs attention, Worth checking, Usually harmless, or Not translated yet. Open **Event details** for the raw Windows fields.
+- **Reliability history** reads the hourly Windows Reliability Monitor score (0 to 10, about the last 7 days) and recent problem records through local WMI queries. It charts the score and explains each problem record in plain English. Successful updates and app installs are left out.
+- Translations come from a fixed built-in list of common Windows events. Events outside that list are marked Not translated yet instead of guessed. Ferrite only reads these logs: it never clears or edits them and uploads nothing. Reading the logs needs no Administrator rights.
 
 ### Disk tools
 
@@ -209,8 +223,8 @@ Every location is measured before deletion. Cleaning asks for confirmation and r
 
 ### Files, duplicates, and app caches
 
-- **Large files & usage:** choose folders and scan for a folder tree with `% of Parent`, total size, file count, and a clickable treemap. Switch to **Large files list** (50 MB to 1 GB minimum) and **Open folder** in File Explorer. Scans only read metadata and skip links.
-- **Duplicate files:** files below 1 KB are skipped. Same-size files are compared by SHA-256. The first copy stays, the others are preselected, and **Delete selected** asks for confirmation. Deletion is permanent, locked files are skipped, and paths outside the scanned folders or links are refused.
+- **Large files & usage:** tick user folders and, if you want, pick one local drive from the **Whole drive** dropdown, which starts at **None**. Select **Scan locations** to build a folder tree with `% of Parent`, total size, file count, and a clickable treemap. Whole-drive scans can take a while and read metadata only. When a whole drive is selected, **Delete folder…** is turned off so a scan cannot remove a system or user folder tree by mistake; single files can still be deleted after confirmation. Switch to **Large files list** (50 MB to 1 GB minimum) and **Open folder** in File Explorer. Right-click a folder, map block, or large file to show it in File Explorer, copy its path, or delete it. Deletion is permanent, asks for confirmation, and skips locked files and links. It refuses scan locations, folders that contain another scan location, and paths outside the scanned locations. Scans only read metadata and skip links. Unreadable folders and items over the scan limit are skipped and noted.
+- **Duplicate files:** uses the same user folders and optional **Whole drive** choice, then **Scan for duplicates**. Files below 1 KB are skipped. Same-size files are compared by SHA-256. The first copy stays, the others are preselected, and **Delete selected** asks for confirmation. Deletion is permanent, locked files are skipped, and paths outside the scanned locations or links are refused.
 - **App caches:** **Scan caches**, pick folders, then **Clear selected** and confirm. Folders are kept; only contents are removed. Caches cover Windows internet cache, crash dumps, Edge, Chrome, Brave, Vivaldi, and Opera web caches, NVIDIA shader cache, Epic Games Launcher, Ubisoft Connect, and Battle.net caches, downloaded installers, per-user Package Cache, and machine Package Cache (Administrator required).
 - **Privacy cleaner:** built-in list for Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Discord, Slack, Teams (classic), Spotify, and Steam. Scan selected apps, pick Cache, Cookies & sign-ins, or Browsing history, then confirm. Clearing cookies signs you out and history cannot be recovered. Links are skipped and cache folders stay.
 
@@ -262,7 +276,7 @@ Free API keys have low request quotas. When VirusTotal answers HTTP 429, Ferrite
 - A working OpenGL driver for the `glow` renderer.
 - Internet access for VirusTotal lookups and the optional Speedtest.net test.
 - For building: Rust stable 1.80 or newer with the MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio 2022 Build Tools with the **Desktop development with C++** workload, and a Windows 10/11 SDK.
-- Ferrite asks for Administrator rights through the normal UAC prompt when it starts. If you decline, it opens as a standard user. Admin rights are needed for per-process network rates, ending elevated processes, machine installer cache cleanup, all-users startup entries, adapter changes, S.M.A.R.T. thresholds, some USB drive bridges, BitLocker status, and the Security quick scan.
+- Ferrite asks for Administrator rights through the normal UAC prompt when it starts. If you decline, it opens as a standard user. Admin rights are needed for per-process network rates, ending elevated processes, machine installer cache cleanup, all-users startup entries, adapter changes, S.M.A.R.T. thresholds, some USB drive bridges, BitLocker status, the Security quick scan, and System Restore (listing, creating, and restoring points, and turning on System Protection). Reading event logs and reliability history needs no Administrator rights.
 - Only one copy of Ferrite runs at a time in a Windows session. A second launch exits without opening another window, including during the UAC handoff.
 
 ## 🔨 Build and run
@@ -302,13 +316,18 @@ The project website runs at <https://co2noss.github.io/Ferrite/> and is deployed
 
 The workflow rebuilds and deploys the site when changes reach `main` (app source, `Cargo.toml`, `README.md`, `CONTRIBUTING.md`, `assets/`, `docs/screenshots/`, or `site/`), when the Windows build workflow finishes, and when a release is published. You can also start it by hand from the **Actions** tab.
 
+The page uses a local rust-and-cyan landing layout with dark and light themes: a sticky top bar, a hero with a version badge and an interactive dashboard preview, **Why Ferrite?** cards, feature cards from `README.md`, screenshots and videos, Quick Start build commands, release and download data, and a footer. All styles and scripts ship with the site. It loads no external fonts, CDNs, trackers, analytics, or third-party scripts.
+
 The page builds itself from repository data:
 
 - **Features:** every `###` heading under the **Features** section in `README.md` becomes a feature card, and its details come from that section. New headings since the last release get a **New in vX.Y.Z** badge. Add a `summary` and `icon` under `features` in `site/content.json` to tune a card.
-- **About sections:** the **Why the Name Ferrite?** and **The Swiss Army Knife for Windows 11** sections in `README.md` become the two About cards.
+- **Browser preview:** the **#preview** section is a sample-data dashboard built by `site/build.mjs`, with behavior in `site/static/demo.js`. Its sidebar uses the same five tool groups as the app. You can switch sidebar pages and try sample controls; actions are labelled as preview-only and never touch your PC. Preview data stays in page memory, and the page keeps a static fallback without JavaScript.
+- **About sections:** the **Why the Name Ferrite?** and **The Swiss Army Knife for Windows 11** sections in `README.md` become the **Why Ferrite?** cards.
+- **Quick Start:** shows the real clone and build commands from this repository with a copy button.
 - **Screenshots and videos:** every image in `docs/screenshots/` appears in the gallery. Clips in `site/media/` appear under **In action**. Titles, captions, and screenshot order come from `site/content.json`. Read `site/media/README.md` before you add a clip.
 - **Download and release history:** the latest release, `ferrite.exe` size, release notes, and earlier releases come from the GitHub Releases API. If the API cannot be reached, the build falls back to local version and tag data.
 - **Links:** the sponsor link lives under `links.sponsor` in `site/content.json`. Repository, issue, contributing guide, license, and release links come from `repo`. Set `siteUrl` when the site moves to a custom domain.
+- **Theme and access:** the dark palette is the base. The page follows your system light or dark setting until you use the header button; that choice stays in browser `localStorage`. The page supports phone widths, keyboard use, screen readers, and reduced motion.
 
 To check the README parsing that the site relies on, run `node site/test_readme.mjs`. To preview the site locally, run `node site/build.mjs` with Node.js 18 or newer. No packages need to be installed. Open `_site/index.html` to see it. The script prints the feature, screenshot, media, and release counts it found. Git ignores the built `_site/` folder; the workflow runs the parser test and uploads the built site as the Pages artifact.
 
@@ -346,6 +365,9 @@ src/main.rs, src/lib.rs    Entry point and module exports
 src/ui.rs                  egui interface and background worker orchestration
 src/diagnostics.rs         DISM, SFC, dxdiag, and mdsched runners
 src/bsod.rs                Bug check history, dump listing, and local WinDbg parsing
+src/restore.rs             System Restore listing, create, restore, and System Protection
+src/eventlog.rs            Event log and reliability reader with plain-English translator
+src/wmiutil.rs             Shared read-only WMI helpers
 src/disk.rs                Drive details, S.M.A.R.T./NVMe, health rating, history, defrag/TRIM
 src/security.rs            Security checks and the explicit Defender quick scan
 src/cleaner.rs             Cleanup categories, scan/clean engine, and root guards

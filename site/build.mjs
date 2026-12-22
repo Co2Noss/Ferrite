@@ -571,41 +571,584 @@ function changeGroupHtml(title, items, kind) {
   </div>`;
 }
 
-const heroShot = screenshots.find((shot) => shot.key === 'overview') || screenshots[0] || null;
-const galleryMedia = mediaItems.filter((item) => !item.isVideo);
-const videoMedia = mediaItems.filter((item) => item.isVideo);
-const hasMedia = mediaItems.length > 0;
-const hasScreenshotsSection = screenshots.length > 0 || hasMedia;
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Interactive browser preview (sample data only; behavior lives in static/demo.js)
 
-const heroVisual = heroShot
-  ? `<div class="hero-visual">
-      <div class="hero-glow" aria-hidden="true"></div>
-      <figure class="screen-frame">
-        <img src="${escapeHtml(heroShot.src)}" alt="${escapeHtml(itemAlt(heroShot))}"${heroShot.width && heroShot.height ? ` width="${heroShot.width}" height="${heroShot.height}"` : ''} fetchpriority="high" decoding="async">
-      </figure>
-      ${featureCards.length ? `<div class="hero-chip hero-chip--count">${icon('sparkles')}<span><strong>${featureCards.length} sections</strong>, one small window</span></div>` : ''}
-      <div class="hero-chip hero-chip--local">${icon('shield')}<span><strong>Stays on your PC</strong> · no telemetry</span></div>
-    </div>`
-  : '';
+function demoSizeLabel(mb) {
+  return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${Math.round(mb)} MB`;
+}
+
+function demoSwitchHtml(group, item) {
+  return `<div class="demo-row">
+  <span class="demo-row-copy"><strong>${escapeHtml(item.name)}</strong><span>${escapeHtml(item.detail)}</span></span>
+  <button class="demo-switch" type="button" role="switch" aria-checked="${item.defaultOn ? 'true' : 'false'}" aria-label="${escapeHtml(item.name)}" data-demo-switch="${escapeHtml(group)}" data-demo-key="${escapeHtml(item.key)}"${item.impact !== undefined ? ` data-demo-impact="${item.impact}"` : ''} data-demo-default="${item.defaultOn ? 'on' : 'off'}">
+    <span class="demo-switch-track" aria-hidden="true"><span class="demo-switch-thumb"></span></span>
+    <span class="demo-switch-label" aria-hidden="true">${item.defaultOn ? 'On' : 'Off'}</span>
+  </button>
+</div>`;
+}
+
+const demoCleanItems = [
+  { key: 'user-temp', name: 'User Temp', detail: 'Temporary files created by your apps and Windows.', mb: 412, defaultOn: true },
+  { key: 'windows-temp', name: 'Windows Temp', detail: 'System-wide temporary files in the Windows Temp folder. Requires Administrator.', mb: 1106, defaultOn: true },
+  { key: 'windows-update-cache', name: 'Windows Update Cache', detail: 'Downloaded Windows Update files in the SoftwareDistribution Download folder. Requires Administrator.', mb: 2662, defaultOn: false },
+  { key: 'prefetch', name: 'Prefetch', detail: 'Windows startup and application prefetch data. Requires Administrator.', mb: 96, defaultOn: false },
+  { key: 'shader-cache', name: 'DirectX Shader Cache', detail: 'Compiled DirectX shader cache for the current user (D3DSCache).', mb: 188, defaultOn: false },
+];
+const demoCleanDefaultTotal = demoCleanItems
+  .filter((item) => item.defaultOn)
+  .reduce((sum, item) => sum + item.mb, 0);
+const demoCleanRows = demoCleanItems
+  .map(
+    (item) => `<label class="demo-row demo-check-row" data-demo-clean data-demo-key="${escapeHtml(item.key)}" data-demo-mb="${item.mb}">
+  <input class="demo-check-input" type="checkbox"${item.defaultOn ? ' checked' : ''}>
+  <span class="demo-check-box" aria-hidden="true">${icon('check')}</span>
+  <span class="demo-row-copy"><strong>${escapeHtml(item.name)}</strong><span>${escapeHtml(item.detail)}</span></span>
+  <span class="demo-size" data-demo-size>${demoSizeLabel(item.mb)}</span>
+</label>`,
+  )
+  .join('\n');
+
+const demoSecurityChecks = [
+  { name: 'Microsoft Defender antivirus', detail: 'Antivirus is on and real-time protection is watching files (sample).', state: 'Good' },
+  { name: 'Real-time protection', detail: 'Definition age: 2 days (sample).', state: 'Good' },
+  { name: 'Windows Firewall', detail: 'Domain, private, and public profiles are all on (sample).', state: 'Good' },
+  { name: 'Secure Boot', detail: 'Secure Boot is enabled on this sample device.', state: 'Good' },
+  { name: 'User Account Control', detail: 'Administrator approval prompts are on (sample).', state: 'Good' },
+  { name: 'BitLocker drive encryption', detail: 'The system drive is encrypted and protection is on (sample).', state: 'Good' },
+  { name: 'Windows Update', detail: '1 quality update is pending (sample).', state: 'Check' },
+];
+const demoSecurityRows = demoSecurityChecks
+  .map(
+    (item) => `<div class="demo-row">
+  <span class="demo-row-copy"><strong>${escapeHtml(item.name)}</strong><span>${escapeHtml(item.detail)}</span></span>
+  <span class="demo-pill demo-pill--${item.state === 'Good' ? 'good' : 'check'}">${escapeHtml(item.state)}</span>
+</div>`,
+  )
+  .join('\n');
+
+const demoStartupApps = [
+  { key: 'clouddrive', name: 'CloudDrive Sync', impact: 4.1, defaultOn: true },
+  { key: 'gamelauncher', name: 'Game Launcher Helper', impact: 3.2, defaultOn: true },
+  { key: 'rgbservice', name: 'RGB Lighting Service', impact: 2.4, defaultOn: true },
+  { key: 'chattray', name: 'Chat App Tray', impact: 1.6, defaultOn: true },
+  { key: 'vpnhelper', name: 'VPN Auto-Connect', impact: 2.2, defaultOn: false },
+].map((item) => ({
+  ...item,
+  detail: `${item.impact >= 3 ? 'High' : item.impact >= 2 ? 'Medium' : 'Low'} startup impact · starts with Windows (sample entry)`,
+}));
+const demoStartupRows = demoStartupApps.map((item) => demoSwitchHtml('startup', item)).join('\n');
+
+const demoNetworkTweaks = [
+  { key: 'low-latency', name: 'Low-latency TCP tweak', detail: 'Adds TcpAckFrequency=1, TCPNoDelay=1, and TcpDelAckTicks=0 to the sample adapter. A restart or adapter reset may be needed.', defaultOn: false },
+  { key: 'autotuning', name: 'Reset TCP autotuning to normal', detail: 'Sets Windows TCP receive-window autotuning back to normal for the sample PC.', defaultOn: false },
+  { key: 'flush-dns', name: 'Flush DNS cache', detail: 'Clears the sample DNS resolver cache so names are looked up again.', defaultOn: false },
+];
+const demoNetworkRows = demoNetworkTweaks.map((item) => demoSwitchHtml('network', item)).join('\n');
+
+const demoQuickTasks = [
+  {
+    label: 'DISM / RestoreHealth',
+    desc: 'Repair the Windows component store',
+    cmd: 'DISM /Online /Cleanup-Image /RestoreHealth',
+    icon: 'wrench',
+  },
+  {
+    label: 'sfc /scannow',
+    desc: 'Verify and repair protected system files',
+    cmd: 'sfc /scannow',
+    icon: 'terminal',
+  },
+  {
+    label: 'dxdiag',
+    desc: 'Write a DirectX diagnostic report',
+    cmd: 'dxdiag /t report.txt',
+    icon: 'monitor',
+  },
+  {
+    label: 'Memory Diagnostic',
+    desc: 'Check RAM with Windows Memory Diagnostic',
+    cmd: 'mdsched.exe',
+    icon: 'cpu',
+  },
+];
+const demoQuickRows = demoQuickTasks
+  .map(
+    (task) => `<button class="quick-task" type="button" data-demo-quick="${escapeHtml(task.cmd)}" data-demo-quick-label="${escapeHtml(task.label)}">
+  <span class="quick-icon" aria-hidden="true">${icon(task.icon)}</span>
+  <span class="quick-copy"><strong>${escapeHtml(task.label)}</strong><span>${escapeHtml(task.desc)}</span></span>
+  <span class="mini-state">Not run</span>
+</button>`,
+  )
+  .join('\n');
+
+const demoProcessRows = [
+  { name: 'ferrite.exe', pid: '10412', cpu: '0.8%', ram: '48 MB' },
+  { name: 'explorer.exe', pid: '3108', cpu: '1.2%', ram: '112 MB' },
+  { name: 'svchost.exe', pid: '2480', cpu: '0.1%', ram: '16 MB' },
+  { name: 'chrome.exe', pid: '11904', cpu: '2.4%', ram: '684 MB' },
+];
+const demoProcessTableRows = demoProcessRows
+  .map(
+    (row) => `<tr>
+  <td>${escapeHtml(row.name)}</td>
+  <td>${escapeHtml(row.pid)}</td>
+  <td>${escapeHtml(row.cpu)}</td>
+  <td>${escapeHtml(row.ram)}</td>
+  <td><span class="demo-pill demo-pill--neutral">Not checked</span></td>
+</tr>`,
+  )
+  .join('\n');
+
+const previewGroups = [
+  {
+    label: 'Home',
+    items: [
+      {
+        key: 'overview',
+        label: 'Overview',
+        icon: 'home',
+        title: 'System overview',
+        subtitle: "Sample snapshot of Ferrite's home page. None of these numbers come from your PC.",
+      },
+    ],
+  },
+  {
+    label: 'Diagnostics & Repair',
+    items: [
+      {
+        key: 'diagnostics',
+        label: 'Diagnostics',
+        icon: 'wrench',
+        title: 'Repair & diagnostics',
+        subtitle: 'Run DISM, SFC, dxdiag, and Windows Memory Diagnostic and watch the output as it comes in.',
+      },
+      {
+        key: 'bsod',
+        label: 'BSOD analyzer',
+        icon: 'alert',
+        title: 'BSOD analyzer',
+        subtitle: 'Look through Windows bug checks and crash dump files on this PC. Nothing gets uploaded.',
+      },
+      {
+        key: 'restore',
+        label: 'System Restore',
+        icon: 'history',
+        title: 'System Restore',
+        subtitle: 'See your restore points, create one before a change, or go back to an earlier point.',
+      },
+      {
+        key: 'eventlog',
+        label: 'Event log',
+        icon: 'list',
+        title: 'Event log & reliability',
+        subtitle: 'Read recent Windows errors and warnings in plain English. See what happened, what matters, and what to try.',
+      },
+    ],
+  },
+  {
+    label: 'Disk & Cleanup',
+    items: [
+      {
+        key: 'cleaner',
+        label: 'Cleaner',
+        icon: 'sparkles',
+        title: 'Cleanup',
+        subtitle: 'Measure temp files and caches first. Then delete only what you picked.',
+      },
+      {
+        key: 'disk',
+        label: 'Disk tools',
+        icon: 'hard-drive',
+        title: 'Disk tools',
+        subtitle: 'Check drive health, temperature, and S.M.A.R.T. or NVMe data on this PC. Nothing gets uploaded.',
+      },
+      {
+        key: 'files',
+        label: 'Files',
+        icon: 'folder',
+        title: 'Files, caches & privacy',
+        subtitle: 'Find big files and duplicates, clear app caches, and clean browser and app data.',
+      },
+      {
+        key: 'uninstaller',
+        label: 'Uninstaller',
+        icon: 'package',
+        title: 'Installed applications',
+        subtitle: 'Look through installed apps and start their official uninstallers.',
+      },
+    ],
+  },
+  {
+    label: 'Security & Monitoring',
+    items: [
+      {
+        key: 'security',
+        label: 'Security',
+        icon: 'shield',
+        title: 'Security checks',
+        subtitle: 'Check selected Windows security settings. Ferrite only reads them and never changes a thing.',
+      },
+      {
+        key: 'processes',
+        label: 'Processes',
+        icon: 'activity',
+        title: 'Processes & VirusTotal',
+        subtitle: 'See what is running and check executable hashes with VirusTotal when you ask.',
+      },
+    ],
+  },
+  {
+    label: 'Performance & Network',
+    items: [
+      {
+        key: 'startup',
+        label: 'Startup',
+        icon: 'power',
+        title: 'Startup apps',
+        subtitle: 'See what starts with Windows and switch entries on or off without deleting anything.',
+      },
+      {
+        key: 'ram',
+        label: 'RAM booster',
+        icon: 'cpu',
+        title: 'RAM booster',
+        subtitle: 'Trim cached RAM when you click, or let the booster do it when free memory runs low.',
+      },
+      {
+        key: 'network',
+        label: 'Network',
+        icon: 'globe',
+        title: 'Network optimizer',
+        subtitle: 'Check adapters, run a speed test, and change TCP settings.',
+      },
+    ],
+  },
+];
+
+const previewTabItems = previewGroups.flatMap((group) => group.items);
+
+const demoInfoPanels = {
+  diagnostics: {
+    cardTitle: 'Repair commands',
+    note: 'Sample commands only. Nothing runs in this browser preview. In the real app, DISM and SFC need Administrator rights.',
+    rows: [
+      { title: 'DISM /Online /Cleanup-Image /RestoreHealth', detail: 'Repairs the Windows component store and streams output live.', tag: 'Needs admin', tone: 'neutral' },
+      { title: 'sfc /scannow', detail: 'Checks protected system files and repairs what it can.', tag: 'Needs admin', tone: 'neutral' },
+      { title: 'dxdiag /t report.txt', detail: 'Writes a DirectX diagnostic report to the reports folder.', tag: 'No admin', tone: 'good' },
+      { title: 'mdsched.exe', detail: 'Windows Memory Diagnostic. Windows restarts to run it.', tag: 'Restart', tone: 'check' },
+    ],
+  },
+  bsod: {
+    cardTitle: 'Recent crash records',
+    note: 'Ferrite reads local bug check records and dump headers. It uploads nothing and downloads no symbols.',
+    rows: [
+      { title: 'Bug check 0x0000007E (sample)', detail: 'SYSTEM_THREAD_EXCEPTION_NOT_HANDLED · sample crash record', tag: 'Sample', tone: 'neutral' },
+      { title: 'Minidump 121026-12345-01.dmp (sample)', detail: 'Local dump listing with header timestamp', tag: 'Local only', tone: 'good' },
+    ],
+  },
+  restore: {
+    cardTitle: 'Sample restore points',
+    note: 'Creating or restoring a point needs Administrator rights and a confirmation. A restore restarts your PC and can remove apps and drivers added later.',
+    rows: [
+      { title: 'Before graphics driver update (sample)', detail: 'Sample point #84 · System image', tag: 'Sample', tone: 'neutral' },
+      { title: 'Before monthly updates (sample)', detail: 'Sample point #83 · Critical update', tag: 'Sample', tone: 'neutral' },
+    ],
+  },
+  eventlog: {
+    cardTitle: 'Sample event explanations',
+    note: 'Ferrite reads the System and Application logs, then explains common events in plain English. It never clears or uploads logs.',
+    rows: [
+      { title: 'WHEA-Logger · Event 17', detail: 'A corrected hardware error was recorded. Worth checking if it repeats.', tag: 'Worth checking', tone: 'cyan' },
+      { title: 'Windows Update Client · Event 20', detail: 'Windows Update installed an update successfully. Usually harmless.', tag: 'Usually harmless', tone: 'neutral' },
+      { title: 'DCOM · Event 10029', detail: 'A per-user server was denied locally. Routine on many PCs.', tag: 'Usually harmless', tone: 'neutral' },
+    ],
+  },
+  disk: {
+    cardTitle: 'Sample drive health',
+    note: 'Ferrite reads health, temperature, S.M.A.R.T. or NVMe data through Windows. Defragment and Trim ask first and use defrag.exe.',
+    rows: [
+      { title: 'Sample NVMe SSD · 1 TB', detail: 'Good · 32 °C · NVMe health log read from Windows', tag: 'Good', tone: 'good' },
+      { title: 'Sample SATA HDD · 4 TB', detail: 'Caution · Reallocated sector count reported by the drive', tag: 'Caution', tone: 'check' },
+    ],
+  },
+  files: {
+    cardTitle: 'Ways to clear space',
+    note: 'Scans only read metadata. File deletion is permanent, skips locked files and links, and never leaves the scanned locations. Folder deletion is off during whole-drive scans.',
+    rows: [
+      { title: 'Large files & usage', detail: 'Tick folders or pick one whole drive from a dropdown, then select Scan locations.', tag: 'Read-only scan', tone: 'good' },
+      { title: 'Duplicate files', detail: 'Uses the same folders and single-drive dropdown. Compares by size, then SHA-256. Delete asks first.', tag: 'Confirm first', tone: 'neutral' },
+      { title: 'App caches & privacy cleaner', detail: 'Clears cache contents, browser data, and app leftovers from fixed paths.', tag: 'Confirm first', tone: 'neutral' },
+    ],
+  },
+  uninstaller: {
+    cardTitle: 'Sample installed apps',
+    note: 'Ferrite lists apps from the Windows registry and starts the app’s own uninstaller after confirmation. It never deletes app files itself.',
+    rows: [
+      { title: 'Sample App A · 2.4.1', detail: 'Sample Publisher · installed 2026-01-15 · 64-bit view', tag: 'Sample', tone: 'neutral' },
+      { title: 'Sample App B · 1.0.0', detail: 'Sample Publisher · installed 2025-11-02 · 32-bit view', tag: 'Sample', tone: 'neutral' },
+    ],
+  },
+  ram: {
+    cardTitle: 'Sample memory snapshot',
+    note: 'Clear cached RAM trims working sets for processes Ferrite can open. It never closes apps. Booster settings stay on your PC.',
+    rows: [
+      { title: 'Physical memory · 42% in use (sample)', detail: '13.4 GB of 32 GB in use · 18.6 GB available', tag: 'Sample', tone: 'neutral' },
+      { title: 'Background booster off (sample)', detail: 'Optional: trim cached working sets while Ferrite is open when free memory drops.', tag: 'Off', tone: 'neutral' },
+    ],
+  },
+  processes: {
+    cardTitle: 'What the real page shows',
+    note: 'Ending or restarting a process asks for confirmation. Protected processes and hidden paths stay marked Unavailable.',
+    rows: [
+      { title: 'Apps and tree views', detail: 'CPU, memory, disk and network use, plus executable path and local SHA-256 hash.', tag: 'In the app', tone: 'cyan' },
+      { title: 'VirusTotal check', detail: 'Sends only the SHA-256 hash, with your key from Windows Credential Manager.', tag: 'On request', tone: 'neutral' },
+    ],
+  },
+};
+
+function previewInfoPanelHtml(item) {
+  const info = demoInfoPanels[item.key];
+  if (!info) return '';
+  const rows = info.rows
+    .map(
+      (row) => `<div class="demo-row">
+  <span class="demo-row-copy"><strong>${escapeHtml(row.title)}</strong><span>${escapeHtml(row.detail)}</span></span>
+  <span class="demo-pill demo-pill--${row.tone || 'neutral'}">${escapeHtml(row.tag)}</span>
+</div>`,
+    )
+    .join('\n');
+  return `<div class="preview-panel" role="tabpanel" id="preview-panel-${item.key}" aria-labelledby="preview-tab-${item.key}" data-demo-panel="${item.key}" hidden>
+  <div class="dash-card">
+    <div class="card-head"><h4>${escapeHtml(info.cardTitle)}</h4><span class="sample-tag">Sample data</span></div>
+    <div class="demo-list">${rows}</div>
+    <p class="sample-note">${icon('info')}<span>${escapeHtml(info.note)}</span></p>
+  </div>
+</div>`;
+}
+
+const previewTabButtons = previewGroups
+  .map(
+    (group) => `<div class="preview-group" role="presentation">
+  <div class="preview-group-label" aria-hidden="true">${escapeHtml(group.label)}</div>
+  ${group.items
+    .map(
+      (item) => `<button class="preview-tab${item.key === 'overview' ? ' is-active' : ''}" type="button" role="tab" id="preview-tab-${item.key}" aria-selected="${item.key === 'overview' ? 'true' : 'false'}" aria-controls="preview-panel-${item.key}" tabindex="${item.key === 'overview' ? '0' : '-1'}" data-demo-tab="${item.key}" data-demo-title="${escapeHtml(item.title)}" data-demo-subtitle="${escapeHtml(item.subtitle)}">${icon(item.icon)}<span>${escapeHtml(item.label)}</span></button>`,
+    )
+    .join('\n  ')}
+</div>`,
+  )
+  .join('\n');
+
+const overviewPanelHtml = `<div class="preview-panel is-active" role="tabpanel" id="preview-panel-overview" aria-labelledby="preview-tab-overview" data-demo-panel="overview">
+  <div class="kpi-grid">
+    <div class="kpi-card kpi-health">
+      <div class="gauge-wrap">
+        <svg class="gauge-svg" viewBox="0 0 64 64" aria-hidden="true">
+          <circle cx="32" cy="32" r="26" fill="none" stroke="var(--surface-3)" stroke-width="6" />
+          <circle cx="32" cy="32" r="26" fill="none" stroke="url(#gaugeGrad)" stroke-width="6" stroke-linecap="round" stroke-dasharray="163.36" stroke-dashoffset="6.5" transform="rotate(-90 32 32)" />
+          <defs><linearGradient id="gaugeGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#e86c3a" /><stop offset="100%" stop-color="#3bb2b8" /></linearGradient></defs>
+        </svg>
+        <span class="gauge-value">96%</span>
+      </div>
+      <div>
+        <div class="kpi-label">System health</div>
+        <div class="kpi-state">Healthy (sample)</div>
+        <div class="kpi-foot">No scan ran in this preview</div>
+      </div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-top">
+        <div><div class="kpi-label">CPU usage</div><div class="kpi-value">14% <span>4.1 GHz</span></div></div>
+        <span class="mini-tag">Sample</span>
+      </div>
+      <svg class="sparkline" viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 24 L15 22 L30 25 L45 18 L60 20 L75 12 L90 19 L105 16 L120 14 L120 30 L0 30 Z" fill="var(--cyan)" fill-opacity="0.12" />
+        <path d="M0 24 L15 22 L30 25 L45 18 L60 20 L75 12 L90 19 L105 16 L120 14" fill="none" stroke="var(--cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <div class="kpi-foot">42 °C · 24 threads (sample)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-top">
+        <div><div class="kpi-label">Memory (RAM)</div><div class="kpi-value">42% <span>13.4 / 32 GB</span></div></div>
+        <span class="mini-tag">Sample</span>
+      </div>
+      <div class="progress-track" aria-hidden="true"><span class="progress-fill progress-fill--warm" style="width:42%"></span></div>
+      <div class="kpi-foot">DDR5 · 5200 MT/s (sample)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-top">
+        <div><div class="kpi-label">System storage</div><div class="kpi-value">76% <span>Free</span></div></div>
+        <span class="mini-tag">Sample</span>
+      </div>
+      <div class="progress-track" aria-hidden="true"><span class="progress-fill progress-fill--cyan" style="width:24%"></span></div>
+      <div class="kpi-foot">1.2 TB / 2.0 TB · no errors (sample)</div>
+    </div>
+  </div>
+
+  <div class="dash-grid">
+    <div class="dash-card">
+      <div class="card-head"><h4>${icon('wrench')} Quick maintenance &amp; repairs</h4><span class="sample-tag">Preview only</span></div>
+      <div class="quick-grid">${demoQuickRows}</div>
+      <p class="sample-status" role="status" aria-live="polite" data-demo-quick-status>Preview only. Pick a task to see the local command Ferrite would run. Nothing runs here.</p>
+    </div>
+    <div class="dash-card">
+      <div class="card-head"><h4>${icon('sparkles')} Disk clutter &amp; junk</h4><span class="sample-tag">Sample</span></div>
+      <p class="clutter-copy"><strong data-demo-sample-freed>3.41 GB</strong> freed total <span>·</span> <em data-demo-sample-recoverable>2.1 GB</em> recoverable (sample)</p>
+      <div class="clutter-bar" aria-hidden="true"><span class="seg-rust" style="width:55%"></span><span class="seg-amber" style="width:28%"></span><span class="seg-cyan" style="width:17%"></span></div>
+      <div class="clutter-legend"><span>Temp 1.2G</span><span>Shader 0.6G</span><span>Logs 0.3G</span></div>
+      <button class="btn-preview-clean" type="button" data-demo-clean-temp>Clean sample files</button>
+      <p class="sample-status" role="status" aria-live="polite" data-demo-clean-temp-status>Sample numbers only. Nothing on your PC changes.</p>
+    </div>
+  </div>
+
+  <div class="dash-card">
+    <div class="card-head"><h4>${icon('shield')} Sample security &amp; process monitor</h4><span class="sample-tag">Sample rows · not checked</span></div>
+    <div class="table-scroll">
+      <table class="sample-table">
+        <thead><tr><th>Process</th><th>PID</th><th>CPU</th><th>RAM</th><th>VirusTotal status</th></tr></thead>
+        <tbody>${demoProcessTableRows}</tbody>
+      </table>
+    </div>
+    <p class="sample-note">${icon('info')}<span>Sample rows only. In the real app, VirusTotal checks send only a SHA-256 hash with your own API key, and only when you ask.</span></p>
+  </div>
+</div>`;
+
+const cleanerPanelHtml = `<div class="preview-panel" role="tabpanel" id="preview-panel-cleaner" aria-labelledby="preview-tab-cleaner" data-demo-panel="cleaner" hidden>
+  <div class="dash-card">
+    <div class="card-head"><h4>${icon('sparkles')} Cleaner categories</h4><span class="sample-tag">Sample data</span></div>
+    <div class="demo-toolbar">
+      <div class="demo-stats">
+        <div class="demo-stat"><span>Selected now</span><strong data-demo-clean-total>${demoSizeLabel(demoCleanDefaultTotal)}</strong></div>
+        <div class="demo-stat"><span>Freed in this demo</span><strong data-demo-freed>0 MB</strong></div>
+      </div>
+      <button class="demo-btn" type="button" data-demo-select-all>Clear selection</button>
+    </div>
+    <div class="demo-list">${demoCleanRows}</div>
+    <div class="demo-actions">
+      <button class="demo-btn demo-btn--primary" type="button" data-demo-clean-scan>Scan preview</button>
+      <button class="demo-btn" type="button" data-demo-clean-run disabled>Clean preview</button>
+      <span class="demo-hint">Scan runs first so you can check the size, the same as the real Cleaner.</span>
+    </div>
+    <p class="demo-status" role="status" aria-live="polite" data-demo-clean-status>Nothing scanned yet in this preview.</p>
+  </div>
+</div>`;
+
+const securityPanelHtml = `<div class="preview-panel" role="tabpanel" id="preview-panel-security" aria-labelledby="preview-tab-security" data-demo-panel="security" hidden>
+  <div class="dash-card">
+    <div class="card-head"><h4>${icon('shield')} Security checks</h4><span class="sample-tag">Sample data</span></div>
+    <div class="demo-actions">
+      <button class="demo-btn demo-btn--primary" type="button" data-demo-security-run>Run check preview</button>
+      <span class="demo-hint" data-demo-security-time>Not checked yet in this preview.</span>
+    </div>
+    <div class="demo-list">${demoSecurityRows}</div>
+    <p class="demo-status" role="status" aria-live="polite" data-demo-security-status>The real Security page only reads settings. A Defender quick scan starts only when you click it.</p>
+  </div>
+</div>`;
+
+const startupPanelHtml = `<div class="preview-panel" role="tabpanel" id="preview-panel-startup" aria-labelledby="preview-tab-startup" data-demo-panel="startup" hidden>
+  <div class="dash-card">
+    <div class="card-head"><h4>${icon('power')} Startup apps</h4><span class="sample-tag">Sample entries</span></div>
+    <div class="demo-list">${demoStartupRows}</div>
+    <p class="demo-status" role="status" aria-live="polite" data-demo-startup-summary>Estimated startup time: 16.0s (sample).</p>
+  </div>
+</div>`;
+
+const networkPanelHtml = `<div class="preview-panel" role="tabpanel" id="preview-panel-network" aria-labelledby="preview-tab-network" data-demo-panel="network" hidden>
+  <div class="dash-card">
+    <div class="card-head"><h4>${icon('globe')} Network optimizer</h4><span class="sample-tag">Sample data</span></div>
+    <div class="demo-device">
+      <div class="demo-device-head"><span class="demo-device-icon" aria-hidden="true">${icon('globe')}</span><div><strong>Ethernet</strong><span>1 Gbps link · 192.0.2.24 (sample address)</span></div></div>
+      <dl class="demo-specs">
+        <div><dt>DNS resolver</dt><dd>From your router (sample)</dd></div>
+        <div><dt>TCP auto-tuning</dt><dd>Normal</dd></div>
+      </dl>
+    </div>
+    <div class="demo-list">${demoNetworkRows}</div>
+    <p class="demo-status" role="status" aria-live="polite" data-demo-network-summary>0 network actions on in this sample plan.</p>
+    <p class="sample-note">${icon('info')}<span>The real Network page can apply TCP settings, flush DNS, and run Speedtest.net tests. This preview only updates the sample switches.</span></p>
+  </div>
+</div>`;
+
+const infoPanelsHtml = previewTabItems
+  .filter((item) => demoInfoPanels[item.key])
+  .map(previewInfoPanelHtml)
+  .join('\n');
+
+const previewHtml = `<div class="preview-wrap" id="preview" aria-labelledby="preview-title">
+  <h2 id="preview-title" class="preview-title">Try Ferrite in your browser</h2>
+  <p class="preview-lead">Sample data only. Click the sidebar and controls to see how the app feels. Nothing here reads or changes your PC.</p>
+  <div class="app-demo" data-demo>
+    <div class="preview-shell">
+      <div class="preview-titlebar">
+        <div class="preview-title-left">
+          ${markLargePng ? '<img src="assets/mark-128.png" alt="" width="22" height="22">' : ''}
+          <span class="preview-titlebar-text">Ferrite <span class="preview-titlebar-extra">· The Swiss Army knife for Windows 11</span></span>
+        </div>
+        <div class="preview-title-right">
+          <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="preview-pill">Browser preview</span>
+        </div>
+      </div>
+      <div class="preview-body">
+        <aside class="preview-sidebar" aria-label="Preview navigation">
+          <div class="preview-brand">
+            ${markLargePng ? '<img src="assets/mark-128.png" alt="" width="30" height="30">' : ''}
+            <div><strong>Ferrite</strong><span>Swiss Army knife for Win11</span></div>
+          </div>
+          <div class="preview-nav" id="preview-nav" role="tablist" aria-label="Ferrite sections" aria-orientation="vertical">
+            ${previewTabButtons}
+          </div>
+          <div class="elevation-card">
+            <div class="elevation-head">
+              <span class="elevation-icon" aria-hidden="true">${icon('lock')}</span>
+              <div><strong>Standard user</strong><span>Limited access</span></div>
+            </div>
+            <button class="elevation-btn" type="button" data-demo-elevate>${icon('shield')}<span>Run as administrator</span></button>
+          </div>
+        </aside>
+        <div class="preview-main">
+          <div class="preview-head">
+            <div>
+              <h3 data-demo-title>System overview</h3>
+              <p data-demo-subtitle>Sample snapshot of Ferrite&rsquo;s home page. None of these numbers come from your PC.</p>
+            </div>
+            <div class="preview-head-tags">
+              <span class="preview-tag preview-tag--rust">Sample data</span>
+              <span class="preview-tag">Nothing touches your PC</span>
+            </div>
+          </div>
+          ${overviewPanelHtml}
+          ${cleanerPanelHtml}
+          ${securityPanelHtml}
+          ${startupPanelHtml}
+          ${networkPanelHtml}
+          ${infoPanelsHtml}
+        </div>
+      </div>
+      <div class="preview-statusbar">
+        <p>${icon('info')}<span><strong>Preview only.</strong> Sample data on this page. The real Ferrite app asks before it changes anything.</span></p>
+        <button class="preview-reset" type="button" data-demo-reset>Reset preview</button>
+      </div>
+    </div>
+  </div>
+  <p class="preview-footnote">${icon('info')}<span>This preview is HTML and JavaScript on this page. The real Ferrite app is a Windows program that asks before it changes anything. <a href="#download">Download it</a> when you want the real tools.</span></p>
+  <noscript><p class="preview-noscript">${icon('info')}<span>JavaScript is off, so this static sample shows only the Overview. The sidebar tabs, switches, and preview buttons need JavaScript.</span></p></noscript>
+</div>`;
 
 const heroSizeMeta = assetSize ? `${formatBytes(assetSize)} · ` : '';
 const heroReleaseLink = apiLatest
   ? `<a href="${escapeHtml(apiLatest.url)}" target="_blank" rel="noopener noreferrer">Release notes ${icon('external')}</a>`
   : `<a href="${escapeHtml(links.releases)}" target="_blank" rel="noopener noreferrer">All releases ${icon('external')}</a>`;
 
-const statsSection = `<section class="stats" aria-label="Ferrite quick facts">
-  <div class="container">
-    <dl class="stat-grid">
-      ${featureCards.length ? `<div class="stat"><dt>${featureCards.length}</dt><dd>feature sections listed below</dd></div>` : ''}
-      <div class="stat"><dt>1</dt><dd>portable .exe, nothing to install</dd></div>
-      <div class="stat"><dt>0</dt><dd>ads, trackers, or background services</dd></div>
-      <div class="stat"><dt>GPL-3.0</dt><dd>free and open source</dd></div>
-    </dl>
-  </div>
-</section>`;
+const galleryMedia = mediaItems.filter((item) => !item.isVideo);
+const videoMedia = mediaItems.filter((item) => item.isVideo);
+const hasMedia = mediaItems.length > 0;
+const hasScreenshotsSection = screenshots.length > 0 || hasMedia;
 
 function storyCardHtml(title, markdown, iconName) {
-  return `<article class="story-card reveal">
+  return `<article class="story-card glass-card reveal">
   <div class="feature-top">
     <span class="feature-icon" aria-hidden="true">${icon(iconName)}</span>
     <h3>${escapeHtml(title)}</h3>
@@ -615,12 +1158,12 @@ function storyCardHtml(title, markdown, iconName) {
 }
 
 const storySection = hasStory
-  ? `<section class="section" id="about" aria-labelledby="about-title">
+  ? `<section class="section" id="why-ferrite" aria-labelledby="why-title">
   <div class="container">
     <div class="section-head reveal">
-      <p class="eyebrow">About Ferrite</p>
-      <h2 id="about-title">Why it is called Ferrite</h2>
-      <p class="section-lead">Where the name comes from, and the pile of Windows chores this app is meant to replace.</p>
+      <p class="eyebrow">Why Ferrite</p>
+      <h2 id="why-title">Why <span class="accent-text">Ferrite</span>?</h2>
+      <p class="section-lead">Named for strength, clarity, and cutting out noise.</p>
     </div>
     <div class="story-grid">
       ${nameStory ? storyCardHtml('Why the Name Ferrite?', nameStory, 'zap') : ''}
@@ -631,12 +1174,12 @@ const storySection = hasStory
   : '';
 
 const featuresSection = featureCards.length
-  ? `<section class="section" id="features" aria-labelledby="features-title">
+  ? `<section class="section section-alt" id="features" aria-labelledby="features-title">
   <div class="container">
     <div class="section-head reveal">
       <p class="eyebrow">Features</p>
-      <h2 id="features-title">What Ferrite can do</h2>
-      <p class="section-lead">This list comes straight from the README every time the site rebuilds, so new tools and changes show up here with each release.</p>
+      <h2 id="features-title">Every tool in one window</h2>
+      <p class="section-lead">Repairs, cleanup, security checks, disk tools, and app management in one small app. This list comes from the README every time the site rebuilds.</p>
     </div>
     <div class="feature-grid">
       ${featureCards.map(featureCardHtml).join('\n')}
@@ -657,7 +1200,7 @@ const mediaBlock = hasMedia
   : '';
 
 const screenshotsSection = hasScreenshotsSection
-  ? `<section class="section section-alt" id="screenshots" aria-labelledby="screenshots-title">
+  ? `<section class="section" id="screenshots" aria-labelledby="screenshots-title">
   <div class="container">
     <div class="section-head reveal">
       <p class="eyebrow">${screenshots.length ? 'Screenshots' : 'Media'}</p>
@@ -704,10 +1247,10 @@ const releaseHistoryHtml = releaseHistory.length
     </aside>`
   : '';
 
-const downloadSection = `<section class="section" id="download" aria-labelledby="download-title">
+const downloadSection = `<section class="section section-alt" id="download" aria-labelledby="download-title">
   <div class="container">
     <div class="section-head reveal">
-      <p class="eyebrow">Download &amp; what's new</p>
+      <p class="eyebrow">Download</p>
       <h2 id="download-title">Get the latest Ferrite</h2>
       <p class="section-lead">The version, download link, and release notes come from GitHub. This page rebuilds when a new release goes out.</p>
     </div>
@@ -728,7 +1271,7 @@ const downloadSection = `<section class="section" id="download" aria-labelledby=
         <div class="download-row">
           <a class="btn btn-primary btn-lg" href="${escapeHtml(downloadUrl)}">${icon('download')}<span>Download ferrite.exe</span></a>
           <div class="download-side">
-            <span class="download-meta">${assetSize ? `${escapeHtml(formatBytes(assetSize))} · ` : ''}Windows 11 x64 · portable .exe</span>
+            <span class="download-meta">${heroSizeMeta}Windows 11 x64 · portable .exe</span>
             <span class="download-links"><a href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">Release on GitHub ${icon('external')}</a><span class="dot-sep">·</span><a href="${escapeHtml(links.releases)}" target="_blank" rel="noopener noreferrer">All releases</a></span>
           </div>
         </div>
@@ -741,6 +1284,36 @@ const downloadSection = `<section class="section" id="download" aria-labelledby=
         </ul>
       </article>
       ${releaseHistoryHtml}
+    </div>
+  </div>
+</section>`;
+
+const installSection = `<section class="section" id="install" aria-labelledby="install-title">
+  <div class="container">
+    <div class="section-head reveal">
+      <p class="eyebrow">Quick start</p>
+      <h2 id="install-title">Quick start &amp; build from source</h2>
+      <p class="section-lead">Free and open source under GPL-3.0. Build the native Windows 11 app with Cargo, or download the latest portable release above.</p>
+    </div>
+    <div class="install-grid">
+      <div class="code-window reveal">
+        <div class="code-head">
+          <span class="code-title"><i class="code-dot code-dot--red"></i><i class="code-dot code-dot--amber"></i><i class="code-dot code-dot--green"></i><span>PowerShell</span></span>
+          <button class="copy-btn" type="button" data-copy="#build-command">${icon('copy')}<span class="copy-label">Copy</span></button>
+        </div>
+        <pre><code id="build-command">git clone ${escapeHtml(repoUrl)}.git
+cd ${escapeHtml(repoName)}
+cargo build --release
+.\\target\\release\\ferrite.exe</code></pre>
+      </div>
+      <div class="install-aside reveal">
+        <div class="prereq-grid">
+          <div class="prereq-card"><span class="prereq-label">OS</span><strong>Windows 11 (x64)</strong><span>Windows 10 22H2 should also work.</span></div>
+          <div class="prereq-card"><span class="prereq-label">Build tools</span><strong>Rust stable 1.80+</strong><span>MSVC toolchain, Visual Studio 2022 C++ build tools, and a Windows 10/11 SDK.</span></div>
+          <div class="prereq-card"><span class="prereq-label">Optional</span><strong>VirusTotal API key</strong><span>Stored only in Windows Credential Manager when you save it in the app.</span></div>
+        </div>
+        <p class="install-note">${icon('book')}<span>Read the <a href="${escapeHtml(links.contributing)}" target="_blank" rel="noopener noreferrer">contributing guide</a> before you send a change. For development, run <code>cargo run --release</code>.</span></p>
+      </div>
     </div>
   </div>
 </section>`;
@@ -804,19 +1377,6 @@ const contributeSection = `<section class="section section-alt" id="contribute" 
       </div>
       ${sponsorCard}
     </div>
-    <div class="build-strip reveal">
-      <div class="build-copy">
-        <h3 class="subhead">${icon('terminal')} Build from source</h3>
-        <p>You need Rust stable 1.80 or newer, the MSVC toolchain, and the Visual Studio 2022 C++ build tools. Read the <a href="${escapeHtml(links.contributing)}" target="_blank" rel="noopener noreferrer">contributing guide</a> before you send a change.</p>
-      </div>
-      <div class="code-box">
-        <div class="code-head"><span>PowerShell</span><button class="copy-btn" type="button" data-copy="#build-command">${icon('copy')}<span class="copy-label">Copy</span></button></div>
-        <pre><code id="build-command">git clone ${escapeHtml(repoUrl)}.git
-cd ${escapeHtml(repoName)}
-cargo build --release
-.\\target\\release\\ferrite.exe</code></pre>
-      </div>
-    </div>
   </div>
 </section>`;
 
@@ -845,20 +1405,22 @@ const tagline = 'The Swiss Army knife for Windows 11.';
 const description =
   'Ferrite is a free Rust toolkit for Windows 11 with DISM and SFC repairs, safe cleanup, process checks with VirusTotal, disk health, and a Speedtest.net test in one small .exe.';
 
+const brandMarkup = `${markLargePng ? '<img src="assets/mark-128.png" alt="" width="36" height="36">' : ''}<span class="brand-copy"><span class="brand-name">Ferrite</span><span class="brand-sub">Rust • Win11</span></span>`;
+
 const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(title)} - ${escapeHtml(tagline)}</title>
+  <title>${escapeHtml(title)} — ${escapeHtml(tagline)}</title>
   <meta name="description" content="${escapeHtml(description)}">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#0a0d12" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
   <link rel="canonical" href="${escapeHtml(siteUrl)}">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ferrite">
-  <meta property="og:title" content="${escapeHtml(`${title} - ${tagline}`)}">
+  <meta property="og:title" content="${escapeHtml(`${title} — ${tagline}`)}">
   <meta property="og:description" content="${escapeHtml(description)}">
   <meta property="og:url" content="${escapeHtml(siteUrl)}">
   <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
@@ -866,7 +1428,7 @@ const html = `<!doctype html>
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Ferrite logo">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="${escapeHtml(`${title} - ${tagline}`)}">
+  <meta name="twitter:title" content="${escapeHtml(`${title} — ${tagline}`)}">
   <meta name="twitter:description" content="${escapeHtml(description)}">
   <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">
   ${faviconPng ? '<link rel="icon" type="image/png" href="favicon.png">' : ''}
@@ -875,30 +1437,30 @@ const html = `<!doctype html>
   <script>/* Theme preference before first paint; falls back to the system theme. */(function(){try{var t=localStorage.getItem('ferrite-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}})();</script>
   <script type="application/ld+json">${jsonLd}</script>
   <script src="app.js" defer></script>
+  <script src="demo.js" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="Ferrite home">
-        <img src="assets/mark-128.png" alt="" width="32" height="32">
-        <span class="brand-name">Ferrite</span>
+        ${brandMarkup}
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
-        ${hasStory ? '<a href="#about">About</a>' : ''}
+        <a href="#preview">Preview</a>
+        ${hasStory ? '<a href="#why-ferrite">Why Ferrite</a>' : ''}
         ${featureCards.length ? '<a href="#features">Features</a>' : ''}
-        ${hasScreenshotsSection ? '<a href="#screenshots">Screenshots</a>' : ''}
-        <a href="#download">What&rsquo;s new</a>
-        <a href="#contribute">Contribute</a>
-        <a class="nav-ext" href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer" aria-label="Ferrite on GitHub">${icon('github')}</a>
+        ${screenshots.length ? '<a href="#screenshots">Screenshots</a>' : ''}
+        <a href="#install">Install</a>
       </nav>
       <div class="header-actions">
         <button class="icon-btn theme-toggle" type="button" aria-label="Switch color theme" title="Switch color theme">
           <span class="theme-icon theme-icon--sun">${icon('sun')}</span>
           <span class="theme-icon theme-icon--moon">${icon('moon')}</span>
         </button>
-        <a class="btn btn-primary btn-sm header-download" href="${escapeHtml(downloadUrl)}" aria-label="Download Ferrite">${icon('download')}<span>Download</span></a>
+        <a class="btn btn-secondary btn-sm header-github" href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer" aria-label="View Ferrite on GitHub">${icon('github')}<span>View on GitHub</span></a>
         <button class="icon-btn nav-toggle" type="button" aria-label="Open menu" aria-controls="site-nav" aria-expanded="false">
           <span class="nav-open">${icon('menu')}</span>
           <span class="nav-close">${icon('close')}</span>
@@ -909,28 +1471,26 @@ const html = `<!doctype html>
 
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-backdrop" aria-hidden="true"></div>
-      <div class="container hero-grid${heroShot ? '' : ' hero-grid--solo'}">
-        <div class="hero-copy">
-          <p class="eyebrow eyebrow-pill"><span class="pulse" aria-hidden="true"></span>Free and open source · Windows 11</p>
-          <h1 id="hero-title">The Swiss Army knife for <span class="grad">Windows 11.</span></h1>
-          <p class="lead">Ferrite is a small Rust app that puts Windows repairs, cleanup, security checks, disk tools, and app management in one place. No installer, no background service, and no telemetry.</p>
-          <div class="hero-cta">
-            <a class="btn btn-primary btn-lg" href="${escapeHtml(downloadUrl)}">${icon('download')}<span>Download ferrite.exe</span></a>
-            <a class="btn btn-ghost btn-lg" href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer">${icon('github')}<span>View on GitHub</span></a>
-          </div>
-          <p class="hero-meta"><span class="version-tag">${escapeHtml(releaseTag)}</span><span class="dot-sep">·</span><span>${heroSizeMeta}Windows 11 x64</span><span class="dot-sep">·</span>${heroReleaseLink}</p>
-          <ul class="hero-points" aria-label="Highlights">
-            <li>${icon('check')}One portable .exe</li>
-            <li>${icon('check')}No installer or background service</li>
-            <li>${icon('check')}No ads, trackers, or telemetry</li>
-          </ul>
+      <div class="hero-bg" aria-hidden="true"></div>
+      <div class="container hero-inner">
+        <div class="version-badge">
+          <span class="pulse" aria-hidden="true"></span>
+          <span>${escapeHtml(releaseTag)}</span>
+          <span class="dot">•</span>
+          <span>GPL-3.0</span>
+          <span class="dot">•</span>
+          <span class="cyan-text">Built in Rust</span>
         </div>
-        ${heroVisual}
+        <h1 id="hero-title">The Swiss Army knife for <span class="grad">Windows 11.</span></h1>
+        <p class="hero-lead">Repair Windows, clear junk, check running apps, and watch your drives without bouncing between a dozen tools.</p>
+        <div class="hero-cta">
+          <a class="btn btn-primary btn-lg" href="#download">${icon('download')}<span>Download for Windows 11</span></a>
+          <a class="btn btn-secondary btn-lg" href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer">${icon('github')}<span>View source on GitHub</span></a>
+        </div>
+        <p class="hero-meta">One portable .exe<span class="dot">·</span>Windows 11 x64<span class="dot">·</span>No installer or telemetry<span class="dot">·</span>${heroReleaseLink}</p>
+        ${previewHtml}
       </div>
     </section>
-
-    ${statsSection}
 
     ${storySection}
 
@@ -940,6 +1500,8 @@ const html = `<!doctype html>
 
     ${downloadSection}
 
+    ${installSection}
+
     ${contributeSection}
   </main>
 
@@ -947,24 +1509,24 @@ const html = `<!doctype html>
     <div class="container footer-grid">
       <div class="footer-brand">
         <a class="brand" href="#top" aria-label="Back to top">
-          <img src="assets/mark-128.png" alt="" width="32" height="32">
-          <span class="brand-name">Ferrite</span>
+          ${brandMarkup}
         </a>
         <p>${escapeHtml(tagline)} Written in Rust, shipped as one .exe, with no telemetry.</p>
       </div>
       <nav class="footer-col" aria-label="Product">
         <h3>Product</h3>
-        ${hasStory ? '<a href="#about">About</a>' : ''}
+        <a href="#preview">Try the preview</a>
+        ${hasStory ? '<a href="#why-ferrite">Why Ferrite</a>' : ''}
         ${featureCards.length ? '<a href="#features">Features</a>' : ''}
-        ${hasScreenshotsSection ? '<a href="#screenshots">Screenshots</a>' : ''}
+        ${screenshots.length ? '<a href="#screenshots">Screenshots</a>' : ''}
         <a href="#download">Download</a>
         <a href="${escapeHtml(links.releases)}" target="_blank" rel="noopener noreferrer">Releases</a>
       </nav>
       <nav class="footer-col" aria-label="Project">
         <h3>Project</h3>
         <a href="${escapeHtml(links.github)}" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="${escapeHtml(links.contributing)}" target="_blank" rel="noopener noreferrer">Contributing</a>
         <a href="${escapeHtml(links.issues)}" target="_blank" rel="noopener noreferrer">Issues</a>
+        <a href="${escapeHtml(links.contributing)}" target="_blank" rel="noopener noreferrer">Contributing</a>
         ${sponsorUrl ? `<a href="${escapeHtml(sponsorUrl)}" target="_blank" rel="noopener noreferrer">Sponsor</a>` : ''}
         <a href="${escapeHtml(links.license)}" target="_blank" rel="noopener noreferrer">GPL-3.0 license</a>
       </nav>
