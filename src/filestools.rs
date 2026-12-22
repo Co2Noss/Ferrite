@@ -130,15 +130,72 @@ pub fn fixed_drive_roots() -> Vec<PathBuf> {
     }
 }
 
-/// Short label for a scan drive in the drive dropdown, for example `Drive C:`.
-pub fn drive_label(root: &Path) -> String {
+fn format_drive_label(root: &Path, volume_name: &str) -> String {
     let text = root.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
     if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("Drive {trimmed}")
+        let name = volume_name.trim();
+        if name.is_empty() {
+            format!("Drive {trimmed}")
+        } else {
+            format!("Drive {trimmed} {name}")
+        }
     } else {
         text.into_owned()
     }
+}
+
+#[cfg(windows)]
+fn volume_display_name(root: &Path) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    let text = root.to_string_lossy();
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.len() != 2 || !trimmed.ends_with(':') {
+        return None;
+    }
+    let mut wide: Vec<u16> = format!("{trimmed}\\").encode_utf16().collect();
+    wide.push(0);
+    let mut name = [0u16; 261];
+    // SAFETY: `wide` is a null-terminated UTF-16 drive root and `name` is a
+    // valid writable buffer that outlives the call.
+    let result = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut name),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    if result.is_ok() {
+        let length = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+        let label = String::from_utf16_lossy(&name[..length]).trim().to_string();
+        if !label.is_empty() {
+            return Some(label);
+        }
+    }
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOVABLE: u32 = 2;
+    // SAFETY: `wide` is a null-terminated UTF-16 drive root for the call.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    match kind {
+        DRIVE_FIXED => Some("Local Disk".to_string()),
+        DRIVE_REMOVABLE => Some("Removable Disk".to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn volume_display_name(_root: &Path) -> Option<String> {
+    None
+}
+
+/// Short label for a scan drive in the drive dropdown, for example `Drive C: Local Disk`.
+pub fn drive_label(root: &Path) -> String {
+    let volume = volume_display_name(root);
+    format_drive_label(root, volume.as_deref().unwrap_or(""))
 }
 
 /// Drop duplicate scan roots and any root that is inside another selected root.
@@ -193,8 +250,19 @@ pub struct LargeScan {
     pub cancelled: bool,
 }
 
+/// One direct file in a folder in the usage tree.
+#[derive(Clone, Debug)]
+pub struct UsageFile {
+    pub name: String,
+    pub size: u64,
+    /// True when this file was deleted or renamed away after the scan.
+    pub deleted: bool,
+}
+
 /// One folder in the disk-usage tree. `size` and `files` include all
-/// subfolders.
+/// subfolders. The `removed`, `deleted`, and `deleted_files` flags record
+/// changes seen on disk after the scan finished; they never change the
+/// scanned totals.
 #[derive(Clone, Debug)]
 pub struct UsageNode {
     pub path: PathBuf,
@@ -202,6 +270,15 @@ pub struct UsageNode {
     pub size: u64,
     pub files: u64,
     pub children: Vec<UsageNode>,
+    /// Direct files in this folder, sorted largest first, then lowercased
+    /// name, then name.
+    pub file_entries: Vec<UsageFile>,
+    /// True when this folder itself was deleted or renamed away after the scan.
+    pub removed: bool,
+    /// True when this folder, or something inside it, was deleted after the scan.
+    pub deleted: bool,
+    /// Number of deleted direct child files (not inside a known child folder).
+    pub deleted_files: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -211,6 +288,25 @@ pub struct UsageScan {
     pub total_files: u64,
     pub skipped: u64,
     pub cancelled: bool,
+    /// True when at least one whole drive was read from the NTFS Master File
+    /// Table instead of walking folders one by one.
+    pub mft: bool,
+}
+
+/// Result of one combined folder-usage and largest-files scan.
+#[derive(Clone, Debug, Default)]
+pub struct LargeAndUsage {
+    pub large: LargeScan,
+    pub usage: UsageScan,
+    /// Plain-English reason when a whole drive could not be read from the MFT.
+    pub mft_error: Option<String>,
+}
+
+/// Result of one folder-map scan: the folder tree plus any MFT fallback reason.
+#[derive(Clone, Debug, Default)]
+pub struct FolderMapScan {
+    pub usage: UsageScan,
+    pub mft_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -359,30 +455,7 @@ pub fn find_duplicates(roots: &[PathBuf], cancel: &AtomicBool) -> DuplicateScan 
     }
 }
 
-/// Find files at or above `min_bytes`, largest first.
-pub fn find_large_files(
-    roots: &[PathBuf],
-    min_bytes: u64,
-    max_results: usize,
-    cancel: &AtomicBool,
-) -> LargeScan {
-    let mut skipped = 0u64;
-    let (mut files, cancelled) = collect_files(roots, cancel, &mut skipped);
-    files.retain(|file| file.size >= min_bytes);
-    let total_found = files.len() as u64;
-    let total_bytes = files.iter().map(|file| file.size).sum();
-    files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    let truncated = files.len() > max_results;
-    files.truncate(max_results);
-    LargeScan {
-        files,
-        total_found,
-        total_bytes,
-        truncated,
-        cancelled,
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn walk_usage(
     dir: &Path,
     name: String,
@@ -391,6 +464,8 @@ fn walk_usage(
     skipped: &mut u64,
     cancelled: &mut bool,
     node_count: &mut usize,
+    files: &mut Vec<FileEntry>,
+    collect_files: bool,
 ) -> UsageNode {
     let mut node = UsageNode {
         path: dir.to_path_buf(),
@@ -398,6 +473,10 @@ fn walk_usage(
         size: 0,
         files: 0,
         children: Vec::new(),
+        file_entries: Vec::new(),
+        removed: false,
+        deleted: false,
+        deleted_files: 0,
     };
     if *cancelled {
         return node;
@@ -449,13 +528,28 @@ fn walk_usage(
                 skipped,
                 cancelled,
                 node_count,
+                files,
+                collect_files,
             );
             node.size = node.size.saturating_add(child.size);
             node.files = node.files.saturating_add(child.files);
             node.children.push(child);
         } else if meta.is_file() {
-            node.size = node.size.saturating_add(meta.len());
+            let file_size = meta.len();
+            node.size = node.size.saturating_add(file_size);
             node.files = node.files.saturating_add(1);
+            node.file_entries.push(UsageFile {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                size: file_size,
+                deleted: false,
+            });
+            if collect_files && files.len() < MAX_FILES {
+                files.push(FileEntry {
+                    path: path.clone(),
+                    size: file_size,
+                    modified: meta.modified().ok(),
+                });
+            }
         }
     }
     node.children.sort_by(|a, b| {
@@ -463,12 +557,23 @@ fn walk_usage(
             .cmp(&a.size)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+    node.file_entries.sort_by(|a, b| {
+        b.size
+            .cmp(&a.size)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     node
 }
 
-/// Measure every folder under `roots` for the folder tree and treemap.
-/// Sizes include all files, not only large ones. Never follows links.
-pub fn scan_usage(roots: &[PathBuf], cancel: &AtomicBool) -> UsageScan {
+/// Measure every folder under `roots` and collect its files for the largest-files
+/// list. Sizes include all files, not only large ones. Never follows links.
+fn scan_usage_inner(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    files: &mut Vec<FileEntry>,
+    collect_files: bool,
+) -> UsageScan {
     let mut nodes = Vec::new();
     let mut skipped = 0u64;
     let mut cancelled = false;
@@ -495,6 +600,8 @@ pub fn scan_usage(roots: &[PathBuf], cancel: &AtomicBool) -> UsageScan {
             &mut skipped,
             &mut cancelled,
             &mut node_count,
+            files,
+            collect_files,
         ));
         if cancelled {
             break;
@@ -508,7 +615,150 @@ pub fn scan_usage(roots: &[PathBuf], cancel: &AtomicBool) -> UsageScan {
         total_files,
         skipped,
         cancelled,
+        mft: false,
     }
+}
+
+/// One scan pass over `roots`: try the MFT for whole drives, fall back to a
+/// folder walk, and return the usage tree, candidate file entries when
+/// `collect_files` is true, and any MFT fallback reason.
+fn scan_usage_roots(
+    roots: &[PathBuf],
+    max_files: usize,
+    collect_files: bool,
+    cancel: &AtomicBool,
+) -> (UsageScan, Vec<FileEntry>, Option<String>) {
+    let mut usage = UsageScan::default();
+    let mut candidates: Vec<FileEntry> = Vec::new();
+    let mut mft_error: Option<String> = None;
+    for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            usage.cancelled = true;
+            break;
+        }
+        let mut used_mft = false;
+        if is_filesystem_root(root) {
+            match crate::mft::scan_drive(root, max_files, cancel) {
+                Ok(mft) => {
+                    used_mft = true;
+                    usage.mft = true;
+                    usage.total_bytes = usage.total_bytes.saturating_add(mft.usage.total_bytes);
+                    usage.total_files = usage.total_files.saturating_add(mft.usage.total_files);
+                    usage.skipped = usage.skipped.saturating_add(mft.usage.skipped);
+                    usage.cancelled |= mft.usage.cancelled;
+                    usage.roots.extend(mft.usage.roots);
+                    if collect_files {
+                        candidates.extend(mft.top_files);
+                    }
+                }
+                Err(reason) => {
+                    if mft_error.is_none() {
+                        mft_error = Some(reason);
+                    }
+                }
+            }
+        }
+        if !used_mft {
+            let mut files = Vec::new();
+            let walked =
+                scan_usage_inner(std::slice::from_ref(root), cancel, &mut files, collect_files);
+            usage.total_bytes = usage.total_bytes.saturating_add(walked.total_bytes);
+            usage.total_files = usage.total_files.saturating_add(walked.total_files);
+            usage.skipped = usage.skipped.saturating_add(walked.skipped);
+            usage.cancelled |= walked.cancelled;
+            usage.roots.extend(walked.roots);
+            if collect_files {
+                candidates.extend(files);
+            }
+        }
+        if usage.cancelled {
+            break;
+        }
+    }
+    (usage, candidates, mft_error)
+}
+
+/// Scan folders once for both the folder map and the largest-files list.
+/// Every file counts, whatever its size; the list holds up to `max_results`
+/// largest files. On Windows, a whole NTFS drive is read from the Master File
+/// Table (MFT) when Ferrite is elevated, with a normal folder walk as fallback.
+pub fn scan_large_and_usage(
+    roots: &[PathBuf],
+    max_results: usize,
+    cancel: &AtomicBool,
+) -> LargeAndUsage {
+    let (usage, mut candidates, mft_error) = scan_usage_roots(roots, max_results, true, cancel);
+    candidates.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    let total_found = usage.total_files;
+    let total_bytes = usage.total_bytes;
+    let truncated = candidates.len() > max_results;
+    candidates.truncate(max_results);
+    LargeAndUsage {
+        large: LargeScan {
+            files: candidates,
+            total_found,
+            total_bytes,
+            truncated,
+            cancelled: usage.cancelled,
+        },
+        usage,
+        mft_error,
+    }
+}
+
+/// Scan folders once for the folder map only. Every file counts. On Windows,
+/// a whole NTFS drive is read from the Master File Table (MFT) when Ferrite is
+/// elevated, with a normal folder walk as fallback. No largest-files list is
+/// built. The map keeps only direct file names and sizes for map chunks, not
+/// full file paths.
+pub fn scan_folder_map(roots: &[PathBuf], cancel: &AtomicBool) -> FolderMapScan {
+    let (usage, _, mft_error) = scan_usage_roots(roots, 0, false, cancel);
+    FolderMapScan { usage, mft_error }
+}
+
+/// Mark a path that was deleted (or renamed away) after the scan. The deepest
+/// folder node that contains the path, the matching file chunk and ancestors
+/// are marked, so the deleted map block can turn red. Returns true when the
+/// path belongs to a scanned root.
+pub fn usage_mark_deleted(usage: &mut UsageScan, path: &Path) -> bool {
+    fn mark(nodes: &mut [UsageNode], path: &Path) -> bool {
+        for node in nodes {
+            if path == node.path {
+                node.removed = true;
+                node.deleted = true;
+                return true;
+            }
+            if !path.starts_with(&node.path) {
+                continue;
+            }
+            if mark(&mut node.children, path) {
+                node.deleted = true;
+                return true;
+            }
+            if path.parent() == Some(node.path.as_path()) {
+                if let Some(file_name) = path.file_name() {
+                    let file_name = file_name.to_string_lossy();
+                    if let Some(index) = node
+                        .file_entries
+                        .iter()
+                        .position(|file| file.name.eq_ignore_ascii_case(file_name.as_ref()))
+                    {
+                        if !node.file_entries[index].deleted {
+                            node.file_entries[index].deleted = true;
+                            node.deleted_files = node.deleted_files.saturating_add(1);
+                        }
+                        node.deleted = true;
+                        return true;
+                    }
+                }
+            }
+            node.deleted_files = node.deleted_files.saturating_add(1);
+            node.deleted = true;
+            return true;
+        }
+        false
+    }
+    mark(&mut usage.roots, path)
 }
 
 /// One block of the treemap, in pixels relative to the host window.
@@ -631,6 +881,445 @@ pub fn squarify_rects(weights: &[f64], x: f32, y: f32, width: f32, height: f32) 
     rects
 }
 
+/// Kind of one chunk in the nested folder map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreemapChunkKind {
+    Folder,
+    File,
+    Other,
+    DeletedItems,
+}
+
+/// One chunk of the nested folder map, in pixels relative to the host window.
+#[derive(Clone, Copy, Debug)]
+pub struct TreemapChunk<'a> {
+    pub rect: TreemapRect,
+    /// 0 = direct content of the selected/zoomed folder; 1+ = nested chunks.
+    pub depth: usize,
+    /// Color seed shared by a top-level block and all nested chunks inside it.
+    pub top_index: usize,
+    pub kind: TreemapChunkKind,
+    /// Folder chunk: the folder it represents. File/Other/DeletedItems chunk:
+    /// the folder that contains it.
+    pub folder: &'a UsageNode,
+    /// None for direct content of the selected folder; Some(immediate parent
+    /// folder) for nested chunks.
+    pub parent: Option<&'a UsageNode>,
+    /// Index into `folder.file_entries` for File chunks.
+    pub file_index: Option<usize>,
+    pub size: u64,
+    /// Resolved header height for a folder chunk that was actually split into
+    /// nested chunks: 32px for large split top-level folders, 17px for large
+    /// split nested folders, 0 when the folder has no header.
+    pub header_height: f32,
+    /// True when nested chunks were actually drawn inside this folder chunk.
+    pub has_children: bool,
+    /// True only for a Folder chunk whose folder itself was deleted (whole block red).
+    pub removed: bool,
+    /// True for a deleted file leaf, a removed folder, a deleted-items marker,
+    /// or an aggregated remainder that contains deleted items.
+    pub deleted: bool,
+    /// True when this chunk or anything below it has deleted items (for
+    /// hover/help; does not paint a folder red).
+    pub deleted_inside: bool,
+    /// True when this folder has a deleted item in a branch that could not be
+    /// drawn as its own chunk at this zoom (too deep, too small, or over the
+    /// chunk limit). The UI keeps the folder fill normal and draws a small red
+    /// marker instead.
+    pub unshown_deleted: bool,
+    /// Count for Other (omitted items) and DeletedItems (unmatched deleted
+    /// direct files); 1 for File.
+    pub item_count: u64,
+}
+
+const TREEMAP_MAX_ITEMS: usize = 4096;
+const TREEMAP_MAX_CHUNKS: usize = 6000;
+const TREEMAP_MAX_DEPTH: usize = 4;
+const TREEMAP_MAX_DELETED_DEPTH: usize = 8;
+const TREEMAP_MIN_SUBDIVIDE_SIDE: f32 = 18.0;
+const TREEMAP_MIN_SUBDIVIDE_AREA: f32 = 1400.0;
+/// Nested folders can split into smaller child boxes than top-level folders so
+/// boxes and compact names still show on medium folders like `Masterchef`.
+const TREEMAP_NESTED_MIN_SUBDIVIDE_AREA: f32 = 700.0;
+
+fn treemap_min_subdivide_area(depth: usize) -> f32 {
+    if depth == 0 {
+        TREEMAP_MIN_SUBDIVIDE_AREA
+    } else {
+        TREEMAP_NESTED_MIN_SUBDIVIDE_AREA
+    }
+}
+const TREEMAP_MIN_DELETED_SIDE: f32 = 8.0;
+const TREEMAP_MIN_DELETED_AREA: f32 = 256.0;
+/// Shared label metrics for top-level map chunks. Layout and drawing use the
+/// same values so label text never overlaps nested chunks.
+pub const TREEMAP_LABEL_TOP: f32 = 3.0;
+pub const TREEMAP_DETAIL_TOP: f32 = 18.0;
+pub const TREEMAP_LABEL_MIN_WIDTH: f32 = 44.0;
+pub const TREEMAP_LABEL_MIN_HEIGHT: f32 = 16.0;
+pub const TREEMAP_DETAIL_MIN_HEIGHT: f32 = 34.0;
+
+/// Split folder blocks with enough room get a header strip and a frame, so
+/// nested chunks visibly sit inside the folder block. Top-level folders use a
+/// taller two-line header; nested folders use a compact name bar. Smaller
+/// blocks skip the header but still get a frame in the UI when they split.
+const TREEMAP_TOP_FOLDER_HEADER: f32 = 32.0;
+pub const TREEMAP_NESTED_FOLDER_HEADER: f32 = 17.0;
+pub const TREEMAP_NESTED_LABEL_TOP: f32 = 2.0;
+const TREEMAP_TOP_FOLDER_INSET: f32 = 2.0;
+const TREEMAP_NESTED_LABEL_MIN_WIDTH: f32 = 32.0;
+
+pub fn treemap_folder_header(depth: usize, kind: TreemapChunkKind, rect: TreemapRect) -> f32 {
+    if kind != TreemapChunkKind::Folder {
+        return 0.0;
+    }
+    let (header, min_width) = if depth == 0 {
+        (TREEMAP_TOP_FOLDER_HEADER, TREEMAP_LABEL_MIN_WIDTH)
+    } else {
+        (TREEMAP_NESTED_FOLDER_HEADER, TREEMAP_NESTED_LABEL_MIN_WIDTH)
+    };
+    let label_width = rect.w - 2.0;
+    let child_w = rect.w - 2.0 * TREEMAP_TOP_FOLDER_INSET;
+    let child_h = rect.h - header - TREEMAP_TOP_FOLDER_INSET;
+    let label_fits = if depth == 0 {
+        label_width > min_width
+    } else {
+        label_width >= min_width
+    };
+    if label_fits
+        && child_w >= TREEMAP_MIN_SUBDIVIDE_SIDE
+        && child_h >= TREEMAP_MIN_SUBDIVIDE_SIDE
+        && child_w * child_h >= treemap_min_subdivide_area(depth)
+    {
+        header
+    } else {
+        0.0
+    }
+}
+
+fn treemap_child_bounds(header: f32, rect: TreemapRect) -> TreemapRect {
+    if header <= 0.0 {
+        return rect;
+    }
+    TreemapRect {
+        x: rect.x + TREEMAP_TOP_FOLDER_INSET,
+        y: rect.y + header,
+        w: (rect.w - 2.0 * TREEMAP_TOP_FOLDER_INSET).max(0.0),
+        h: (rect.h - header - TREEMAP_TOP_FOLDER_INSET).max(0.0),
+    }
+}
+
+struct TreemapSource<'a> {
+    kind: TreemapChunkKind,
+    folder: &'a UsageNode,
+    file_index: Option<usize>,
+    size: u64,
+    removed: bool,
+    deleted: bool,
+    deleted_inside: bool,
+    item_count: u64,
+}
+
+fn treemap_sources<'a>(node: &'a UsageNode) -> Vec<TreemapSource<'a>> {
+    let mut sources = Vec::new();
+    for child in &node.children {
+        let has_deleted = child.removed || child.deleted || child.deleted_files > 0;
+        if child.size == 0 && !has_deleted {
+            continue;
+        }
+        sources.push(TreemapSource {
+            kind: TreemapChunkKind::Folder,
+            folder: child,
+            file_index: None,
+            size: child.size,
+            removed: child.removed,
+            deleted: child.removed,
+            deleted_inside: has_deleted,
+            item_count: child.files,
+        });
+    }
+    for (index, file) in node.file_entries.iter().enumerate() {
+        if file.size == 0 && !file.deleted {
+            continue;
+        }
+        sources.push(TreemapSource {
+            kind: TreemapChunkKind::File,
+            folder: node,
+            file_index: Some(index),
+            size: file.size,
+            removed: false,
+            deleted: file.deleted,
+            deleted_inside: file.deleted,
+            item_count: 1,
+        });
+    }
+    let matched_deleted = node
+        .file_entries
+        .iter()
+        .filter(|file| file.deleted)
+        .count() as u64;
+    let unmatched = node.deleted_files.saturating_sub(matched_deleted);
+    if unmatched > 0 {
+        sources.push(TreemapSource {
+            kind: TreemapChunkKind::DeletedItems,
+            folder: node,
+            file_index: None,
+            size: 0,
+            removed: false,
+            deleted: true,
+            deleted_inside: true,
+            item_count: unmatched,
+        });
+    }
+    sources.sort_by(|a, b| b.size.cmp(&a.size));
+    if sources.len() > TREEMAP_MAX_ITEMS {
+        let kept = TREEMAP_MAX_ITEMS.saturating_sub(1);
+        let omitted = sources.split_off(kept);
+        let omitted_count = omitted.len() as u64;
+        let mut omitted_size = 0u64;
+        let mut omitted_deleted = false;
+        for source in &omitted {
+            omitted_size = omitted_size.saturating_add(source.size);
+            omitted_deleted |= source.deleted || source.deleted_inside;
+        }
+        sources.push(TreemapSource {
+            kind: TreemapChunkKind::Other,
+            folder: node,
+            file_index: None,
+            size: omitted_size,
+            removed: false,
+            deleted: omitted_deleted,
+            deleted_inside: omitted_deleted,
+            item_count: omitted_count,
+        });
+        sources.sort_by(|a, b| b.size.cmp(&a.size));
+    }
+    sources
+}
+
+/// Chunk-budget weight for one sibling. Folders that hold more files can use
+/// more nested chunks, capped by the per-folder item cap so one huge folder
+/// cannot take the whole map budget from another big folder.
+fn treemap_source_budget_weight(source: &TreemapSource<'_>) -> u64 {
+    if source.kind == TreemapChunkKind::Folder {
+        source
+            .item_count
+            .min(TREEMAP_MAX_ITEMS as u64)
+            .saturating_add(4)
+    } else {
+        1
+    }
+}
+
+fn layout_treemap_level<'a>(
+    node: &'a UsageNode,
+    depth: usize,
+    top_index: Option<usize>,
+    bounds: TreemapRect,
+    limit: usize,
+    out: &mut Vec<TreemapChunk<'a>>,
+) {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.w.is_finite()
+        || !bounds.h.is_finite()
+        || bounds.w <= 0.0
+        || bounds.h <= 0.0
+    {
+        return;
+    }
+    let sources = treemap_sources(node);
+    if sources.is_empty() {
+        return;
+    }
+    let floor = (node.size / 200).max(1) as f64;
+    let weights: Vec<f64> = sources
+        .iter()
+        .map(|source| {
+            if source.size == 0 {
+                floor
+            } else {
+                source.size as f64
+            }
+        })
+        .collect();
+    let rects = squarify_rects(&weights, bounds.x, bounds.y, bounds.w, bounds.h);
+    // Share the remaining chunk budget across siblings instead of letting the
+    // first depth-first branch use it all. Unused shares flow to later
+    // siblings, so every folder with room keeps its header and nested blocks.
+    let budget_weights: Vec<u64> = sources
+        .iter()
+        .map(|source| treemap_source_budget_weight(source).max(1))
+        .collect();
+    let mut remaining_weight: u64 = budget_weights.iter().sum();
+    for (index, source) in sources.iter().enumerate() {
+        if out.len() >= limit {
+            break;
+        }
+        let current_weight = budget_weights[index];
+        let remaining_weight_for_share = remaining_weight.max(1);
+        remaining_weight = remaining_weight.saturating_sub(current_weight);
+        let Some(rect) = rects.get(index).copied() else {
+            continue;
+        };
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            continue;
+        }
+        let before_slots = limit.saturating_sub(out.len());
+        let top = top_index.unwrap_or(index);
+        let chunk_index = out.len();
+        out.push(TreemapChunk {
+            rect,
+            depth,
+            top_index: top,
+            kind: source.kind,
+            folder: source.folder,
+            parent: if depth == 0 { None } else { Some(node) },
+            file_index: source.file_index,
+            size: source.size,
+            header_height: 0.0,
+            has_children: false,
+            removed: source.removed,
+            deleted: source.deleted,
+            deleted_inside: source.deleted_inside,
+            unshown_deleted: false,
+            item_count: source.item_count,
+        });
+        let after_own = out.len();
+        let remaining_siblings = sources.len().saturating_sub(index + 1);
+        let slots_after_own = limit.saturating_sub(after_own);
+        let fair_extra = if remaining_siblings == 0 {
+            slots_after_own
+        } else {
+            let fair_total = ((before_slots as u64).saturating_mul(current_weight)
+                / remaining_weight_for_share)
+                .max(1) as usize;
+            // When direct files outnumber the remaining slots, keep one slot
+            // for each later folder before direct files so folder children are
+            // not flattened away. Otherwise keep one slot for every sibling.
+            let remaining_folder_siblings = sources[index + 1..]
+                .iter()
+                .filter(|sibling| {
+                    sibling.kind == TreemapChunkKind::Folder && !sibling.removed
+                })
+                .count();
+            let reserved = if slots_after_own >= remaining_siblings {
+                remaining_siblings
+            } else {
+                remaining_folder_siblings
+            };
+            // Keep one child slot for a folder while room remains, so many
+            // equal siblings cannot round every folder down to a flat block.
+            let minimum_extra = usize::from(
+                source.kind == TreemapChunkKind::Folder
+                    && !source.removed
+                    && slots_after_own > reserved,
+            );
+            fair_total
+                .saturating_sub(1)
+                .max(minimum_extra)
+                .min(slots_after_own.saturating_sub(reserved))
+        };
+        let child_limit = after_own.saturating_add(fair_extra);
+        let deletion_branch = source.kind == TreemapChunkKind::Folder
+            && !source.removed
+            && source.deleted_inside;
+        let (min_side, min_area, depth_limit) = if deletion_branch {
+            (
+                TREEMAP_MIN_DELETED_SIDE,
+                TREEMAP_MIN_DELETED_AREA,
+                TREEMAP_MAX_DELETED_DEPTH,
+            )
+        } else {
+            (
+                TREEMAP_MIN_SUBDIVIDE_SIDE,
+                treemap_min_subdivide_area(depth),
+                TREEMAP_MAX_DEPTH,
+            )
+        };
+        let header = treemap_folder_header(depth, source.kind, rect);
+        let child_bounds = treemap_child_bounds(header, rect);
+        let can_subdivide = source.kind == TreemapChunkKind::Folder
+            && !source.removed
+            && depth < depth_limit
+            && child_bounds.w >= min_side
+            && child_bounds.h >= min_side
+            && child_bounds.w * child_bounds.h >= min_area
+            && out.len() < child_limit;
+        let before_children = out.len();
+        if can_subdivide {
+            layout_treemap_level(
+                source.folder,
+                depth + 1,
+                Some(top),
+                child_bounds,
+                child_limit,
+                out,
+            );
+        }
+        // Only show a frame or header when nested chunks were actually drawn
+        // inside the folder; otherwise the block stays a flat chunk.
+        if out.len() > before_children {
+            if let Some(chunk) = out.get_mut(chunk_index) {
+                chunk.has_children = true;
+                chunk.header_height = header;
+            }
+        }
+        if deletion_branch {
+            let deletion_shown = out
+                .get(chunk_index + 1..)
+                .is_some_and(|nested| {
+                    nested
+                        .iter()
+                        .any(|chunk| chunk.deleted || chunk.unshown_deleted)
+                });
+            if !deletion_shown {
+                if let Some(chunk) = out.get_mut(chunk_index) {
+                    chunk.unshown_deleted = true;
+                }
+            }
+        }
+    }
+}
+
+/// Lay out the nested folder map for `selected`. A folder block is split into
+/// smaller blocks for its subfolders and files, recursively, so one deleted
+/// file only turns its own small chunk red. Top-level chunks have depth 0;
+/// split nested folders can show a compact name in their header, and other
+/// nested chunks stay unlabeled until the user zooms into a folder.
+pub fn usage_treemap_chunks<'a>(
+    selected: &'a UsageNode,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> Vec<TreemapChunk<'a>> {
+    let mut chunks = Vec::new();
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return chunks;
+    }
+    layout_treemap_level(
+        selected,
+        0,
+        None,
+        TreemapRect {
+            x,
+            y,
+            w: width,
+            h: height,
+        },
+        TREEMAP_MAX_CHUNKS,
+        &mut chunks,
+    );
+    chunks
+}
+
 /// Permanently delete files. Every file must be inside one of `roots`.
 /// Links and paths outside the roots are skipped and reported.
 pub fn delete_files_in_roots(paths: &[PathBuf], roots: &[PathBuf]) -> DeleteOutcome {
@@ -687,7 +1376,7 @@ pub fn delete_files_in_roots(paths: &[PathBuf], roots: &[PathBuf]) -> DeleteOutc
 
 /// True when `path` is a filesystem root such as `C:\`, `C:/`, `\\?\C:\`,
 /// or `/`. Folder deletion is disabled during whole-drive scans.
-fn is_filesystem_root(path: &Path) -> bool {
+pub fn is_filesystem_root(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
     let plain = trimmed.strip_prefix("\\\\?\\").unwrap_or(trimmed);
@@ -952,6 +1641,35 @@ mod tests {
         }
     }
 
+    fn usage_file(name: &str, size: u64, deleted: bool) -> UsageFile {
+        UsageFile {
+            name: name.to_string(),
+            size,
+            deleted,
+        }
+    }
+
+    fn usage_node(
+        path: PathBuf,
+        name: &str,
+        size: u64,
+        files: u64,
+        children: Vec<UsageNode>,
+        file_entries: Vec<UsageFile>,
+    ) -> UsageNode {
+        UsageNode {
+            path,
+            name: name.to_string(),
+            size,
+            files,
+            children,
+            file_entries,
+            removed: false,
+            deleted: false,
+            deleted_files: 0,
+        }
+    }
+
     #[test]
     fn finds_duplicate_files_with_same_content() {
         let tree = TempTree::new("dups");
@@ -968,20 +1686,6 @@ mod tests {
     }
 
     #[test]
-    fn large_file_scan_filters_and_sorts() {
-        let tree = TempTree::new("large");
-        tree.write("small.bin", b"1234");
-        tree.write("big.bin", &vec![b'a'; 2048]);
-        tree.write("bigger.bin", &vec![b'b'; 4096]);
-        let cancel = AtomicBool::new(false);
-        let scan = find_large_files(&[tree.root.clone()], 1024, 10, &cancel);
-        assert!(!scan.truncated);
-        assert_eq!(scan.files.len(), 2);
-        assert_eq!(scan.files[0].size, 4096);
-        assert_eq!(scan.files[1].size, 2048);
-    }
-
-    #[test]
     fn builds_usage_tree_with_folder_sizes() {
         let tree = TempTree::new("usage");
         tree.write("a.bin", &[0u8; 100]);
@@ -989,7 +1693,8 @@ mod tests {
         tree.write("sub/deep/c.bin", &[0u8; 600]);
         tree.write("other/d.bin", &[0u8; 50]);
         let cancel = AtomicBool::new(false);
-        let usage = scan_usage(&[tree.root.clone()], &cancel);
+        let scan = scan_large_and_usage(&[tree.root.clone()], 10, &cancel);
+        let usage = scan.usage;
         assert!(!usage.cancelled);
         assert_eq!(usage.total_bytes, 1050);
         assert_eq!(usage.total_files, 4);
@@ -1003,6 +1708,59 @@ mod tests {
         assert_eq!(root.children[0].children[0].size, 600);
         assert_eq!(root.children[1].name, "other");
         assert_eq!(root.children[1].size, 50);
+        assert_eq!(root.file_entries.len(), 1);
+        assert_eq!(root.file_entries[0].name, "a.bin");
+        assert_eq!(root.file_entries[0].size, 100);
+        assert!(!root.file_entries[0].deleted);
+        assert_eq!(root.children[0].file_entries.len(), 1);
+        assert_eq!(root.children[0].file_entries[0].name, "b.bin");
+        assert_eq!(root.children[0].file_entries[0].size, 300);
+        assert_eq!(root.children[0].children[0].file_entries.len(), 1);
+        assert_eq!(root.children[0].children[0].file_entries[0].name, "c.bin");
+        assert_eq!(root.children[0].children[0].file_entries[0].size, 600);
+        assert_eq!(root.children[1].file_entries.len(), 1);
+        assert_eq!(root.children[1].file_entries[0].name, "d.bin");
+        assert_eq!(root.children[1].file_entries[0].size, 50);
+    }
+
+    #[test]
+    fn usage_file_entries_sort_largest_first_with_name_tiebreak() {
+        let tree = TempTree::new("usage-file-sort");
+        tree.write("beta.txt", b"1234");
+        tree.write("Alpha.txt", b"1234");
+        tree.write("big.bin", &[0u8; 32]);
+        let cancel = AtomicBool::new(false);
+        let usage = scan_folder_map(&[tree.root.clone()], &cancel).usage;
+        let names: Vec<&str> = usage.roots[0]
+            .file_entries
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["big.bin", "Alpha.txt", "beta.txt"]);
+        assert!(usage.roots[0]
+            .file_entries
+            .iter()
+            .all(|file| !file.deleted));
+    }
+
+    #[test]
+    fn folder_map_scan_matches_combined_usage_totals() {
+        let tree = TempTree::new("map");
+        tree.write("a.bin", &[0u8; 100]);
+        tree.write("sub/b.bin", &[0u8; 300]);
+        let cancel = AtomicBool::new(false);
+        let combined = scan_large_and_usage(&[tree.root.clone()], 10, &cancel);
+        let map = scan_folder_map(&[tree.root.clone()], &cancel);
+        assert_eq!(map.mft_error, None);
+        assert_eq!(map.usage.total_bytes, combined.usage.total_bytes);
+        assert_eq!(map.usage.total_files, combined.usage.total_files);
+        assert_eq!(map.usage.roots.len(), 1);
+        assert_eq!(map.usage.roots[0].size, 400);
+        assert_eq!(map.usage.roots[0].files, 2);
+        assert_eq!(map.usage.roots[0].file_entries.len(), 1);
+        assert_eq!(map.usage.roots[0].file_entries[0].name, "a.bin");
+        assert_eq!(map.usage.roots[0].children[0].file_entries[0].name, "b.bin");
+        assert!(!map.usage.cancelled);
     }
 
     #[test]
@@ -1032,6 +1790,690 @@ mod tests {
     }
 
     #[test]
+    fn treemap_chunks_nest_folders_and_only_mark_deleted_file_leaf() {
+        let mut apps = usage_node(
+            PathBuf::from("root").join("apps"),
+            "apps",
+            1000,
+            2,
+            Vec::new(),
+            vec![
+                usage_file("big.bin", 600, false),
+                usage_file("gone.bin", 400, true),
+            ],
+        );
+        apps.deleted = true;
+        apps.deleted_files = 1;
+        let docs = usage_node(
+            PathBuf::from("root").join("docs"),
+            "docs",
+            500,
+            1,
+            Vec::new(),
+            vec![usage_file("readme.txt", 500, false)],
+        );
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            1500,
+            3,
+            vec![apps, docs],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 200.0, 100.0);
+        assert_eq!(chunks.len(), 5);
+        let apps_index = chunks
+            .iter()
+            .position(|chunk| chunk.kind == TreemapChunkKind::Folder && chunk.folder.name == "apps")
+            .expect("apps folder chunk");
+        let apps_chunk = &chunks[apps_index];
+        assert_eq!(apps_chunk.depth, 0);
+        assert!(apps_chunk.parent.is_none());
+        assert!(!apps_chunk.deleted);
+        assert!(!apps_chunk.removed);
+        assert!(apps_chunk.deleted_inside);
+        assert!(!apps_chunk.unshown_deleted);
+        assert_eq!(apps_chunk.item_count, 2);
+        assert_eq!(apps_chunk.size, 1000);
+        let docs_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::Folder && chunk.folder.name == "docs")
+            .expect("docs folder chunk");
+        assert_eq!(docs_chunk.depth, 0);
+        assert!(docs_chunk.parent.is_none());
+        assert!(!docs_chunk.deleted);
+        assert!(!docs_chunk.deleted_inside);
+        assert_ne!(apps_chunk.top_index, docs_chunk.top_index);
+        let apps_children: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| chunk.parent.is_some_and(|parent| parent.name == "apps"))
+            .collect();
+        assert_eq!(apps_children.len(), 2);
+        let first_nested_index = chunks
+            .iter()
+            .position(|chunk| chunk.parent.is_some_and(|parent| parent.name == "apps"))
+            .expect("nested apps chunk");
+        assert!(apps_index < first_nested_index);
+        assert!(treemap_folder_header(0, apps_chunk.kind, apps_chunk.rect) > 0.0);
+        assert_eq!(apps_chunk.header_height, TREEMAP_TOP_FOLDER_HEADER);
+        assert!(apps_chunk.has_children);
+        for chunk in &apps_children {
+            assert_eq!(chunk.depth, 1);
+            assert_eq!(chunk.top_index, apps_chunk.top_index);
+            assert!(chunk.rect.x >= apps_chunk.rect.x - 0.01);
+            assert!(chunk.rect.y >= apps_chunk.rect.y + TREEMAP_TOP_FOLDER_HEADER - 0.01);
+            assert!(chunk.rect.x + chunk.rect.w <= apps_chunk.rect.x + apps_chunk.rect.w + 0.01);
+            assert!(chunk.rect.y + chunk.rect.h <= apps_chunk.rect.y + apps_chunk.rect.h + 0.01);
+        }
+        let gone = apps_children
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::File && chunk.file_index == Some(1))
+            .expect("gone file chunk");
+        assert!(gone.deleted);
+        assert!(gone.deleted_inside);
+        assert!(!gone.unshown_deleted);
+        assert!(!gone.removed);
+        assert_eq!(gone.size, 400);
+        assert_eq!(gone.item_count, 1);
+        assert_eq!(
+            gone.folder.file_entries[gone.file_index.unwrap()].name,
+            "gone.bin"
+        );
+        let big = apps_children
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::File && chunk.file_index == Some(0))
+            .expect("big file chunk");
+        assert!(!big.deleted);
+        assert!(!big.deleted_inside);
+        assert_eq!(big.size, 600);
+        assert_eq!(big.item_count, 1);
+        assert_eq!(
+            big.folder.file_entries[big.file_index.unwrap()].name,
+            "big.bin"
+        );
+        let docs_children: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| chunk.parent.is_some_and(|parent| parent.name == "docs"))
+            .collect();
+        assert_eq!(docs_children.len(), 1);
+        assert_eq!(docs_children[0].depth, 1);
+        assert_eq!(docs_children[0].top_index, docs_chunk.top_index);
+        assert!(!docs_children[0].deleted);
+        assert_eq!(chunks.iter().filter(|chunk| chunk.deleted).count(), 1);
+    }
+
+    #[test]
+    fn treemap_chunks_keep_nesting_in_short_top_level_folders() {
+        let sub = usage_node(
+            PathBuf::from("root").join("sub"),
+            "sub",
+            1000,
+            1,
+            Vec::new(),
+            vec![usage_file("a.bin", 1000, false)],
+        );
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            1000,
+            1,
+            vec![sub],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 200.0, 40.0);
+        let folder = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 0 && chunk.kind == TreemapChunkKind::Folder)
+            .expect("top-level folder chunk");
+        assert_eq!(treemap_folder_header(0, folder.kind, folder.rect), 0.0);
+        assert_eq!(folder.header_height, 0.0);
+        assert!(folder.has_children);
+        assert!(chunks
+            .iter()
+            .any(|chunk| chunk.depth == 1 && chunk.kind == TreemapChunkKind::File));
+    }
+
+    #[test]
+    fn treemap_chunks_give_nested_split_folders_a_header() {
+        let movies = usage_node(
+            PathBuf::from("root").join("top").join("movies"),
+            "movies",
+            2000,
+            2,
+            Vec::new(),
+            vec![
+                usage_file("a.bin", 1200, false),
+                usage_file("b.bin", 800, false),
+            ],
+        );
+        let top = usage_node(
+            PathBuf::from("root").join("top"),
+            "top",
+            2000,
+            2,
+            vec![movies],
+            Vec::new(),
+        );
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            2000,
+            2,
+            vec![top],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 400.0, 300.0);
+        let top_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 0 && chunk.folder.name == "top")
+            .expect("top folder chunk");
+        assert_eq!(top_chunk.header_height, TREEMAP_TOP_FOLDER_HEADER);
+        assert!(top_chunk.has_children);
+        let movies_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 1 && chunk.folder.name == "movies")
+            .expect("nested movies folder chunk");
+        assert_eq!(movies_chunk.kind, TreemapChunkKind::Folder);
+        assert_eq!(movies_chunk.header_height, TREEMAP_NESTED_FOLDER_HEADER);
+        assert!(movies_chunk.has_children);
+        let nested_files: Vec<_> = chunks.iter().filter(|chunk| chunk.depth == 2).collect();
+        assert_eq!(nested_files.len(), 2);
+        for file in nested_files {
+            assert_eq!(file.parent.map(|parent| parent.name.as_str()), Some("movies"));
+            assert!(file.rect.x >= movies_chunk.rect.x - 0.01);
+            assert!(file.rect.y >= movies_chunk.rect.y + TREEMAP_NESTED_FOLDER_HEADER - 0.01);
+            assert!(file.rect.x + file.rect.w <= movies_chunk.rect.x + movies_chunk.rect.w + 0.01);
+            assert!(file.rect.y + file.rect.h <= movies_chunk.rect.y + movies_chunk.rect.h + 0.01);
+        }
+    }
+
+    #[test]
+    fn treemap_chunks_do_not_subdivide_removed_folders() {
+        let mut old = usage_node(
+            PathBuf::from("root").join("old"),
+            "old",
+            800,
+            1,
+            Vec::new(),
+            vec![usage_file("inside.bin", 800, false)],
+        );
+        old.removed = true;
+        old.deleted = true;
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            800,
+            1,
+            vec![old],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 10.0, 20.0, 300.0, 120.0);
+        assert_eq!(chunks.len(), 1);
+        let chunk = &chunks[0];
+        assert_eq!(chunk.kind, TreemapChunkKind::Folder);
+        assert_eq!(chunk.folder.name, "old");
+        assert!(chunk.removed);
+        assert!(chunk.deleted);
+        assert!(chunk.deleted_inside);
+        assert!(!chunk.unshown_deleted);
+        assert!(chunk.parent.is_none());
+        assert!(!chunk.has_children);
+    }
+
+    #[test]
+    fn treemap_small_nested_folders_get_compact_headers() {
+        let rect = TreemapRect {
+            x: 0.0,
+            y: 0.0,
+            w: 51.0,
+            h: 47.0,
+        };
+        assert_eq!(
+            treemap_folder_header(0, TreemapChunkKind::Folder, rect),
+            0.0
+        );
+        assert_eq!(
+            treemap_folder_header(1, TreemapChunkKind::Folder, rect),
+            TREEMAP_NESTED_FOLDER_HEADER
+        );
+        let small = TreemapRect {
+            x: 0.0,
+            y: 0.0,
+            w: 38.0,
+            h: 40.0,
+        };
+        assert_eq!(
+            treemap_folder_header(1, TreemapChunkKind::Folder, small),
+            TREEMAP_NESTED_FOLDER_HEADER
+        );
+        let tiny = TreemapRect {
+            x: 0.0,
+            y: 0.0,
+            w: 30.0,
+            h: 30.0,
+        };
+        assert_eq!(
+            treemap_folder_header(1, TreemapChunkKind::Folder, tiny),
+            0.0
+        );
+    }
+
+    #[test]
+    fn treemap_masterchef_sized_nested_folder_keeps_header_and_children() {
+        let small = usage_node(
+            PathBuf::from("root").join("top").join("small"),
+            "small",
+            2000,
+            2,
+            Vec::new(),
+            vec![
+                usage_file("a.bin", 1200, false),
+                usage_file("b.bin", 800, false),
+            ],
+        );
+        let top = usage_node(
+            PathBuf::from("root").join("top"),
+            "top",
+            2000,
+            2,
+            vec![small],
+            Vec::new(),
+        );
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            2000,
+            2,
+            vec![top],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 51.0, 47.0);
+        assert_eq!(chunks.len(), 4);
+        let top_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 0 && chunk.folder.name == "top")
+            .expect("top folder chunk");
+        assert_eq!(top_chunk.header_height, 0.0);
+        assert!(top_chunk.has_children);
+        let small_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 1 && chunk.folder.name == "small")
+            .expect("small nested folder chunk");
+        assert_eq!(small_chunk.kind, TreemapChunkKind::Folder);
+        assert_eq!(small_chunk.header_height, TREEMAP_NESTED_FOLDER_HEADER);
+        assert!(small_chunk.has_children);
+        assert!((small_chunk.rect.w - 51.0).abs() < 0.01);
+        assert!((small_chunk.rect.h - 47.0).abs() < 0.01);
+        let nested_files: Vec<_> = chunks.iter().filter(|chunk| chunk.depth == 2).collect();
+        assert_eq!(nested_files.len(), 2);
+        for file in nested_files {
+            assert_eq!(file.parent.map(|parent| parent.name.as_str()), Some("small"));
+            assert!(file.rect.x >= small_chunk.rect.x - 0.01);
+            assert!(file.rect.y >= small_chunk.rect.y + TREEMAP_NESTED_FOLDER_HEADER - 0.01);
+            assert!(file.rect.x + file.rect.w <= small_chunk.rect.x + small_chunk.rect.w + 0.01);
+            assert!(file.rect.y + file.rect.h <= small_chunk.rect.y + small_chunk.rect.h + 0.01);
+        }
+    }
+
+    #[test]
+    fn treemap_fair_chunk_budget_keeps_later_big_folders_visible() {
+        let movie_files = |genre: usize| -> Vec<UsageFile> {
+            (0..900)
+                .map(|index| {
+                    usage_file(
+                        &format!("movie-{genre}-{index:04}.mkv"),
+                        100,
+                        false,
+                    )
+                })
+                .collect()
+        };
+        let genres: Vec<UsageNode> = (0..7)
+            .map(|genre| {
+                usage_node(
+                    PathBuf::from("root").join("jellyfin").join("movies").join(format!("genre-{genre}")),
+                    &format!("genre-{genre}"),
+                    90_000,
+                    900,
+                    Vec::new(),
+                    movie_files(genre),
+                )
+            })
+            .collect();
+        let movies = usage_node(
+            PathBuf::from("root").join("jellyfin").join("movies"),
+            "movies",
+            630_000,
+            6300,
+            genres,
+            Vec::new(),
+        );
+        let shows: Vec<UsageNode> = (0..3)
+            .map(|show| {
+                let seasons: Vec<UsageNode> = (1..=2)
+                    .map(|season| {
+                        let episodes: Vec<UsageFile> = (0..20)
+                            .map(|episode| {
+                                usage_file(
+                                    &format!("s{show}-e{season}-{episode:02}.mkv"),
+                                    1750,
+                                    false,
+                                )
+                            })
+                            .collect();
+                        usage_node(
+                            PathBuf::from("root").join("jellyfin").join("shows").join(format!("show-{show}")).join(format!("season-{season}")),
+                            &format!("season-{season}"),
+                            35_000,
+                            20,
+                            Vec::new(),
+                            episodes,
+                        )
+                    })
+                    .collect();
+                usage_node(
+                    PathBuf::from("root").join("jellyfin").join("shows").join(format!("show-{show}")),
+                    &format!("show-{show}"),
+                    70_000,
+                    40,
+                    seasons,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let shows = usage_node(
+            PathBuf::from("root").join("jellyfin").join("shows"),
+            "shows",
+            210_000,
+            120,
+            shows,
+            Vec::new(),
+        );
+        let jellyfin = usage_node(
+            PathBuf::from("root").join("jellyfin"),
+            "jellyfin",
+            840_000,
+            6420,
+            vec![movies, shows],
+            Vec::new(),
+        );
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            840_000,
+            6420,
+            vec![jellyfin],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 1200.0, 300.0);
+        assert!(chunks.len() <= TREEMAP_MAX_CHUNKS);
+        let shows_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 1 && chunk.folder.name == "shows")
+            .expect("shows folder chunk");
+        assert_eq!(shows_chunk.kind, TreemapChunkKind::Folder);
+        assert!(shows_chunk.has_children);
+        assert_eq!(shows_chunk.header_height, TREEMAP_NESTED_FOLDER_HEADER);
+        for show in 0..3 {
+            let show_name = format!("show-{show}");
+            let show_chunk = chunks
+                .iter()
+                .find(|chunk| {
+                    chunk.depth == 2
+                        && chunk.kind == TreemapChunkKind::Folder
+                        && chunk.folder.name == show_name
+                })
+                .unwrap_or_else(|| panic!("missing {show_name} chunk"));
+            assert!(show_chunk.has_children);
+            assert_eq!(show_chunk.header_height, TREEMAP_NESTED_FOLDER_HEADER);
+        }
+        assert!(chunks.iter().any(|chunk| {
+            chunk.depth == 4
+                && chunk.kind == TreemapChunkKind::File
+                && chunk.folder.name == "season-1"
+        }));
+    }
+
+    #[test]
+    fn treemap_folders_keep_child_slots_when_direct_files_exceed_budget() {
+        let collection_files = || {
+            vec![
+                usage_file("a.mkv", 1000, false),
+                usage_file("b.mkv", 1000, false),
+            ]
+        };
+        let collections: Vec<UsageNode> = (0..20)
+            .map(|index| {
+                usage_node(
+                    PathBuf::from("root").join("movies").join(format!("collection-{index}")),
+                    &format!("collection-{index}"),
+                    2000,
+                    2,
+                    Vec::new(),
+                    collection_files(),
+                )
+            })
+            .collect();
+        let movie_files: Vec<UsageFile> = (0..4000)
+            .map(|index| usage_file(&format!("meta-{index:04}.jpg"), 10, false))
+            .collect();
+        let movies = usage_node(
+            PathBuf::from("root").join("movies"),
+            "movies",
+            120_000,
+            4040,
+            collections,
+            movie_files,
+        );
+        let shows: Vec<UsageNode> = (0..20)
+            .map(|show| {
+                let files: Vec<UsageFile> = (0..200)
+                    .map(|episode| usage_file(&format!("e{episode:03}.mkv"), 10, false))
+                    .collect();
+                usage_node(
+                    PathBuf::from("root").join("shows").join(format!("show-{show}")),
+                    &format!("show-{show}"),
+                    2000,
+                    200,
+                    Vec::new(),
+                    files,
+                )
+            })
+            .collect();
+        let shows = usage_node(
+            PathBuf::from("root").join("shows"),
+            "shows",
+            40_000,
+            4000,
+            shows,
+            Vec::new(),
+        );
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            160_000,
+            8040,
+            vec![movies, shows],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 1200.0, 300.0);
+        assert!(chunks.len() <= TREEMAP_MAX_CHUNKS);
+        let collections: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| chunk.depth == 1 && chunk.folder.name.starts_with("collection-"))
+            .collect();
+        assert_eq!(collections.len(), 20);
+        for collection in collections {
+            assert!(collection.has_children);
+            assert_eq!(collection.header_height, TREEMAP_NESTED_FOLDER_HEADER);
+        }
+        let shows_chunk = chunks
+            .iter()
+            .find(|chunk| chunk.depth == 0 && chunk.folder.name == "shows")
+            .expect("shows folder chunk");
+        assert!(shows_chunk.has_children);
+    }
+
+    #[test]
+    fn treemap_chunks_mark_unshown_deleted_folder() {
+        let mut app = usage_node(
+            PathBuf::from("root").join("app"),
+            "app",
+            500,
+            1,
+            Vec::new(),
+            vec![usage_file("gone.bin", 500, true)],
+        );
+        app.deleted = true;
+        app.deleted_files = 1;
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            500,
+            1,
+            vec![app],
+            Vec::new(),
+        );
+        // Too small to draw the child file chunk at this zoom, so the folder
+        // stays its normal color and gets the hidden-deletion marker flag.
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 16.0, 10.0);
+        assert_eq!(chunks.len(), 1);
+        let chunk = &chunks[0];
+        assert_eq!(chunk.kind, TreemapChunkKind::Folder);
+        assert!(!chunk.deleted);
+        assert!(chunk.deleted_inside);
+        assert!(chunk.unshown_deleted);
+        assert!(!chunk.removed);
+    }
+
+    #[test]
+    fn treemap_chunks_mark_deleted_item_in_aggregate() {
+        let count = TREEMAP_MAX_ITEMS + 100;
+        let files: Vec<UsageFile> = (0..count)
+            .map(|index| {
+                usage_file(
+                    &format!("f{index:04}.bin"),
+                    10_000 - index as u64,
+                    index == TREEMAP_MAX_ITEMS + 4,
+                )
+            })
+            .collect();
+        let total_size: u64 = files.iter().map(|file| file.size).sum();
+        let mut root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            total_size,
+            count as u64,
+            Vec::new(),
+            files,
+        );
+        root.deleted = true;
+        root.deleted_files = 1;
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 400.0, 200.0);
+        assert_eq!(chunks.len(), TREEMAP_MAX_ITEMS);
+        let other = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::Other)
+            .expect("aggregate other chunk");
+        assert_eq!(other.item_count, (count - (TREEMAP_MAX_ITEMS - 1)) as u64);
+        assert!(other.deleted);
+        assert!(other.deleted_inside);
+    }
+
+    #[test]
+    fn treemap_chunks_show_deleted_zero_byte_file() {
+        let mut root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            0,
+            1,
+            Vec::new(),
+            vec![usage_file("empty.tmp", 0, true)],
+        );
+        root.deleted = true;
+        root.deleted_files = 1;
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 120.0, 60.0);
+        assert_eq!(chunks.len(), 1);
+        let chunk = &chunks[0];
+        assert_eq!(chunk.kind, TreemapChunkKind::File);
+        assert_eq!(chunk.file_index, Some(0));
+        assert_eq!(chunk.size, 0);
+        assert!(chunk.deleted);
+        assert!(chunk.rect.w > 0.0 && chunk.rect.h > 0.0);
+        assert!(chunk.rect.x >= -0.01 && chunk.rect.y >= -0.01);
+        assert!(chunk.rect.x + chunk.rect.w <= 120.01);
+        assert!(chunk.rect.y + chunk.rect.h <= 60.01);
+    }
+
+    #[test]
+    fn treemap_chunks_handle_empty_folders_and_bad_bounds() {
+        let empty = usage_node(
+            PathBuf::from("root"),
+            "root",
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(usage_treemap_chunks(&empty, 0.0, 0.0, 200.0, 100.0).is_empty());
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            10,
+            1,
+            Vec::new(),
+            vec![usage_file("a.bin", 10, false)],
+        );
+        assert!(usage_treemap_chunks(&root, 0.0, 0.0, 0.0, 100.0).is_empty());
+        assert!(usage_treemap_chunks(&root, 0.0, 0.0, -10.0, 100.0).is_empty());
+        assert!(usage_treemap_chunks(&root, 0.0, 0.0, 100.0, -1.0).is_empty());
+    }
+
+    #[test]
+    fn treemap_chunks_cap_large_folders_with_other_aggregate() {
+        let count = TREEMAP_MAX_ITEMS + 100;
+        let files: Vec<UsageFile> = (0..count)
+            .map(|index| usage_file(&format!("f{index:04}.bin"), 10_000 - index as u64, false))
+            .collect();
+        let omitted_size: u64 = files[TREEMAP_MAX_ITEMS - 1..]
+            .iter()
+            .map(|file| file.size)
+            .sum();
+        let total_size: u64 = files.iter().map(|file| file.size).sum();
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            total_size,
+            count as u64,
+            Vec::new(),
+            files,
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 400.0, 200.0);
+        assert_eq!(chunks.len(), TREEMAP_MAX_ITEMS);
+        let other = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::Other)
+            .expect("aggregate other chunk");
+        assert_eq!(other.item_count, (count - (TREEMAP_MAX_ITEMS - 1)) as u64);
+        assert_eq!(other.size, omitted_size);
+        assert_eq!(other.folder.name, "root");
+        assert_eq!(other.depth, 0);
+        assert!(!other.deleted);
+        assert!(!other.deleted_inside);
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|chunk| chunk.kind == TreemapChunkKind::File)
+                .count(),
+            TREEMAP_MAX_ITEMS - 1
+        );
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.depth, 0);
+            assert_eq!(chunk.top_index, index);
+        }
+    }
+
+    #[test]
     fn delete_refuses_paths_outside_scan_roots() {
         let inside = TempTree::new("inside");
         let outside = TempTree::new("outside");
@@ -1048,9 +2490,16 @@ mod tests {
     }
 
     #[test]
-    fn drive_labels_are_short() {
-        assert_eq!(drive_label(Path::new(r"C:\")), "Drive C:");
-        assert_eq!(drive_label(Path::new(r"d:\\")), "Drive d:");
+    fn drive_labels_include_windows_volume_names() {
+        assert_eq!(format_drive_label(Path::new(r"C:\"), ""), "Drive C:");
+        assert_eq!(
+            format_drive_label(Path::new(r"C:\"), "Local Disk"),
+            "Drive C: Local Disk"
+        );
+        assert_eq!(
+            format_drive_label(Path::new(r"d:\\"), "HDD"),
+            "Drive d: HDD"
+        );
         assert_eq!(drive_label(Path::new("/tmp/scan")), "/tmp/scan");
     }
 
@@ -1144,7 +2593,7 @@ mod tests {
         let loose = tree.write("loose.bin", &[0u8; 100]);
         tree.write("sub/inner.bin", &[0u8; 300]);
         let cancel = AtomicBool::new(false);
-        let mut usage = scan_usage(&[tree.root.clone()], &cancel);
+        let mut usage = scan_large_and_usage(&[tree.root.clone()], 10, &cancel).usage;
         assert!(usage_remove_file(&mut usage, &loose, 100));
         assert_eq!(usage.total_bytes, 300);
         assert_eq!(usage.total_files, 1);
@@ -1172,6 +2621,136 @@ mod tests {
             inner,
         ]);
         assert_eq!(roots, vec![outer, other]);
+    }
+
+    #[test]
+    fn combined_scan_keeps_small_files_and_largest_list() {
+        let tree = TempTree::new("combined");
+        tree.write("tiny.txt", b"abc");
+        tree.write("nested/small.bin", &[0u8; 64]);
+        tree.write("nested/big.bin", &vec![b'b'; 4096]);
+        let cancel = AtomicBool::new(false);
+        let scan = scan_large_and_usage(&[tree.root.clone()], 2, &cancel);
+        assert!(!scan.usage.cancelled);
+        assert!(!scan.usage.mft);
+        assert_eq!(scan.usage.total_files, 3);
+        assert_eq!(scan.usage.total_bytes, 3 + 64 + 4096);
+        assert_eq!(scan.large.total_found, 3);
+        assert_eq!(scan.large.total_bytes, 3 + 64 + 4096);
+        assert!(scan.large.truncated);
+        assert_eq!(scan.large.files.len(), 2);
+        assert_eq!(scan.large.files[0].size, 4096);
+        assert_eq!(scan.large.files[1].size, 64);
+        let all = scan_large_and_usage(&[tree.root.clone()], 10, &cancel);
+        assert!(!all.large.truncated);
+        assert_eq!(all.large.files.len(), 3);
+        assert_eq!(all.large.files[2].size, 3);
+    }
+
+    #[test]
+    fn mark_deleted_flags_folders_ancestors_and_direct_files() {
+        let tree = TempTree::new("mark-deleted");
+        let loose = tree.write("loose.bin", b"abc");
+        tree.write("loose-keep.bin", b"keep");
+        tree.write("sub/inner.bin", &[0u8; 32]);
+        tree.write("other/keep.bin", &[0u8; 16]);
+        let cancel = AtomicBool::new(false);
+        let mut usage = scan_large_and_usage(&[tree.root.clone()], 10, &cancel).usage;
+        let sub = tree.root.join("sub");
+        assert!(usage_mark_deleted(&mut usage, &loose));
+        assert_eq!(usage.roots[0].deleted_files, 1);
+        assert!(usage.roots[0].deleted);
+        assert!(!usage.roots[0].removed);
+        let loose_entry = usage.roots[0]
+            .file_entries
+            .iter()
+            .find(|file| file.name == "loose.bin")
+            .expect("loose file entry");
+        assert!(loose_entry.deleted);
+        let keep_entry = usage.roots[0]
+            .file_entries
+            .iter()
+            .find(|file| file.name == "loose-keep.bin")
+            .expect("kept file entry");
+        assert!(!keep_entry.deleted);
+        assert!(usage_mark_deleted(&mut usage, &loose));
+        assert_eq!(usage.roots[0].deleted_files, 1);
+        let sub_node = usage.roots[0]
+            .children
+            .iter()
+            .find(|node| node.path == sub)
+            .expect("sub node");
+        assert!(!sub_node.deleted);
+        assert_eq!(sub_node.file_entries.len(), 1);
+        assert_eq!(sub_node.file_entries[0].name, "inner.bin");
+        assert!(!sub_node.file_entries[0].deleted);
+        assert!(usage_mark_deleted(&mut usage, &sub));
+        assert!(usage.roots[0].deleted);
+        let sub_node = usage.roots[0]
+            .children
+            .iter()
+            .find(|node| node.path == sub)
+            .expect("sub node");
+        assert!(sub_node.removed);
+        assert!(sub_node.deleted);
+        assert!(!sub_node.file_entries[0].deleted);
+        let other_node = usage.roots[0]
+            .children
+            .iter()
+            .find(|node| node.path == tree.root.join("other"))
+            .expect("other node");
+        assert!(!other_node.deleted);
+        assert!(!other_node.removed);
+        assert!(!other_node.file_entries[0].deleted);
+        assert!(!usage_mark_deleted(
+            &mut usage,
+            Path::new("elsewhere/outside.bin")
+        ));
+    }
+
+    #[test]
+    fn mark_deleted_uses_matching_leaf_and_falls_back_for_unknown_files() {
+        let root_path = PathBuf::from("scan-root");
+        let mut usage = UsageScan {
+            roots: vec![usage_node(
+                root_path.clone(),
+                "scan-root",
+                100,
+                1,
+                Vec::new(),
+                vec![usage_file("known.bin", 100, false)],
+            )],
+            total_bytes: 100,
+            total_files: 1,
+            ..UsageScan::default()
+        };
+        let upper = root_path.join("KNOWN.BIN");
+        assert!(usage_mark_deleted(&mut usage, &upper));
+        assert!(usage.roots[0].file_entries[0].deleted);
+        assert_eq!(usage.roots[0].deleted_files, 1);
+        assert!(usage_mark_deleted(&mut usage, &upper));
+        assert_eq!(usage.roots[0].deleted_files, 1);
+        let unknown = root_path.join("missing.bin");
+        assert!(usage_mark_deleted(&mut usage, &unknown));
+        assert_eq!(usage.roots[0].deleted_files, 2);
+        assert_eq!(usage.roots[0].file_entries.len(), 1);
+        assert!(usage.roots[0].file_entries[0].deleted);
+        let chunks = usage_treemap_chunks(&usage.roots[0], 0.0, 0.0, 200.0, 100.0);
+        assert_eq!(chunks.len(), 2);
+        let marker = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::DeletedItems)
+            .expect("deleted items marker");
+        assert!(marker.deleted);
+        assert!(marker.deleted_inside);
+        assert_eq!(marker.item_count, 1);
+        assert_eq!(marker.size, 0);
+        assert!(marker.rect.w > 0.0 && marker.rect.h > 0.0);
+        let leaf = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::File)
+            .expect("file leaf");
+        assert!(leaf.deleted);
     }
 
     #[cfg(windows)]

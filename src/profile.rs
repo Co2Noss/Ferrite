@@ -1,9 +1,10 @@
 //! Saved user preferences in `%LOCALAPPDATA%\Ferrite\profile.json`.
 //!
-//! The profile keeps only choices the user made: Cleaner checkboxes, RAM
-//! booster settings, and favorite Speedtest servers. It never stores consent,
-//! scan results, API keys, or anything from the network. Missing or malformed
-//! files fall back to defaults so a bad file cannot block the app.
+//! The profile keeps only choices the user made: theme and accent color,
+//! startup page and sidebar preferences, Cleaner checkboxes, RAM booster
+//! settings, and favorite Speedtest servers. It never stores consent, scan
+//! results, API keys, or anything from the network. Missing or malformed files
+//! fall back to defaults so a bad file cannot block the app.
 
 use std::fs;
 use std::io;
@@ -21,10 +22,123 @@ pub const MAX_BOOSTER_THRESHOLD_PERCENT: u32 = 50;
 pub const MIN_BOOSTER_INTERVAL_SECS: u64 = 15;
 pub const MAX_BOOSTER_INTERVAL_SECS: u64 = 600;
 
+/// Page ids that can be saved as the last open page.
+pub const PAGE_IDS: [&str; 14] = [
+    "overview",
+    "diagnostics",
+    "bsod",
+    "restore",
+    "eventlog",
+    "cleaner",
+    "disks",
+    "files",
+    "uninstaller",
+    "security",
+    "processes",
+    "startup",
+    "ram",
+    "network",
+];
+
+/// Theme choice saved in the profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeSetting {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeSetting {
+    pub const ALL: [ThemeSetting; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+/// Accent color preset saved in the profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccentSetting {
+    #[default]
+    Copper,
+    Teal,
+    Blue,
+    Violet,
+    Slate,
+}
+
+impl AccentSetting {
+    pub const ALL: [AccentSetting; 5] = [
+        Self::Copper,
+        Self::Teal,
+        Self::Blue,
+        Self::Violet,
+        Self::Slate,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Copper => "copper",
+            Self::Teal => "teal",
+            Self::Blue => "blue",
+            Self::Violet => "violet",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value {
+            "copper" => Some(Self::Copper),
+            "teal" => Some(Self::Teal),
+            "blue" => Some(Self::Blue),
+            "violet" => Some(Self::Violet),
+            "slate" => Some(Self::Slate),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copper => "Copper",
+            Self::Teal => "Teal",
+            Self::Blue => "Blue",
+            Self::Violet => "Violet",
+            Self::Slate => "Slate",
+        }
+    }
+}
+
 /// Saved preferences. `cleaner_categories` is `None` when the user has never
 /// saved Cleaner picks, so the UI can apply its own defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
+    pub theme: ThemeSetting,
+    pub accent: AccentSetting,
+    pub remember_last_page: bool,
+    pub last_page: String,
+    pub start_sidebar_collapsed: bool,
     pub cleaner_categories: Option<Vec<String>>,
     pub booster_enabled: bool,
     pub booster_threshold_percent: u32,
@@ -35,6 +149,11 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            theme: ThemeSetting::System,
+            accent: AccentSetting::Copper,
+            remember_last_page: false,
+            last_page: String::new(),
+            start_sidebar_collapsed: false,
             cleaner_categories: None,
             booster_enabled: false,
             booster_threshold_percent: DEFAULT_BOOSTER_THRESHOLD_PERCENT,
@@ -52,6 +171,16 @@ impl Profile {
             .filter(|category| ids.iter().any(|id| id == category.id()))
             .map(|category| category.id().to_string())
             .collect()
+    }
+
+    /// Keep only a known page id so a bad profile cannot point at a missing page.
+    pub fn sanitize_page_id(id: &str) -> String {
+        let trimmed = id.trim();
+        if PAGE_IDS.contains(&trimmed) {
+            trimmed.to_string()
+        } else {
+            String::new()
+        }
     }
 
     /// Store a Cleaner pick list using the built-in order.
@@ -79,6 +208,7 @@ impl Profile {
         if let Some(ids) = &self.cleaner_categories {
             self.cleaner_categories = Some(Self::sanitize_cleaner_ids(ids));
         }
+        self.last_page = Self::sanitize_page_id(&self.last_page);
     }
 }
 
@@ -109,6 +239,15 @@ fn parse_location(value: &Value) -> Option<SpeedLocation> {
 pub fn encode(profile: &Profile) -> String {
     let value = json!({
         "version": 1,
+        "appearance": {
+            "theme": profile.theme.id(),
+            "accent": profile.accent.id(),
+        },
+        "behavior": {
+            "remember_last_page": profile.remember_last_page,
+            "start_sidebar_collapsed": profile.start_sidebar_collapsed,
+            "last_page": profile.last_page,
+        },
         "cleaner_categories": profile.cleaner_categories,
         "booster": {
             "enabled": profile.booster_enabled,
@@ -131,6 +270,36 @@ pub fn parse(text: &str) -> Option<Profile> {
     let value: Value = serde_json::from_str(text.trim().trim_start_matches('\u{feff}')).ok()?;
     let object = value.as_object()?;
     let mut profile = Profile::default();
+    if let Some(appearance) = object.get("appearance").and_then(Value::as_object) {
+        if let Some(theme) = appearance
+            .get("theme")
+            .and_then(Value::as_str)
+            .and_then(ThemeSetting::from_id)
+        {
+            profile.theme = theme;
+        }
+        if let Some(accent) = appearance
+            .get("accent")
+            .and_then(Value::as_str)
+            .and_then(AccentSetting::from_id)
+        {
+            profile.accent = accent;
+        }
+    }
+    if let Some(behavior) = object.get("behavior").and_then(Value::as_object) {
+        if let Some(remember) = behavior.get("remember_last_page").and_then(Value::as_bool) {
+            profile.remember_last_page = remember;
+        }
+        if let Some(collapsed) = behavior
+            .get("start_sidebar_collapsed")
+            .and_then(Value::as_bool)
+        {
+            profile.start_sidebar_collapsed = collapsed;
+        }
+        if let Some(page) = behavior.get("last_page").and_then(Value::as_str) {
+            profile.last_page = page.to_string();
+        }
+    }
     if let Some(categories) = object.get("cleaner_categories") {
         if let Some(items) = categories.as_array() {
             let ids: Vec<String> = items
@@ -251,6 +420,11 @@ mod tests {
         profile.booster_threshold_percent = 25;
         profile.booster_interval_secs = 120;
         profile.speedtest_favorites = vec![sample_location("1", "speed.example.test:8080")];
+        profile.theme = ThemeSetting::Dark;
+        profile.accent = AccentSetting::Violet;
+        profile.remember_last_page = true;
+        profile.last_page = "files".to_string();
+        profile.start_sidebar_collapsed = true;
         let parsed = parse(&encode(&profile)).expect("profile");
         assert_eq!(parsed, profile);
         assert_eq!(parsed.cleaner_categories.as_deref(), Some(&["user-temp".to_string(), "shader-cache".to_string()][..]));
@@ -282,6 +456,45 @@ mod tests {
         assert_eq!(parsed.booster_interval_secs, 15);
         assert_eq!(parsed.speedtest_favorites.len(), 1);
         assert_eq!(parsed.speedtest_favorites[0].name, "Good");
+    }
+
+    #[test]
+    fn bad_appearance_and_page_values_fall_back_to_defaults() {
+        let parsed = parse(
+            r#"{
+                "appearance": {"theme": "neon", "accent": "magenta"},
+                "behavior": {"remember_last_page": true, "start_sidebar_collapsed": true, "last_page": "missing-page"},
+                "cleaner_categories": ["user-temp"]
+            }"#,
+        )
+        .expect("profile");
+        assert_eq!(parsed.theme, ThemeSetting::System);
+        assert_eq!(parsed.accent, AccentSetting::Copper);
+        assert!(parsed.remember_last_page);
+        assert!(parsed.start_sidebar_collapsed);
+        assert_eq!(parsed.last_page, "");
+        assert_eq!(parsed.cleaner_categories, Some(vec!["user-temp".to_string()]));
+        assert_eq!(Profile::sanitize_page_id(" files "), "files");
+        assert_eq!(Profile::sanitize_page_id("nope"), "");
+    }
+
+    #[test]
+    fn older_profiles_without_new_settings_still_load() {
+        let parsed = parse(
+            r#"{
+                "version": 1,
+                "cleaner_categories": ["windows-temp"],
+                "booster": {"enabled": true, "threshold_percent": 20, "interval_secs": 90},
+                "speedtest_favorites": []
+            }"#,
+        )
+        .expect("profile");
+        assert_eq!(parsed.theme, ThemeSetting::System);
+        assert_eq!(parsed.accent, AccentSetting::Copper);
+        assert!(!parsed.remember_last_page);
+        assert!(!parsed.start_sidebar_collapsed);
+        assert_eq!(parsed.last_page, "");
+        assert!(parsed.booster_enabled);
     }
 
     #[test]

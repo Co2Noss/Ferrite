@@ -21,7 +21,7 @@ use crate::diagnostics::{self, DiagEvent, DiagOutcome, DiagnosticKind};
 use crate::disk;
 use crate::eventlog;
 use crate::appcache::{self, AppCache};
-use crate::filestools::{self, ScanFolder};
+use crate::filestools;
 use crate::netusage;
 use crate::nic;
 use crate::privacy::{self, PrivacyApp, PrivacyCategory};
@@ -69,12 +69,21 @@ const IC_RESTORE: &str = "\u{E777}";
 const IC_EVENTLOG: &str = "\u{E9D9}";
 const IC_COLLAPSE: &str = "\u{E76B}";
 const IC_EXPAND: &str = "\u{E76C}";
+const IC_SETTINGS: &str = "\u{E713}";
 
 // Project logo mark embedded as raw RGBA so the binary needs no image decoder.
 const LOGO_SIZE: usize = 128;
 const LOGO_RGBA: &[u8] = include_bytes!("../assets/ferrite-mark-128.rgba");
 const ICON_SIZE: u32 = 64;
 const ICON_RGBA: &[u8] = include_bytes!("../assets/ferrite-mark-64.rgba");
+// Official GitHub mark, rasterized from the path used on the website. Stored
+// as white RGB plus alpha so the app can tint it with the current text color.
+const GITHUB_MARK_SIZE: usize = 64;
+const GITHUB_MARK_RGBA: &[u8] = include_bytes!("../assets/github-mark-64.rgba");
+const GITHUB_URL: &str = "https://github.com/Co2Noss/Ferrite";
+const GITHUB_ISSUE_URL: &str = "https://github.com/Co2Noss/Ferrite/issues/new";
+const GITHUB_RELEASES_URL: &str = "https://github.com/Co2Noss/Ferrite/releases";
+const GITHUB_SITE_URL: &str = "https://co2noss.github.io/Ferrite/";
 
 fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
@@ -122,8 +131,127 @@ struct Palette {
     info_bg: Color32,
 }
 
+#[derive(Clone, Copy)]
+struct AccentColors {
+    border: u32,
+    accent: u32,
+    bright: u32,
+    on_accent: u32,
+    soft: u32,
+    selection: u32,
+    primary: u32,
+    primary_hover: u32,
+}
+
+fn accent_colors(dark: bool, accent: profile::AccentSetting) -> AccentColors {
+    use profile::AccentSetting::{Blue, Copper, Slate, Teal, Violet};
+    match (dark, accent) {
+        (true, Copper) => AccentColors {
+            border: 0x5A3E2E,
+            accent: 0xE86C3A,
+            bright: 0xF08A56,
+            on_accent: 0x1C1208,
+            soft: 0x2A1E1A,
+            selection: 0x3A2820,
+            primary: 0xE86C3A,
+            primary_hover: 0xF07B4B,
+        },
+        (true, Teal) => AccentColors {
+            border: 0x2A4F4A,
+            accent: 0x2FB8A6,
+            bright: 0x5FD0BF,
+            on_accent: 0x061815,
+            soft: 0x16302D,
+            selection: 0x1E4440,
+            primary: 0x2FB8A6,
+            primary_hover: 0x43C9B7,
+        },
+        (true, Blue) => AccentColors {
+            border: 0x2D4369,
+            accent: 0x5B9DFF,
+            bright: 0x82B6FF,
+            on_accent: 0x071326,
+            soft: 0x182A45,
+            selection: 0x203656,
+            primary: 0x4F8FEF,
+            primary_hover: 0x64A1F7,
+        },
+        (true, Violet) => AccentColors {
+            border: 0x4A3A6B,
+            accent: 0xA77BF3,
+            bright: 0xC09AF8,
+            on_accent: 0x120A24,
+            soft: 0x251E3A,
+            selection: 0x32274E,
+            primary: 0x9A6CEA,
+            primary_hover: 0xAB82F2,
+        },
+        (true, Slate) => AccentColors {
+            border: 0x3F4B5E,
+            accent: 0x9AA8BD,
+            bright: 0xB7C3D4,
+            on_accent: 0x0B1018,
+            soft: 0x1F2632,
+            selection: 0x2B3443,
+            primary: 0x8393AA,
+            primary_hover: 0x97A6BA,
+        },
+        (false, Copper) => AccentColors {
+            border: 0xEAC7B2,
+            accent: 0xC2581B,
+            bright: 0xA8460F,
+            on_accent: 0x1C1208,
+            soft: 0xFAEEE6,
+            selection: 0xF4DFD0,
+            primary: 0xE56F2D,
+            primary_hover: 0xF0803A,
+        },
+        (false, Teal) => AccentColors {
+            border: 0xA9DAD2,
+            accent: 0x0E7C6C,
+            bright: 0x0A6256,
+            on_accent: 0xFFFFFF,
+            soft: 0xE3F4F1,
+            selection: 0xC9EAE4,
+            primary: 0x0E8574,
+            primary_hover: 0x0C7062,
+        },
+        (false, Blue) => AccentColors {
+            border: 0xB7CDEE,
+            accent: 0x1F63C4,
+            bright: 0x174E9C,
+            on_accent: 0xFFFFFF,
+            soft: 0xE7EFFA,
+            selection: 0xD3E2F7,
+            primary: 0x2568CC,
+            primary_hover: 0x1D57AE,
+        },
+        (false, Violet) => AccentColors {
+            border: 0xD2C1EE,
+            accent: 0x6E3FC4,
+            bright: 0x573099,
+            on_accent: 0xFFFFFF,
+            soft: 0xF1EBFB,
+            selection: 0xE3D7F6,
+            primary: 0x7445C9,
+            primary_hover: 0x6236B0,
+        },
+        (false, Slate) => AccentColors {
+            border: 0xC3CBDA,
+            accent: 0x4A5A70,
+            bright: 0x37455A,
+            on_accent: 0xFFFFFF,
+            soft: 0xE9EDF3,
+            selection: 0xD8DFE9,
+            primary: 0x52637B,
+            primary_hover: 0x43536A,
+        },
+    }
+}
+
 impl Palette {
-    fn for_dark(dark: bool) -> Self {
+    fn for_theme(dark: bool, accent: profile::AccentSetting) -> Self {
+        let a = accent_colors(dark, accent);
         if dark {
             Self {
                 bg: rgb(0x0F1115),
@@ -134,18 +262,18 @@ impl Palette {
                 inset: rgb(0x111419),
                 border: rgb(0x2A2F3A),
                 border_strong: rgb(0x3D4554),
-                accent_border: rgb(0x5A3E2E),
+                accent_border: rgb(a.border),
                 text: rgb(0xE6EDF3),
                 text_soft: rgb(0xC9D1D9),
                 muted: rgb(0x9AA6B5),
                 faint: rgb(0x7F8A9A),
-                accent: rgb(0xE86C3A),
-                accent_bright: rgb(0xF08A56),
-                on_accent: rgb(0x1C1208),
-                accent_soft: rgb(0x2A1E1A),
-                selection: rgb(0x3A2820),
-                primary: rgb(0xE86C3A),
-                primary_hover: rgb(0xF07B4B),
+                accent: rgb(a.accent),
+                accent_bright: rgb(a.bright),
+                on_accent: rgb(a.on_accent),
+                accent_soft: rgb(a.soft),
+                selection: rgb(a.selection),
+                primary: rgb(a.primary),
+                primary_hover: rgb(a.primary_hover),
                 success: rgb(0x4ADE80),
                 success_bg: rgb(0x163326),
                 danger: rgb(0xFF9AA5),
@@ -167,18 +295,18 @@ impl Palette {
                 inset: rgb(0xF2F4F8),
                 border: rgb(0xE3E7EE),
                 border_strong: rgb(0xC9D0DA),
-                accent_border: rgb(0xEAC7B2),
+                accent_border: rgb(a.border),
                 text: rgb(0x10151D),
                 text_soft: rgb(0x2D3745),
                 muted: rgb(0x566274),
                 faint: rgb(0x5F6C7F),
-                accent: rgb(0xC2581B),
-                accent_bright: rgb(0xA8460F),
-                on_accent: rgb(0x1C1208),
-                accent_soft: rgb(0xFAEEE6),
-                selection: rgb(0xF4DFD0),
-                primary: rgb(0xE56F2D),
-                primary_hover: rgb(0xF0803A),
+                accent: rgb(a.accent),
+                accent_bright: rgb(a.bright),
+                on_accent: rgb(a.on_accent),
+                accent_soft: rgb(a.soft),
+                selection: rgb(a.selection),
+                primary: rgb(a.primary),
+                primary_hover: rgb(a.primary_hover),
                 success: rgb(0x14683A),
                 success_bg: rgb(0xE4F4EA),
                 danger: rgb(0xB3261E),
@@ -309,8 +437,8 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_theme(ctx: &egui::Context, dark: bool) {
-    let p = Palette::for_dark(dark);
+fn theme_style(ctx: &egui::Context, dark: bool, accent: profile::AccentSetting) -> egui::Style {
+    let p = Palette::for_theme(dark, accent);
     let mut style = (*ctx.style()).clone();
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -414,7 +542,46 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     ]
     .into_iter()
     .collect();
-    ctx.set_style(style);
+    style
+}
+
+fn apply_theme(ctx: &egui::Context, accent: profile::AccentSetting) {
+    let dark_style = theme_style(ctx, true, accent);
+    let light_style = theme_style(ctx, false, accent);
+    ctx.set_style_of(egui::Theme::Dark, dark_style);
+    ctx.set_style_of(egui::Theme::Light, light_style);
+}
+
+fn theme_preference(setting: profile::ThemeSetting) -> egui::ThemePreference {
+    match setting {
+        profile::ThemeSetting::System => egui::ThemePreference::System,
+        profile::ThemeSetting::Light => egui::ThemePreference::Light,
+        profile::ThemeSetting::Dark => egui::ThemePreference::Dark,
+    }
+}
+
+fn next_recorded_section(
+    remember_last_page: bool,
+    startup_task_page: bool,
+    recorded: Section,
+    current: Section,
+) -> Option<Section> {
+    if remember_last_page && !startup_task_page && recorded != current {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+fn theme_is_dark(ctx: &egui::Context, setting: profile::ThemeSetting) -> bool {
+    match setting {
+        profile::ThemeSetting::Light => false,
+        profile::ThemeSetting::Dark => true,
+        profile::ThemeSetting::System => ctx
+            .system_theme()
+            .map(|theme| theme == egui::Theme::Dark)
+            .unwrap_or_else(|| ctx.style().visuals.dark_mode),
+    }
 }
 
 // Project logo mark stored in assets/; embedded so the binary needs no
@@ -430,6 +597,11 @@ fn build_icon() -> egui::IconData {
 fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
     let image = egui::ColorImage::from_rgba_unmultiplied([LOGO_SIZE, LOGO_SIZE], LOGO_RGBA);
     ctx.load_texture("ferrite_logo", image, egui::TextureOptions::LINEAR)
+}
+
+fn load_github_mark(ctx: &egui::Context) -> egui::TextureHandle {
+    let image = egui::ColorImage::from_rgba_unmultiplied([GITHUB_MARK_SIZE, GITHUB_MARK_SIZE], GITHUB_MARK_RGBA);
+    ctx.load_texture("github_mark", image, egui::TextureOptions::LINEAR)
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +984,172 @@ fn brand_mark(ui: &mut Ui, logo: &egui::TextureHandle, size: f32) -> egui::Respo
     response
 }
 
+fn settings_choice_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    selected: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(90.0, 33.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let rounding = Rounding::same(10.0);
+        let fill = if selected {
+            p.primary
+        } else if response.hovered() {
+            p.raised
+        } else {
+            p.card_hover
+        };
+        let stroke = if selected {
+            p.primary
+        } else if response.hovered() {
+            p.accent
+        } else {
+            p.border_strong
+        };
+        ui.painter().rect_filled(rect, rounding, fill);
+        ui.painter()
+            .rect_stroke(rect, rounding, Stroke::new(1.0_f32, stroke));
+        let fg = if selected {
+            p.on_accent
+        } else if response.hovered() {
+            p.text
+        } else {
+            p.text_soft
+        };
+        let label_pos = rect.center() - egui::vec2(if selected { 6.0 } else { 0.0 }, 0.0);
+        ui.painter().text(
+            label_pos,
+            Align2::CENTER_CENTER,
+            label,
+            semibold(13.0),
+            fg,
+        );
+        if selected {
+            ui.painter().text(
+                Pos2::new(rect.right() - 15.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                IC_CHECK,
+                icon_font(10.0),
+                fg,
+            );
+        }
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+    });
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn accent_swatch_button(
+    ui: &mut Ui,
+    p: &Palette,
+    dark: bool,
+    accent: profile::AccentSetting,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(94.0, 34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let rounding = Rounding::same(10.0);
+        let fill = if selected {
+            p.accent_soft
+        } else if response.hovered() {
+            p.card_hover
+        } else {
+            p.card
+        };
+        ui.painter().rect_filled(rect, rounding, fill);
+        let stroke = if selected {
+            p.accent_bright
+        } else if response.hovered() {
+            p.accent
+        } else {
+            p.border_strong
+        };
+        ui.painter()
+            .rect_stroke(rect, rounding, Stroke::new(1.0_f32, stroke));
+        let dot = Pos2::new(rect.left() + 17.0, rect.center().y);
+        let swatch = rgb(accent_colors(dark, accent).accent);
+        ui.painter().circle_filled(dot, 6.0, swatch);
+        ui.painter().circle_stroke(
+            dot,
+            6.0,
+            Stroke::new(1.0_f32, with_alpha(p.text, 60)),
+        );
+        let text_color = if selected {
+            p.accent_bright
+        } else if response.hovered() {
+            p.text
+        } else {
+            p.text_soft
+        };
+        ui.painter().text(
+            Pos2::new(rect.left() + 29.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            accent.label(),
+            FontId::proportional(12.0),
+            text_color,
+        );
+        if selected {
+            ui.painter().text(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                IC_CHECK,
+                icon_font(10.0),
+                p.accent_bright,
+            );
+        }
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            true,
+            selected,
+            accent.label(),
+        )
+    });
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("Use the {} accent color.", accent.label()))
+}
+
+fn settings_github_mark(
+    ui: &mut Ui,
+    p: &Palette,
+    texture: &egui::TextureHandle,
+    size: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            p.text,
+        );
+    }
+    response
+}
+
+fn open_data_folder() -> Result<(), String> {
+    let base = winutil::local_app_data_dir()
+        .ok_or_else(|| "Could not find the local app data folder.".to_string())?;
+    let dir = base.join("Ferrite");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    winutil::open_path(&dir)
+}
+
+fn open_reports_folder() -> Result<(), String> {
+    let dir = winutil::reports_dir()?;
+    winutil::open_path(&dir)
+}
+
 fn nav_toggle_button(ui: &mut Ui, p: &Palette, icon: &str, tooltip: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -1118,7 +1456,7 @@ impl Section {
             Section::EventLog => "Read recent Windows errors and warnings in plain English. See what happened, what matters, and what to try.",
             Section::Disks => "Check drive health, temperature, and S.M.A.R.T. or NVMe data on this PC. Nothing gets uploaded.",
             Section::Cleaner => "Measure temp files and caches first. Then delete only what you picked.",
-            Section::Files => "Find big files and duplicates, clear app caches, and clean browser and app data.",
+            Section::Files => "Map folder sizes on a drive, find duplicates, clear app caches, and clean browser and app data.",
             Section::Processes => "See what is running and check executable hashes with VirusTotal when you ask.",
             Section::Uninstaller => "Look through installed apps and start their official uninstallers.",
             Section::Startup => "See what starts with Windows and switch entries on or off without deleting anything.",
@@ -1143,6 +1481,45 @@ impl Section {
             Section::Startup => "Startup",
             Section::Ram => "RAM booster",
             Section::Network => "Network",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Section::Overview => "overview",
+            Section::Diagnostics => "diagnostics",
+            Section::Security => "security",
+            Section::Bsod => "bsod",
+            Section::Restore => "restore",
+            Section::EventLog => "eventlog",
+            Section::Disks => "disks",
+            Section::Cleaner => "cleaner",
+            Section::Files => "files",
+            Section::Processes => "processes",
+            Section::Uninstaller => "uninstaller",
+            Section::Startup => "startup",
+            Section::Ram => "ram",
+            Section::Network => "network",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Section> {
+        match id {
+            "overview" => Some(Section::Overview),
+            "diagnostics" => Some(Section::Diagnostics),
+            "security" => Some(Section::Security),
+            "bsod" => Some(Section::Bsod),
+            "restore" => Some(Section::Restore),
+            "eventlog" => Some(Section::EventLog),
+            "disks" => Some(Section::Disks),
+            "cleaner" => Some(Section::Cleaner),
+            "files" => Some(Section::Files),
+            "processes" => Some(Section::Processes),
+            "uninstaller" => Some(Section::Uninstaller),
+            "startup" => Some(Section::Startup),
+            "ram" => Some(Section::Ram),
+            "network" => Some(Section::Network),
+            _ => None,
         }
     }
 
@@ -1899,15 +2276,10 @@ enum FilesTab {
 }
 
 enum FilesEvent {
-    LargeDone(filestools::LargeScan, filestools::UsageScan),
+    MapDone(filestools::FolderMapScan),
     DuplicatesDone(filestools::DuplicateScan),
     CachesDone(Vec<(AppCache, ScanResult)>),
     DeleteDone(filestools::DeleteOutcome),
-    SingleDeleteDone {
-        path: PathBuf,
-        folder: bool,
-        outcome: filestools::DeleteOutcome,
-    },
     CachesCleaned(Vec<(AppCache, CleanResult)>),
 }
 
@@ -1915,8 +2287,6 @@ enum FilesEvent {
 enum FilesConfirm {
     DeleteDuplicates,
     ClearCaches,
-    DeleteFile { path: PathBuf, size: u64 },
-    DeleteFolder { path: PathBuf, size: u64, files: u64 },
 }
 
 struct CacheRow {
@@ -1925,25 +2295,21 @@ struct CacheRow {
     scan: Option<ScanResult>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UsageView {
-    TreeMap,
-    LargeList,
-}
-
 struct FilesState {
     tab: FilesTab,
-    folders: Vec<(ScanFolder, bool)>,
     drives: Vec<PathBuf>,
+    /// Cached drive labels so the map does not query Windows volume names on
+    /// every UI frame.
+    drive_labels: HashMap<PathBuf, String>,
     selected_drive: Option<PathBuf>,
-    min_size_mb: u64,
+    scan_options_open: bool,
     busy: bool,
     rx: Option<Receiver<FilesEvent>>,
     cancel: Option<Arc<AtomicBool>>,
-    large: Option<filestools::LargeScan>,
+    watch_stop: Option<Arc<AtomicBool>>,
+    watch_rx: Option<Receiver<crate::fswatch::WatchEvent>>,
     large_roots: Vec<PathBuf>,
     usage: Option<filestools::UsageScan>,
-    usage_view: UsageView,
     usage_expanded: HashSet<PathBuf>,
     usage_selected: Option<PathBuf>,
     dups: Option<filestools::DuplicateScan>,
@@ -1956,10 +2322,9 @@ struct FilesState {
 
 impl FilesState {
     fn new(drives: Vec<PathBuf>) -> Self {
-        let selected_folders = [ScanFolder::Downloads, ScanFolder::Documents];
-        let folders = ScanFolder::ALL
-            .into_iter()
-            .map(|folder| (folder, selected_folders.contains(&folder)))
+        let drive_labels = drives
+            .iter()
+            .map(|drive| (drive.clone(), filestools::drive_label(drive)))
             .collect();
         let caches = AppCache::ALL
             .into_iter()
@@ -1971,17 +2336,17 @@ impl FilesState {
             .collect();
         Self {
             tab: FilesTab::LargeFiles,
-            folders,
             drives,
+            drive_labels,
             selected_drive: None,
-            min_size_mb: 100,
+            scan_options_open: true,
             busy: false,
             rx: None,
             cancel: None,
-            large: None,
+            watch_stop: None,
+            watch_rx: None,
             large_roots: Vec::new(),
             usage: None,
-            usage_view: UsageView::TreeMap,
             usage_expanded: HashSet::new(),
             usage_selected: None,
             dups: None,
@@ -1994,16 +2359,21 @@ impl FilesState {
     }
 
     fn selected_roots(&self) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = self
-            .folders
-            .iter()
-            .filter(|(_, selected)| *selected)
-            .filter_map(|(folder, _)| folder.root())
-            .collect();
-        if let Some(drive) = &self.selected_drive {
-            roots.push(drive.clone());
+        filestools::normalize_roots(self.selected_drive.iter().cloned().collect())
+    }
+
+    fn drive_label(&self, drive: &Path) -> String {
+        self.drive_labels
+            .get(drive)
+            .cloned()
+            .unwrap_or_else(|| filestools::drive_label(drive))
+    }
+
+    fn stop_watch(&mut self) {
+        if let Some(stop) = self.watch_stop.take() {
+            stop.store(true, Ordering::Relaxed);
         }
-        filestools::normalize_roots(roots)
+        self.watch_rx = None;
     }
 }
 
@@ -2665,12 +3035,22 @@ impl SpeedTestState {
 struct FerriteApp {
     section: Section,
     nav_collapsed: bool,
+    start_sidebar_collapsed: bool,
+    remember_last_page: bool,
+    last_recorded_section: Section,
+    startup_task_page: bool,
+    theme_setting: profile::ThemeSetting,
+    accent: profile::AccentSetting,
+    applied_theme: Option<profile::ThemeSetting>,
+    applied_accent: Option<profile::AccentSetting>,
+    settings_open: bool,
+    settings_notice: Option<Notice>,
     is_admin: bool,
     system: winutil::SystemSummary,
     logo: egui::TextureHandle,
+    github_mark: egui::TextureHandle,
     savings: savings::Savings,
     savings_error: Option<String>,
-    applied_dark: Option<bool>,
     pending_startup_task: Option<DiagnosticKind>,
     global_notice: Option<(Notice, Instant)>,
     profile_path: Option<PathBuf>,
@@ -2757,6 +3137,7 @@ impl FerriteApp {
     ) -> Self {
         configure_fonts(&cc.egui_ctx);
         let logo = load_logo(&cc.egui_ctx);
+        let github_mark = load_github_mark(&cc.egui_ctx);
         let is_admin = winutil::is_elevated();
         let system = winutil::system_summary();
         let (savings_total, savings_error) =
@@ -2809,20 +3190,44 @@ impl FerriteApp {
         speedtest_state.favorites = profile.speedtest_favorites.clone();
         speedtest_state.history = speed_history;
         let booster_enabled = profile.booster_enabled;
+        let theme_setting = profile.theme;
+        let accent = profile.accent;
+        let remember_last_page = profile.remember_last_page;
+        let start_sidebar_collapsed = profile.start_sidebar_collapsed;
+        let startup_task_page = startup_task.is_some();
+        let restored_section = Section::from_id(&profile.last_page).unwrap_or(Section::Overview);
+        let initial_section = if startup_task_page {
+            Section::Diagnostics
+        } else if remember_last_page {
+            restored_section
+        } else {
+            Section::Overview
+        };
+        let initial_recorded_section = if startup_task_page {
+            restored_section
+        } else {
+            initial_section
+        };
 
         let mut app = Self {
-            section: if startup_task.is_some() {
-                Section::Diagnostics
-            } else {
-                Section::Overview
-            },
-            nav_collapsed: false,
+            section: initial_section,
+            nav_collapsed: start_sidebar_collapsed,
+            start_sidebar_collapsed,
+            remember_last_page,
+            last_recorded_section: initial_recorded_section,
+            startup_task_page,
+            theme_setting,
+            accent,
+            applied_theme: None,
+            applied_accent: None,
+            settings_open: false,
+            settings_notice: None,
             is_admin,
             system,
             logo,
+            github_mark,
             savings: savings_total,
             savings_error,
-            applied_dark: None,
             pending_startup_task: startup_task,
             global_notice: startup_notice.map(|notice| (notice, Instant::now())),
             profile_path,
@@ -2941,12 +3346,17 @@ impl FerriteApp {
         app
     }
 
-    /// Save Cleaner picks, booster settings, and Speedtest favorites.
+    /// Save appearance, startup, Cleaner, booster, and Speedtest preferences.
     fn save_profile(&mut self) {
         let Some(path) = self.profile_path.clone() else {
             return;
         };
         let mut profile = profile::Profile {
+            theme: self.theme_setting,
+            accent: self.accent,
+            remember_last_page: self.remember_last_page,
+            last_page: self.last_recorded_section.id().to_string(),
+            start_sidebar_collapsed: self.start_sidebar_collapsed,
             cleaner_categories: Some(
                 self.cleaner
                     .preferred_categories()
@@ -3400,17 +3810,15 @@ impl FerriteApp {
         }
         let roots = self.files.selected_roots();
         if roots.is_empty() {
-            self.files.notice =
-                Some(Notice::warning("Select at least one folder or drive to scan first."));
+            self.files.notice = Some(Notice::warning("Pick a whole drive to scan first."));
             return;
         }
+        self.files.stop_watch();
         self.files.large_roots = roots.clone();
-        let min_bytes = self.files.min_size_mb.saturating_mul(1024 * 1024);
         let cancel = Arc::new(AtomicBool::new(false));
         self.files.cancel = Some(cancel.clone());
         self.files.busy = true;
         self.files.notice = None;
-        self.files.large = None;
         self.files.usage = None;
         self.files.usage_expanded.clear();
         self.files.usage_selected = None;
@@ -3418,9 +3826,8 @@ impl FerriteApp {
         let (tx, rx) = mpsc::channel();
         self.files.rx = Some(rx);
         thread::spawn(move || {
-            let result = filestools::find_large_files(&roots, min_bytes, 400, &cancel);
-            let usage = filestools::scan_usage(&roots, &cancel);
-            let _ = tx.send(FilesEvent::LargeDone(result, usage));
+            let result = filestools::scan_folder_map(&roots, &cancel);
+            let _ = tx.send(FilesEvent::MapDone(result));
         });
     }
 
@@ -3430,8 +3837,7 @@ impl FerriteApp {
         }
         let roots = self.files.selected_roots();
         if roots.is_empty() {
-            self.files.notice =
-                Some(Notice::warning("Select at least one folder or drive to scan first."));
+            self.files.notice = Some(Notice::warning("Pick a whole drive to scan first."));
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3505,40 +3911,6 @@ impl FerriteApp {
         thread::spawn(move || {
             let outcome = filestools::delete_files_in_roots(&paths, &roots);
             let _ = tx.send(FilesEvent::DeleteDone(outcome));
-        });
-    }
-
-    fn start_path_delete(&mut self, path: PathBuf, folder: bool) {
-        if self.files.busy {
-            self.files.confirm = None;
-            return;
-        }
-        let roots = self.files.large_roots.clone();
-        if roots.is_empty() {
-            self.files.confirm = None;
-            self.files.notice = Some(Notice::warning(
-                "Scan again before deleting files.",
-            ));
-            return;
-        }
-        self.files.busy = true;
-        self.files.confirm = None;
-        self.files.notice = None;
-        self.files.cancel = None;
-        self.files.rx = None;
-        let (tx, rx) = mpsc::channel();
-        self.files.rx = Some(rx);
-        thread::spawn(move || {
-            let outcome = if folder {
-                filestools::delete_folder_in_roots(&path, &roots)
-            } else {
-                filestools::delete_files_in_roots(std::slice::from_ref(&path), &roots)
-            };
-            let _ = tx.send(FilesEvent::SingleDeleteDone {
-                path,
-                folder,
-                outcome,
-            });
         });
     }
 
@@ -4390,9 +4762,14 @@ impl FerriteApp {
         self.files.busy = false;
         self.files.cancel = None;
         match event {
-            FilesEvent::LargeDone(scan, usage) => {
-                let min_text =
-                    format_bytes(self.files.min_size_mb.saturating_mul(1024 * 1024));
+            FilesEvent::MapDone(result) => {
+                let filestools::FolderMapScan { usage, mft_error } = result;
+                let ntfs_drive = !self.files.large_roots.is_empty()
+                    && self
+                        .files
+                        .large_roots
+                        .iter()
+                        .all(|root| crate::mft::is_ntfs_drive_root(root));
                 let skipped_note = if usage.skipped > 0 {
                     format!(
                         " {} items were skipped (unreadable or over the scan limit), so totals may be incomplete.",
@@ -4401,30 +4778,41 @@ impl FerriteApp {
                 } else {
                     String::new()
                 };
-                self.files.notice = Some(if scan.cancelled || usage.cancelled {
-                    Notice::warning("Folder scan stopped; results are partial.")
+                self.files.notice = Some(if usage.cancelled {
+                    Notice::warning("Scan stopped; results are partial.")
                 } else if usage.total_files == 0 {
                     Notice::info(format!(
-                        "No files were found in the selected locations.{skipped_note}"
+                        "No files were found on this drive.{skipped_note}"
                     ))
                 } else {
+                    let file_word = if usage.total_files == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    };
                     let mut text = format!(
-                        "Scanned {} files ({} total).",
+                        "Scanned {} {} ({} total).",
                         usage.total_files,
+                        file_word,
                         format_bytes(usage.total_bytes)
                     );
-                    if scan.total_found == 0 {
-                        text.push_str(&format!(" No files at or above {min_text} were found."));
-                    } else {
-                        text.push_str(&format!(
-                            " Found {} files at or above {} ({}).",
-                            scan.total_found,
-                            min_text,
-                            format_bytes(scan.total_bytes)
-                        ));
-                        if scan.truncated {
-                            text.push_str(" The largest 400 are listed.");
+                    if usage.mft {
+                        text.push_str(" The drive was read from the NTFS Master File Table (MFT).");
+                    } else if !ntfs_drive {
+                        text.push_str(" This drive is not NTFS, so folders were read one by one.");
+                    } else if self.is_admin {
+                        let reason = mft_error
+                            .as_deref()
+                            .map(|reason| reason.trim_end_matches('.'))
+                            .filter(|reason| !reason.is_empty());
+                        match reason {
+                            Some(reason) => text.push_str(&format!(
+                                " The Master File Table scan was not available ({reason}), so folders were read one by one."
+                            )),
+                            None => text.push_str(" The Master File Table scan was not available for this drive, so folders were read one by one."),
                         }
+                    } else {
+                        text.push_str(" Folders were read one by one. For the fastest whole-drive scan on NTFS, run Ferrite as administrator.");
                     }
                     text.push_str(&skipped_note);
                     Notice::info(text)
@@ -4434,9 +4822,25 @@ impl FerriteApp {
                     .iter()
                     .map(|root| root.path.clone())
                     .collect();
+                let has_results = !usage.roots.is_empty();
                 self.files.usage_selected = usage.roots.first().map(|root| root.path.clone());
                 self.files.usage = Some(usage);
-                self.files.large = Some(scan);
+                self.files.scan_options_open = !has_results;
+                self.files.stop_watch();
+                let roots = self.files.large_roots.clone();
+                if !roots.is_empty()
+                    && self
+                        .files
+                        .usage
+                        .as_ref()
+                        .is_some_and(|usage| !usage.roots.is_empty())
+                {
+                    let (tx, rx) = mpsc::channel();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    self.files.watch_stop = Some(stop.clone());
+                    self.files.watch_rx = Some(rx);
+                    crate::fswatch::spawn_watch(roots, stop, tx);
+                }
             }
             FilesEvent::DuplicatesDone(scan) => {
                 let mut checked = HashSet::new();
@@ -4490,100 +4894,6 @@ impl FerriteApp {
                     ))
                 });
             }
-            FilesEvent::SingleDeleteDone {
-                path,
-                folder,
-                outcome,
-            } => {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                let folder_removed = folder && outcome.skipped == 0 && !path.exists();
-                let mut refreshed = false;
-                if outcome.deleted > 0 || folder_removed {
-                    self.record_savings(outcome.freed_bytes);
-                    if folder {
-                        if outcome.skipped == 0 {
-                            if let Some(usage) = self.files.usage.as_mut() {
-                                filestools::usage_remove_node(usage, &path);
-                            }
-                            if let Some(scan) = self.files.large.as_mut() {
-                                scan.files.retain(|file| !file.path.starts_with(&path));
-                            }
-                            refreshed = true;
-                        }
-                    } else {
-                        let size = self
-                            .files
-                            .large
-                            .as_ref()
-                            .and_then(|scan| scan.files.iter().find(|file| file.path == path))
-                            .map(|file| file.size)
-                            .unwrap_or(outcome.freed_bytes);
-                        if let Some(usage) = self.files.usage.as_mut() {
-                            filestools::usage_remove_file(usage, &path, size);
-                        }
-                        if let Some(scan) = self.files.large.as_mut() {
-                            scan.files.retain(|file| file.path != path);
-                        }
-                        if outcome.skipped == 0 {
-                            refreshed = true;
-                        }
-                    }
-                }
-                if folder && outcome.skipped > 0 && outcome.deleted > 0 {
-                    self.files.usage = None;
-                    self.files.large = None;
-                }
-                if refreshed
-                    && self
-                        .files
-                        .usage_selected
-                        .as_deref()
-                        .is_some_and(|selected| selected.starts_with(&path))
-                {
-                    self.files.usage_selected = None;
-                }
-                let action = if folder {
-                    if outcome.deleted == 0 {
-                        format!("Deleted empty folder {name}")
-                    } else {
-                        format!("Deleted {} files from {name}", outcome.deleted)
-                    }
-                } else {
-                    format!("Deleted {name}")
-                };
-                let refresh_note = if refreshed {
-                    " The folder map and list were updated."
-                } else if folder && outcome.deleted > 0 {
-                    " Scan again to refresh the results."
-                } else {
-                    ""
-                };
-                let freed = format_bytes(outcome.freed_bytes);
-                let result_text = if outcome.freed_bytes > 0 {
-                    format!("{action} and freed {freed}.")
-                } else {
-                    format!("{action}.")
-                };
-                let total_note = self.savings_total_note();
-                self.files.notice = Some(if outcome.deleted == 0 && !folder_removed {
-                    Notice::warning(format!(
-                        "Could not delete {name}. {} items were skipped.{}",
-                        outcome.skipped,
-                        error_suffix(&outcome.errors)
-                    ))
-                } else if outcome.skipped > 0 || !outcome.errors.is_empty() {
-                    Notice::warning(format!(
-                        "{result_text} {} items were skipped. {total_note}{refresh_note}{}",
-                        outcome.skipped,
-                        error_suffix(&outcome.errors)
-                    ))
-                } else {
-                    Notice::success(format!("{result_text} {total_note}{refresh_note}"))
-                });
-            }
             FilesEvent::CachesCleaned(results) => {
                 let mut freed = 0u64;
                 let mut files = 0u64;
@@ -4622,6 +4932,68 @@ impl FerriteApp {
                         total_note
                     ))
                 });
+            }
+        }
+    }
+
+    fn poll_watch(&mut self) {
+        let (deleted, overflow, failed, disconnected) = {
+            let Some(rx) = &self.files.watch_rx else {
+                return;
+            };
+            let mut deleted = Vec::new();
+            let mut overflow = false;
+            let mut failed = false;
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => {
+                        deleted.extend(event.deleted);
+                        overflow |= event.overflow;
+                        failed |= event.failed;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            (deleted, overflow, failed, disconnected)
+        };
+        let mut marked = 0u64;
+        for path in &deleted {
+            if let Some(usage) = self.files.usage.as_mut() {
+                if filestools::usage_mark_deleted(usage, path) {
+                    marked = marked.saturating_add(1);
+                }
+            }
+        }
+        if self.files.tab == FilesTab::LargeFiles {
+            if failed {
+                self.files.notice = Some(Notice::warning(
+                    "Ferrite could not watch this location for changes. Scan again to refresh.",
+                ));
+            } else if overflow {
+                self.files.notice = Some(Notice::warning(
+                    "Changes on disk came too fast to track. Scan again to refresh.",
+                ));
+            } else if marked > 0 {
+                self.files.notice = Some(if marked == 1 {
+                    Notice::info(
+                        "1 deleted item was found on disk since the scan. Red blocks on the folder map show where.",
+                    )
+                } else {
+                    Notice::info(format!(
+                        "{marked} deleted items were found on disk since the scan. Red blocks on the folder map show where."
+                    ))
+                });
+            }
+        }
+        if failed || disconnected {
+            self.files.watch_rx = None;
+            if let Some(stop) = self.files.watch_stop.take() {
+                stop.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -5342,6 +5714,7 @@ impl FerriteApp {
         let mut select: Option<Section> = None;
         let mut elevate = false;
         let mut toggle_nav = false;
+        let mut open_settings = false;
         let collapsed = self.nav_collapsed;
 
         egui::SidePanel::left("ferrite_sidebar")
@@ -5398,11 +5771,11 @@ impl FerriteApp {
 
                 let nav_spacing = ui.spacing().item_spacing.y;
                 let footer_reserve = if collapsed {
-                    44.0
+                    90.0
                 } else if self.is_admin {
-                    86.0
+                    136.0
                 } else {
-                    130.0
+                    176.0
                 };
                 let nav_max_height = (ui.available_height() - footer_reserve).max(120.0);
                 let nav_short = nav_max_height < 570.0;
@@ -5486,6 +5859,10 @@ impl FerriteApp {
                         {
                             elevate = true;
                         }
+                        ui.add_space(4.0);
+                        if nav_item(ui, p, false, IC_SETTINGS, "Settings", true).clicked() {
+                            open_settings = true;
+                        }
                     });
                 } else {
                     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -5495,53 +5872,60 @@ impl FerriteApp {
                                 .color(p.faint),
                         ));
                         ui.add_space(8.0);
-                        egui::Frame::none()
-                            .fill(p.card)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .rounding(Rounding::same(12.0))
-                            .inner_margin(Margin::same(10.0))
-                            .show(ui, |ui| {
-                                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        warning_icon_tile(ui, p, IC_SHIELD, 28.0);
-                                        ui.vertical(|ui| {
-                                            ui.add(Label::new(
-                                                RichText::new(if self.is_admin {
-                                                    "Administrator"
-                                                } else {
-                                                    "Standard user"
-                                                })
-                                                .font(semibold(12.5))
-                                                .color(p.text),
-                                            ));
-                                            ui.add(Label::new(
-                                                RichText::new(if self.is_admin {
-                                                    "Elevated session"
-                                                } else {
-                                                    "Limited access"
-                                                })
-                                                .size(11.0)
-                                                .color(p.muted),
-                                            ));
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if nav_item(ui, p, false, IC_SETTINGS, "Settings", false).clicked() {
+                                open_settings = true;
+                            }
+                            ui.add_space(8.0);
+                            egui::Frame::none()
+                                .fill(p.card)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(Margin::same(10.0))
+                                .show(ui, |ui| {
+                                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            warning_icon_tile(ui, p, IC_SHIELD, 28.0);
+                                            ui.vertical(|ui| {
+                                                ui.add(Label::new(
+                                                    RichText::new(if self.is_admin {
+                                                        "Administrator"
+                                                    } else {
+                                                        "Standard user"
+                                                    })
+                                                    .font(semibold(12.5))
+                                                    .color(p.text),
+                                                ));
+                                                ui.add(Label::new(
+                                                    RichText::new(if self.is_admin {
+                                                        "Elevated session"
+                                                    } else {
+                                                        "Limited access"
+                                                    })
+                                                    .size(11.0)
+                                                    .color(p.muted),
+                                                ));
+                                            });
                                         });
-                                    });
-                                    if !self.is_admin {
-                                        ui.add_space(6.0);
-                                        if action_button(
-                                            ui,
-                                            p,
-                                            "Run as administrator",
-                                            ButtonKind::Secondary,
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            elevate = true;
+                                        if !self.is_admin {
+                                            ui.add_space(6.0);
+                                            if action_button(
+                                                ui,
+                                                p,
+                                                "Run as administrator",
+                                                ButtonKind::Secondary,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                elevate = true;
+                                            }
                                         }
-                                    }
+                                    });
                                 });
-                            });
+                        });
                     });
                 }
             });
@@ -5561,8 +5945,372 @@ impl FerriteApp {
                 self.global_notice = None;
             }
         }
+        if open_settings {
+            self.settings_open = true;
+            self.settings_notice = None;
+        }
         if elevate {
             self.request_elevation_ui(None, ctx);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.settings_open {
+            return;
+        }
+        let dark = theme_is_dark(ctx, self.theme_setting);
+        let mut window_open = true;
+        let mut close_clicked = false;
+        let mut notice = self.settings_notice.take();
+        let mut theme_setting = self.theme_setting;
+        let mut accent = self.accent;
+        let mut remember_last_page = self.remember_last_page;
+        let mut start_sidebar_collapsed = self.start_sidebar_collapsed;
+        let mut open_url: Option<&'static str> = None;
+        let mut open_data = false;
+        let mut open_reports = false;
+        let github_texture = self.github_mark.clone();
+
+        egui::Window::new("Settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut window_open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(600.0);
+                if let Some(notice) = &notice {
+                    banner(ui, p, notice.tone, &notice.text);
+                    ui.add_space(8.0);
+                }
+                ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .max_height(430.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        detail_caption(ui, p, "APPEARANCE");
+                        ui.add_space(2.0);
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(Label::new(
+                                RichText::new("Theme")
+                                    .font(semibold(12.5))
+                                    .color(p.text),
+                            ));
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        "Follow Windows, or choose Light or Dark for Ferrite.",
+                                    )
+                                    .size(11.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                for setting in profile::ThemeSetting::ALL {
+                                    let tooltip = match setting {
+                                        profile::ThemeSetting::System => {
+                                            "Follow the Windows app theme."
+                                        }
+                                        profile::ThemeSetting::Light => {
+                                            "Always use the light colors."
+                                        }
+                                        profile::ThemeSetting::Dark => {
+                                            "Always use the dark colors."
+                                        }
+                                    };
+                                    if settings_choice_button(
+                                        ui,
+                                        p,
+                                        setting.label(),
+                                        theme_setting == setting,
+                                        tooltip,
+                                    )
+                                    .clicked()
+                                    {
+                                        theme_setting = setting;
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.add(Label::new(
+                                RichText::new("Accent color")
+                                    .font(semibold(12.5))
+                                    .color(p.text),
+                            ));
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        "Changes buttons, highlights, and focus rings in both themes.",
+                                    )
+                                    .size(11.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                for option in profile::AccentSetting::ALL {
+                                    if accent_swatch_button(
+                                        ui,
+                                        p,
+                                        dark,
+                                        option,
+                                        accent == option,
+                                    )
+                                    .clicked()
+                                    {
+                                        accent = option;
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            if action_button(
+                                ui,
+                                p,
+                                "Reset appearance",
+                                ButtonKind::Secondary,
+                                true,
+                            )
+                            .on_hover_text("Return to the System theme and the Copper accent.")
+                            .clicked()
+                            {
+                                theme_setting = profile::ThemeSetting::System;
+                                accent = profile::AccentSetting::Copper;
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        detail_caption(ui, p, "STARTUP");
+                        ui.add_space(2.0);
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            copper_checkbox(
+                                ui,
+                                p,
+                                &mut remember_last_page,
+                                true,
+                                "Start on the last page I used",
+                            )
+                            .on_hover_text(
+                                "Ferrite reopens the page you were viewing when you closed it. A startup task still opens Diagnostics.",
+                            );
+                            ui.add_space(2.0);
+                            copper_checkbox(
+                                ui,
+                                p,
+                                &mut start_sidebar_collapsed,
+                                true,
+                                "Start with the sidebar collapsed",
+                            )
+                            .on_hover_text(
+                                "Open Ferrite with the narrow icon rail. Use the chevron to expand it at any time.",
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        detail_caption(ui, p, "LOCAL DATA");
+                        ui.add_space(2.0);
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        "Settings, cleanup totals, histories, and reports stay in your local Ferrite folder. Ferrite has no telemetry or cloud sync.",
+                                    )
+                                    .size(11.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Open data folder",
+                                    ButtonKind::Secondary,
+                                    true,
+                                )
+                                .on_hover_text(
+                                    "Open the local Ferrite folder with saved settings, totals, and histories.",
+                                )
+                                .clicked()
+                                {
+                                    open_data = true;
+                                }
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Open reports folder",
+                                    ButtonKind::Secondary,
+                                    true,
+                                )
+                                .on_hover_text("Open the folder with saved diagnostic logs and reports.")
+                                .clicked()
+                                {
+                                    open_reports = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        detail_caption(ui, p, "SUPPORT & ABOUT");
+                        ui.add_space(2.0);
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                settings_github_mark(ui, p, &github_texture, 26.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(Label::new(
+                                        RichText::new("Ferrite on GitHub")
+                                            .font(semibold(13.0))
+                                            .color(p.text),
+                                    ));
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(
+                                                "Source code, releases, and the issue tracker.",
+                                            )
+                                            .size(11.5)
+                                            .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Open GitHub",
+                                        ButtonKind::Primary,
+                                        true,
+                                    )
+                                    .on_hover_text(GITHUB_URL)
+                                    .clicked()
+                                    {
+                                        open_url = Some(GITHUB_URL);
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Report an issue",
+                                    ButtonKind::Secondary,
+                                    true,
+                                )
+                                .on_hover_text("Open a new issue on GitHub in your browser.")
+                                .clicked()
+                                {
+                                    open_url = Some(GITHUB_ISSUE_URL);
+                                }
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Releases",
+                                    ButtonKind::Secondary,
+                                    true,
+                                )
+                                .on_hover_text("See Ferrite releases and downloads on GitHub.")
+                                .clicked()
+                                {
+                                    open_url = Some(GITHUB_RELEASES_URL);
+                                }
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Website",
+                                    ButtonKind::Secondary,
+                                    true,
+                                )
+                                .on_hover_text("Open the Ferrite website in your browser.")
+                                .clicked()
+                                {
+                                    open_url = Some(GITHUB_SITE_URL);
+                                }
+                            });
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add(Label::new(
+                                    RichText::new(format!("Ferrite {APP_VERSION}"))
+                                        .font(semibold(12.5))
+                                        .color(p.text),
+                                ));
+                                pill(ui, p, None, "GPL-3.0", p.muted, p.card_hover);
+                            });
+                            ui.add_space(3.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        "The Swiss Army knife for Windows 11. Free and open source, with no account and no telemetry.",
+                                    )
+                                    .size(11.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, p, "Close", ButtonKind::Secondary, true).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if let Some(url) = open_url {
+            notice = match winutil::shell_execute("open", url, None, None) {
+                Ok(()) => None,
+                Err(message) => Some(Notice::error(format!(
+                    "Could not open the link: {message}"
+                ))),
+            };
+        }
+        if open_data {
+            notice = match open_data_folder() {
+                Ok(()) => None,
+                Err(message) => Some(Notice::error(message)),
+            };
+        }
+        if open_reports {
+            notice = match open_reports_folder() {
+                Ok(()) => None,
+                Err(message) => Some(Notice::error(message)),
+            };
+        }
+
+        let theme_changed = theme_setting != self.theme_setting;
+        let accent_changed = accent != self.accent;
+        let remember_changed = remember_last_page != self.remember_last_page;
+        let sidebar_changed = start_sidebar_collapsed != self.start_sidebar_collapsed;
+        self.theme_setting = theme_setting;
+        self.accent = accent;
+        self.remember_last_page = remember_last_page;
+        self.start_sidebar_collapsed = start_sidebar_collapsed;
+        if sidebar_changed {
+            self.nav_collapsed = start_sidebar_collapsed;
+        }
+        if theme_changed || accent_changed || remember_changed || sidebar_changed {
+            if remember_changed && !self.startup_task_page {
+                self.last_recorded_section = self.section;
+            }
+            self.save_profile();
+        }
+        if !window_open || close_clicked {
+            self.settings_open = false;
+            self.settings_notice = None;
+        } else {
+            self.settings_notice = notice;
         }
     }
 
@@ -7895,7 +8643,6 @@ impl FerriteApp {
         let mut clear_clicked = false;
         let mut cancel_clicked = false;
         let mut open_file: Option<PathBuf> = None;
-        let mut pending_confirm: Option<FilesConfirm> = None;
         let mut privacy_scan_clicked = false;
         let mut privacy_clear_clicked = false;
         let mut privacy_cancel_clicked = false;
@@ -7985,7 +8732,7 @@ impl FerriteApp {
 
         ui.horizontal(|ui| {
             for (tab, label) in [
-                (FilesTab::LargeFiles, "Large files & usage"),
+                (FilesTab::LargeFiles, "Folder map"),
                 (FilesTab::Duplicates, "Duplicate files"),
                 (FilesTab::Caches, "App caches"),
                 (FilesTab::Privacy, "Privacy cleaner"),
@@ -7995,8 +8742,9 @@ impl FerriteApp {
                 } else {
                     ButtonKind::Secondary
                 };
-                if action_button(ui, p, label, kind, true).clicked() {
+                if action_button(ui, p, label, kind, true).clicked() && self.files.tab != tab {
                     self.files.tab = tab;
+                    self.files.notice = None;
                 }
             }
             if self.files.busy || self.privacy.busy() {
@@ -8007,21 +8755,49 @@ impl FerriteApp {
 
         card(ui, p, |ui| {
             ui.set_min_width(ui.available_width());
+            let can_collapse = self.files.tab == FilesTab::LargeFiles
+                && self
+                    .files
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| !usage.roots.is_empty());
+            let scan_collapsed = can_collapse && !self.files.scan_options_open;
             if matches!(self.files.tab, FilesTab::LargeFiles | FilesTab::Duplicates) {
-                detail_caption(ui, p, "SCAN LOCATIONS");
-                ui.horizontal_wrapped(|ui| {
-                    for (folder, selected) in &mut self.files.folders {
-                        copper_checkbox(ui, p, selected, true, folder.name());
-                    }
-                });
-                ui.add_space(6.0);
+                if can_collapse {
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("SCAN LOCATIONS")
+                                .font(semibold(10.5))
+                                .color(p.faint),
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let label = if scan_collapsed { "Change" } else { "Hide" };
+                            if action_button(ui, p, label, ButtonKind::Ghost, true)
+                                .on_hover_text("Show or hide the drive selector and scan options.")
+                                .clicked()
+                            {
+                                self.files.scan_options_open = !self.files.scan_options_open;
+                            }
+                        });
+                    });
+                } else {
+                    detail_caption(ui, p, "SCAN LOCATIONS");
+                }
+                if scan_collapsed {
+                    let summary = if let Some(drive) = &self.files.selected_drive {
+                        format!("Whole drive: {}", self.files.drive_label(drive))
+                    } else {
+                        "No drive selected.".to_string()
+                    };
+                    ui.add(Label::new(RichText::new(summary).size(12.0).color(p.muted)).wrap());
+                } else {
                 let drives = self.files.drives.clone();
                 let drive_enabled = !self.files.busy && !drives.is_empty();
                 let selected_text = self
                     .files
                     .selected_drive
                     .as_ref()
-                    .map(|drive| filestools::drive_label(drive))
+                    .map(|drive| self.files.drive_label(drive))
                     .unwrap_or_else(|| {
                         if drives.is_empty() {
                             "No fixed drives".to_string()
@@ -8029,6 +8805,8 @@ impl FerriteApp {
                             "None".to_string()
                         }
                     });
+                let combo_height =
+                    (((drives.len() + 1) as f32) * 40.0 + 24.0).min(420.0);
                 let mut chosen_drive = self.files.selected_drive.clone();
                 ui.horizontal_wrapped(|ui| {
                     ui.add(Label::new(
@@ -8037,14 +8815,15 @@ impl FerriteApp {
                     ui.add_enabled_ui(drive_enabled, |ui| {
                         egui::ComboBox::from_id_salt("files_scan_drive")
                             .selected_text(selected_text)
-                            .width(150.0)
+                            .width(190.0)
+                            .height(combo_height)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut chosen_drive, None, "None");
                                 for drive in &drives {
                                     ui.selectable_value(
                                         &mut chosen_drive,
                                         Some(drive.clone()),
-                                        filestools::drive_label(drive),
+                                        self.files.drive_label(drive),
                                     );
                                 }
                             });
@@ -8052,34 +8831,35 @@ impl FerriteApp {
                 });
                 if chosen_drive != self.files.selected_drive {
                     self.files.selected_drive = chosen_drive;
+                    if !self.files.busy
+                        && (self.files.usage.is_some() || self.files.dups.is_some())
+                    {
+                        self.files.stop_watch();
+                        self.files.usage = None;
+                        self.files.dups = None;
+                        self.files.dup_checked.clear();
+                        self.files.large_roots.clear();
+                        self.files.usage_expanded.clear();
+                        self.files.usage_selected = None;
+                        self.files.notice = None;
+                        self.files.scan_options_open = true;
+                    }
                 }
                 ui.add(
                     Label::new(
-                        RichText::new("Pick at most one whole drive. Whole-drive scans can take a while and turn off Delete folder.")
+                                                    RichText::new("Pick one whole drive. Delete folder stays off for whole-drive scans. On an NTFS drive, running Ferrite as administrator uses the fast Master File Table (MFT) scan.")
                             .size(11.5)
                             .color(p.muted),
                     )
                     .wrap(),
                 );
                 ui.add_space(6.0);
+                }
             }
+            if !scan_collapsed {
             match self.files.tab {
                 FilesTab::LargeFiles => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(Label::new(
-                            RichText::new("Minimum size").size(12.5).color(p.muted),
-                        ));
-                        egui::ComboBox::from_id_salt("files_min_size")
-                            .selected_text(format!("{} MB", self.files.min_size_mb))
-                            .show_ui(ui, |ui| {
-                                for size in [50u64, 100, 250, 500, 1024] {
-                                    ui.selectable_value(
-                                        &mut self.files.min_size_mb,
-                                        size,
-                                        format!("{size} MB"),
-                                    );
-                                }
-                            });
                         if action_button(
                             ui,
                             p,
@@ -8100,7 +8880,7 @@ impl FerriteApp {
                     });
                     ui.add(
                         Label::new(
-                            RichText::new("The folder map shows each folder's share of the scanned space and lets you click blocks or rows to select folders. The minimum size applies only to the Large files list. Right-click a folder, block, or large file to open, copy, or delete it. Scans only read metadata.")
+                            RichText::new("Scans one whole drive at a time and reads metadata only: every file counts toward the folder map, with no minimum file size. Right-click a folder or block to open it in File Explorer, copy its path, or go up one level.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -8276,6 +9056,7 @@ impl FerriteApp {
                     );
                 }
             }
+            }
         });
 
         if scan_clicked {
@@ -8326,508 +9107,119 @@ impl FerriteApp {
             }
         }
         ui.add_space(10.0);
-        let mut usage_view = self.files.usage_view;
         let mut usage_expanded = self.files.usage_expanded.clone();
         let mut usage_selected = self.files.usage_selected.clone();
-        let large_roots = self.files.large_roots.clone();
+        let drives = self.files.drives.clone();
+        let drive_labels = self.files.drive_labels.clone();
+        let mut selected_drive = self.files.selected_drive.clone();
+        let mut drive_changed = false;
 
+        // While the scan card is expanded (Change clicked), the results step
+        // aside so the options card and its message fit at the minimum window
+        // size. Hide brings the pinned map back.
+        let pinned_map = self.files.tab == FilesTab::LargeFiles
+            && !self.files.scan_options_open
+            && self
+                .files
+                .usage
+                .as_ref()
+                .is_some_and(|usage| !usage.roots.is_empty());
+        if pinned_map {
+            if let Some(usage) = self.files.usage.as_ref() {
+                usage_toolbar(
+                    ui,
+                    p,
+                    usage,
+                    &drives,
+                    &drive_labels,
+                    &mut selected_drive,
+                    self.files.busy,
+                );
+                ui.add_space(6.0);
+                let avail_h = (ui.available_height() - 12.0).max(0.0);
+                let chrome_h = 64.0_f32;
+                let usable = (avail_h - chrome_h).max(80.0);
+                let treemap_h = (usable * 0.42)
+                    .clamp(60.0, 240.0)
+                    .min((usable - 50.0).max(50.0));
+                let tree_h = (usable - treemap_h).max(50.0);
+                let header_top = ui.cursor().top();
+                usage_tree_header(ui, p);
+                let header_h = (ui.cursor().top() - header_top).max(0.0);
+                let rows_h = (tree_h - header_h).max(40.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), rows_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_height(rows_h);
+                        ui.set_max_height(rows_h);
+                        ScrollArea::vertical()
+                            .id_salt("files_tree_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                usage_tree_rows(
+                                    ui,
+                                    p,
+                                    usage,
+                                    &mut usage_selected,
+                                    &mut usage_expanded,
+                                    &mut open_file,
+                                );
+                            });
+                    },
+                );
+                ui.add_space(4.0);
+                usage_map_panel(
+                    ui,
+                    p,
+                    usage,
+                    &mut usage_selected,
+                    &mut usage_expanded,
+                    treemap_h,
+                );
+            }
+        } else {
         ScrollArea::vertical()
             .id_salt("files_results")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 match self.files.tab {
-                    FilesTab::LargeFiles => {
-                        let Some(usage) = self.files.usage.as_ref() else {
-                            if self.files.busy {
-                                spinner_message(ui, p, "Scanning locations…");
-                            } else {
-                                centered_message(ui, p, IC_FILES, "No scan yet", "Tick folders or pick a whole drive, then select Scan locations to see folder sizes and the folder map.");
-                            }
-                            return;
-                        };
-                        if usage.roots.is_empty() {
-                            centered_message(ui, p, IC_FILES, "No locations to show", "The selected locations could not be read. Check the selection and try again.");
-                            return;
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            for (view, label) in [
-                                (UsageView::TreeMap, "Folder map"),
-                                (UsageView::LargeList, "Large files list"),
-                            ] {
-                                let kind = if usage_view == view {
-                                    ButtonKind::Primary
-                                } else {
-                                    ButtonKind::Secondary
-                                };
-                                if action_button(ui, p, label, kind, true).clicked() {
-                                    usage_view = view;
-                                }
-                            }
-                            ui.add(Label::new(
-                                RichText::new(format!(
-                                    "{} files · {}",
-                                    usage.total_files,
-                                    format_bytes(usage.total_bytes)
-                                ))
-                                .size(11.5)
-                                .color(p.muted),
-                            ));
-                        });
-                        ui.add_space(6.0);
-                        match usage_view {
-                            UsageView::TreeMap => {
-                                let selected_path = usage_selected
-                                    .clone()
-                                    .filter(|path| usage_find(&usage.roots, path).is_some())
-                                    .or_else(|| usage.roots.first().map(|root| root.path.clone()));
-                                let rows = usage_rows(&usage.roots, &usage_expanded);
-                                let pct_w = 78.0_f32;
-                                let size_w = 90.0_f32;
-                                let files_w = 66.0_f32;
-                                let gap = 6.0_f32;
-                                let inner_width = (ui.available_width() - 4.0).max(236.0);
-                                let folder_w =
-                                    (inner_width - pct_w - size_w - files_w - gap * 3.0)
-                                        .max(120.0);
-                                ui.horizontal(|ui| {
-                                    width_cell(ui, folder_w, false, |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new("Folder")
-                                                    .font(semibold(11.0))
-                                                    .color(p.muted),
-                                            )
-                                            .selectable(false),
-                                        );
-                                    });
-                                    width_cell(ui, pct_w, true, |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new("% of Parent")
-                                                    .font(semibold(11.0))
-                                                    .color(p.muted),
-                                            )
-                                            .selectable(false),
-                                        );
-                                    });
-                                    width_cell(ui, size_w, true, |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new("Size")
-                                                    .font(semibold(11.0))
-                                                    .color(p.muted),
-                                            )
-                                            .selectable(false),
-                                        );
-                                    });
-                                    width_cell(ui, files_w, true, |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new("Files")
-                                                    .font(semibold(11.0))
-                                                    .color(p.muted),
-                                            )
-                                            .selectable(false),
-                                        );
-                                    });
-                                });
-                                ui.separator();
-                                let mut toggle_path: Option<PathBuf> = None;
-                                let mut tree_open: Option<PathBuf> = None;
-                                let mut tree_delete: Option<FilesConfirm> = None;
-                                for (depth, node, parent_size) in &rows {
-                                    let is_selected =
-                                        selected_path.as_deref() == Some(node.path.as_path());
-                                    let frame = egui::Frame::none()
-                                        .fill(if is_selected {
-                                            p.selection
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .rounding(Rounding::same(5.0))
-                                        .inner_margin(Margin::symmetric(2.0, 1.0));
-                                    let mut arrow_rect: Option<Rect> = None;
-                                    let row_inner = frame.show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            width_cell(ui, folder_w, false, |ui| {
-                                                let indent = 14.0 * *depth as f32;
-                                                ui.add_space(indent);
-                                                if node.children.is_empty() {
-                                                    ui.add_space(16.0);
-                                                } else {
-                                                    let is_open =
-                                                        usage_expanded.contains(&node.path);
-                                                    let arrow = ui.add(
-                                                        Label::new(
-                                                            RichText::new(if is_open {
-                                                                "▾"
-                                                            } else {
-                                                                "▸"
-                                                            })
-                                                            .size(12.0)
-                                                            .color(p.muted),
-                                                        )
-                                                        .selectable(false),
-                                                    );
-                                                    arrow_rect = Some(arrow.rect.expand(3.0));
-                                                }
-                                                let max_chars =
-                                                    ((folder_w - indent - 24.0) / 6.4)
-                                                        .max(4.0) as usize;
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(truncate_chars(
-                                                            &node.name,
-                                                            max_chars,
-                                                        ))
-                                                        .size(12.5)
-                                                        .color(p.text),
-                                                    )
-                                                    .truncate()
-                                                    .selectable(false),
-                                                )
-                                                .on_hover_text(
-                                                    node.path.to_string_lossy().into_owned(),
-                                                );
-                                            });
-                                            let pct = format!(
-                                                "{:.1}%",
-                                                usage_percent(node.size, *parent_size)
-                                            );
-                                            width_cell(ui, pct_w, true, |ui| {
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(pct)
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .color(if is_selected {
-                                                                p.text
-                                                            } else {
-                                                                p.muted
-                                                            }),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                            });
-                                            width_cell(ui, size_w, true, |ui| {
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(format_bytes(node.size))
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .color(p.text),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                            });
-                                            width_cell(ui, files_w, true, |ui| {
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(node.files.to_string())
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .color(p.muted),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                            });
-                                        });
-                                    });
-                                    let row_response = ui.interact(
-                                        row_inner.response.rect,
-                                        ui.id().with(("usage_row", &node.path)),
-                                        Sense::click(),
-                                    );
-                                    if row_response.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    if row_response.clicked() {
-                                        let on_arrow = arrow_rect.is_some_and(|rect| {
-                                            row_response
-                                                .interact_pointer_pos()
-                                                .is_some_and(|pos| rect.contains(pos))
-                                        });
-                                        if on_arrow {
-                                            toggle_path = Some(node.path.clone());
-                                        } else {
-                                            usage_selected = Some(node.path.clone());
-                                        }
-                                    }
-                                    if row_response.secondary_clicked() {
-                                        usage_selected = Some(node.path.clone());
-                                    }
-                                    let mut row_open = false;
-                                    let mut row_delete = false;
-                                    let _ = row_response.context_menu(|ui| {
-                                        if menu_item(ui, "Show in File Explorer", true).clicked() {
-                                            row_open = true;
-                                        }
-                                        if menu_item(ui, "Copy folder path", true).clicked() {
-                                            ui.ctx().copy_text(
-                                                node.path.to_string_lossy().into_owned(),
-                                            );
-                                        }
-                                        ui.separator();
-                                        let can_delete = !files_busy
-                                            && filestools::folder_can_delete(
-                                                &node.path,
-                                                &large_roots,
-                                            );
-                                        let delete = menu_item(ui, "Delete folder…", can_delete);
-                                        let delete = if files_busy {
-                                            delete.on_disabled_hover_text(
-                                                "Wait for the current scan or delete to finish.",
-                                            )
-                                        } else if !can_delete {
-                                            delete.on_disabled_hover_text(
-                                                "Scan locations, folders that contain another scan location, and folders during a whole-drive scan cannot be deleted.",
-                                            )
-                                        } else {
-                                            delete
-                                        };
-                                        if delete.clicked() {
-                                            row_delete = true;
-                                        }
-                                    });
-                                    if row_open {
-                                        tree_open = Some(node.path.clone());
-                                    }
-                                    if row_delete {
-                                        tree_delete = Some(FilesConfirm::DeleteFolder {
-                                            path: node.path.clone(),
-                                            size: node.size,
-                                            files: node.files,
-                                        });
-                                    }
-                                }
-                                if let Some(path) = tree_open {
-                                    open_file = Some(path);
-                                }
-                                if let Some(kind) = tree_delete {
-                                    pending_confirm = Some(kind);
-                                }
-                                if let Some(path) = toggle_path {
-                                    if !usage_expanded.remove(&path) {
-                                        usage_expanded.insert(path);
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                let selected_node = selected_path
-                                    .as_deref()
-                                    .and_then(|path| usage_find(&usage.roots, path))
-                                    .unwrap_or(&usage.roots[0]);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new("FOLDER MAP")
-                                                .font(semibold(10.5))
-                                                .color(p.faint),
-                                        )
-                                        .selectable(false),
-                                    );
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(format!(
-                                                "{} — {} ({:.1}% of scan)",
-                                                selected_node.name,
-                                                format_bytes(selected_node.size),
-                                                usage_percent(
-                                                    selected_node.size,
-                                                    usage.total_bytes.max(1)
-                                                )
-                                            ))
-                                            .size(11.5)
-                                            .color(p.muted),
-                                        )
-                                        .selectable(false),
-                                    );
-                                    if let Some(parent) =
-                                        usage_parent(&usage.roots, &selected_node.path)
-                                    {
-                                        let parent_path = parent.path.clone();
-                                        if action_button(
-                                            ui,
-                                            p,
-                                            "Up one folder",
-                                            ButtonKind::Ghost,
-                                            true,
-                                        )
-                                        .on_hover_text(
-                                            parent.path.to_string_lossy().into_owned(),
-                                        )
-                                        .clicked()
-                                        {
-                                            usage_selected = Some(parent_path);
-                                        }
-                                    }
-                                });
-                                ui.add(
-                                    Label::new(
-                                        RichText::new("Block size is the share of the selected folder. Click a block to select that folder; right-click a folder block or tree row to open, copy, or delete it. Use the tree or Up one folder to move around.")
-                                            .size(11.0)
-                                            .color(p.faint),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(4.0);
-                                let treemap = usage_treemap(
-                                    ui,
-                                    p,
-                                    selected_node,
-                                    selected_path.as_deref(),
-                                    files_busy,
-                                    &large_roots,
-                                );
-                                if let Some(path) = treemap.clicked {
-                                    usage_expand_to(&usage.roots, &path, &mut usage_expanded);
-                                    usage_selected = Some(path);
-                                }
-                                if let Some(path) = treemap.secondary {
-                                    usage_selected = Some(path);
-                                }
-                                if let Some(path) = treemap.open {
-                                    open_file = Some(path);
-                                }
-                                if let Some(path) = treemap.delete {
-                                    if let Some(target) = usage_find(&usage.roots, &path) {
-                                        pending_confirm = Some(FilesConfirm::DeleteFolder {
-                                            path,
-                                            size: target.size,
-                                            files: target.files,
-                                        });
-                                    }
-                                }
-                            }
-                            UsageView::LargeList => {
-                                let Some(scan) = self.files.large.as_ref() else {
-                                    return;
-                                };
-                                if scan.files.is_empty() {
-                                    centered_message(ui, p, IC_FILES, "No large files found", "Try a lower minimum size or add more folders.");
-                                    return;
-                                }
-                                let row_width = ui.available_width();
-                                for file in &scan.files {
-                                    let name = file
-                                        .path
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| file.path.to_string_lossy().into_owned());
-                                    let parent = file
-                                        .path
-                                        .parent()
-                                        .map(|parent| parent.to_string_lossy().into_owned())
-                                        .unwrap_or_default();
-                                    let mut row_open = false;
-                                    let mut row_delete = false;
-                                    ui.horizontal(|ui| {
-                                        let name_area = ui.allocate_ui_with_layout(
-                                            egui::vec2((row_width - 210.0).max(120.0), 24.0),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(&name)
-                                                            .size(12.5)
-                                                            .color(p.text),
-                                                    )
-                                                    .truncate()
-                                                    .selectable(false),
-                                                );
-                                            },
-                                        );
-                                        let row_response = ui
-                                            .interact(
-                                                name_area.response.rect,
-                                                ui.id().with(("large_file_row", &file.path)),
-                                                Sense::click(),
-                                            )
-                                            .on_hover_text(
-                                                file.path.to_string_lossy().into_owned(),
-                                            );
-                                        let _ = row_response.context_menu(|ui| {
-                                            if menu_item(ui, "Show in File Explorer", true).clicked() {
-                                                row_open = true;
-                                            }
-                                            if menu_item(ui, "Copy file path", true).clicked() {
-                                                ui.ctx().copy_text(
-                                                    file.path.to_string_lossy().into_owned(),
-                                                );
-                                            }
-                                            ui.separator();
-                                            let delete = menu_item(ui, "Delete file…", !files_busy);
-                                            let delete = if files_busy {
-                                                delete.on_disabled_hover_text(
-                                                    "Wait for the current scan or delete to finish.",
-                                                )
-                                            } else {
-                                                delete
-                                            };
-                                            if delete.clicked() {
-                                                row_delete = true;
-                                            }
-                                        });
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(format_bytes(file.size))
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(p.text),
-                                            )
-                                            .selectable(false),
-                                        );
-                                        if action_button(
-                                            ui,
-                                            p,
-                                            "Open folder",
-                                            ButtonKind::Ghost,
-                                            true,
-                                        )
-                                        .on_hover_text(parent.as_str())
-                                        .clicked()
-                                        {
-                                            row_open = true;
-                                        }
-                                    });
-                                    if row_open {
-                                        open_file = Some(file.path.clone());
-                                    }
-                                    if row_delete {
-                                        pending_confirm = Some(FilesConfirm::DeleteFile {
-                                            path: file.path.clone(),
-                                            size: file.size,
-                                        });
-                                    }
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&parent)
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(p.faint),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                    ui.add_space(3.0);
-                                }
-                            }
-                        }
-                    }
+                    FilesTab::LargeFiles => match self.files.usage.as_ref() {
+                        Some(usage) if !usage.roots.is_empty() => centered_message(
+                            ui,
+                            p,
+                            IC_FILES,
+                            "Scan options are open",
+                            "Pick a drive and select Scan locations, or select Hide to see the current folder map.",
+                        ),
+                        Some(_) => centered_message(
+                            ui,
+                            p,
+                            IC_FILES,
+                            "No drive to show",
+                            "The selected drive could not be read. Check the drive and try again.",
+                        ),
+                        None if self.files.busy => spinner_message(ui, p, "Scanning the drive…"),
+                        None => centered_message(
+                            ui,
+                            p,
+                            IC_FILES,
+                            "No scan yet",
+                            "Pick a whole drive, then select Scan locations to see folder sizes and the folder map.",
+                        ),
+                    },
                     FilesTab::Duplicates => {
                         let dups = self.files.dups.as_ref();
                         let Some(scan) = dups else {
                             if self.files.busy {
                                 spinner_message(ui, p, "Comparing files by size and SHA-256…");
                             } else {
-                                centered_message(ui, p, IC_FILES, "No duplicate results yet", "Tick folders or pick a whole drive, then select Scan for duplicates.");
+                                centered_message(ui, p, IC_FILES, "No duplicate results yet", "Pick a whole drive, then select Scan for duplicates.");
                             }
                             return;
                         };
                         if scan.groups.is_empty() {
-                            centered_message(ui, p, IC_FILES, "No duplicate files found", "Try more folders or another drive. Files smaller than 1 KB are skipped.");
+                            centered_message(ui, p, IC_FILES, "No duplicate files found", "Try another drive. Files smaller than 1 KB are skipped.");
                             return;
                         }
                         let mut toggles: Vec<(PathBuf, bool)> = Vec::new();
@@ -9054,20 +9446,24 @@ impl FerriteApp {
                     }
                 }
             });
+        }
 
-        self.files.usage_view = usage_view;
+        if selected_drive != self.files.selected_drive {
+            self.files.selected_drive = selected_drive;
+            drive_changed = true;
+        }
         self.files.usage_expanded = usage_expanded;
         self.files.usage_selected = usage_selected;
 
-        if let Some(kind) = pending_confirm {
-            self.files.confirm = Some(kind);
-        }
         if let Some(path) = open_file {
             if let Err(message) = reveal_in_explorer(&path) {
                 self.files.notice = Some(Notice::error(format!(
                     "Could not open the folder: {message}"
                 )));
             }
+        }
+        if drive_changed {
+            self.start_large_scan();
         }
     }
 
@@ -9167,27 +9563,6 @@ impl FerriteApp {
                     "Clear caches",
                 )
             }
-            FilesConfirm::DeleteFile { path, size } => (
-                "Delete this file?",
-                format!(
-                    "Ferrite will permanently delete this file ({}).",
-                    format_bytes(*size)
-                ),
-                vec![path.to_string_lossy().into_owned()],
-                "This cannot be undone. Files in use or locked are skipped. Links are never followed.",
-                "Delete file",
-            ),
-            FilesConfirm::DeleteFolder { path, size, files } => (
-                "Delete this folder?",
-                format!(
-                    "Ferrite will permanently delete this folder and its contents ({} files, {}).",
-                    files,
-                    format_bytes(*size)
-                ),
-                vec![path.to_string_lossy().into_owned()],
-                "This cannot be undone. Files in use or locked are skipped. Links are never followed.",
-                "Delete folder",
-            ),
         };
 
         let mut open = true;
@@ -9240,8 +9615,6 @@ impl FerriteApp {
             match kind {
                 FilesConfirm::DeleteDuplicates => self.start_duplicate_delete(),
                 FilesConfirm::ClearCaches => self.start_cache_clean(),
-                FilesConfirm::DeleteFile { path, .. } => self.start_path_delete(path, false),
-                FilesConfirm::DeleteFolder { path, .. } => self.start_path_delete(path, true),
             }
         } else if cancel || !open {
             self.files.confirm = None;
@@ -13420,15 +13793,20 @@ fn save_diag_log(active: &mut ActiveDiag) {
 
 impl eframe::App for FerriteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let dark = ctx.style().visuals.dark_mode;
-        if self.applied_dark != Some(dark) {
-            apply_theme(ctx, dark);
-            self.applied_dark = Some(dark);
+        if self.applied_theme != Some(self.theme_setting) {
+            ctx.set_theme(theme_preference(self.theme_setting));
+            self.applied_theme = Some(self.theme_setting);
         }
+        if self.applied_accent != Some(self.accent) {
+            apply_theme(ctx, self.accent);
+            self.applied_accent = Some(self.accent);
+        }
+        let dark = theme_is_dark(ctx, self.theme_setting);
 
         self.poll_diag();
         self.poll_cleaner();
         self.poll_files();
+        self.poll_watch();
         self.poll_privacy();
         self.poll_processes();
         self.poll_vt();
@@ -13452,10 +13830,11 @@ impl eframe::App for FerriteApp {
 
         if let Some(kind) = self.pending_startup_task.take() {
             self.section = Section::Diagnostics;
+            self.startup_task_page = true;
             self.start_diag(kind, ctx);
         }
 
-        let p = Palette::for_dark(dark);
+        let p = Palette::for_theme(dark, self.accent);
         self.sidebar(ctx, &p);
         self.central(ctx, &p);
         self.restore_confirm_window(ctx, &p);
@@ -13466,12 +13845,29 @@ impl eframe::App for FerriteApp {
         self.uninstall_confirm_window(ctx, &p);
         self.nic_confirm_window(ctx, &p);
         self.disk_maint_confirm_window(ctx, &p);
+        self.settings_window(ctx, &p);
+
+        if self.startup_task_page && self.section != Section::Diagnostics {
+            self.startup_task_page = false;
+        }
+        if let Some(section) = next_recorded_section(
+            self.remember_last_page,
+            self.startup_task_page,
+            self.last_recorded_section,
+            self.section,
+        ) {
+            self.last_recorded_section = section;
+            self.save_profile();
+        }
 
         if self.needs_repaint() {
             ctx.request_repaint_after(Duration::from_millis(80));
         } else if self.processes.rx.is_some() {
             // Poll the live process monitor several times per second.
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else if self.files.watch_rx.is_some() {
+            // Pick up deletions on disk while the folder map is open.
+            ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.apps.pending_refresh.is_some() || self.ram.booster_enabled {
             // Check regularly for uninstall results and RAM booster activity.
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -14618,6 +15014,398 @@ fn usage_rows<'a>(
     rows
 }
 
+/// Toolbar above the folder tree: totals and the drive selector.
+fn usage_toolbar(
+    ui: &mut Ui,
+    p: &Palette,
+    usage: &filestools::UsageScan,
+    drives: &[PathBuf],
+    drive_labels: &HashMap<PathBuf, String>,
+    selected_drive: &mut Option<PathBuf>,
+    files_busy: bool,
+) {
+    let drive_label = |drive: &Path| {
+        drive_labels
+            .get(drive)
+            .cloned()
+            .unwrap_or_else(|| filestools::drive_label(drive))
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(
+            RichText::new(format!(
+                "{} files · {}",
+                usage.total_files,
+                format_bytes(usage.total_bytes)
+            ))
+            .size(11.5)
+            .color(p.muted),
+        ));
+        ui.add(Label::new(RichText::new("Drive").size(11.5).color(p.muted)));
+        let selected_text = selected_drive
+            .as_ref()
+            .map(|drive| drive_label(drive))
+            .unwrap_or_else(|| "No drive".to_string());
+        let mut chosen = selected_drive.clone();
+        ui.add_enabled_ui(!files_busy, |ui| {
+            let combo_height = (drives.len() as f32 * 40.0 + 24.0).min(420.0);
+            egui::ComboBox::from_id_salt("files_map_drive")
+                .selected_text(selected_text)
+                .width(170.0)
+                .height(combo_height)
+                .show_ui(ui, |ui| {
+                    for drive in drives {
+                        ui.selectable_value(
+                            &mut chosen,
+                            Some(drive.clone()),
+                            drive_label(drive),
+                        );
+                    }
+                });
+        });
+        if chosen != *selected_drive {
+            *selected_drive = chosen;
+        }
+    });
+}
+
+fn usage_tree_widths(ui: &Ui) -> (f32, f32, f32, f32, f32) {
+    let pct_w = 78.0_f32;
+    let size_w = 90.0_f32;
+    let files_w = 66.0_f32;
+    let gap = 6.0_f32;
+    let inner_width = (ui.available_width() - 4.0).max(236.0);
+    let folder_w = (inner_width - pct_w - size_w - files_w - gap * 3.0).max(120.0);
+    (folder_w, pct_w, size_w, files_w, gap)
+}
+
+/// Column header row for the folder tree. It stays outside the tree scroll
+/// area when the map is pinned.
+fn usage_tree_header(ui: &mut Ui, p: &Palette) {
+    let (folder_w, pct_w, size_w, files_w, _gap) = usage_tree_widths(ui);
+    ui.horizontal(|ui| {
+        width_cell(ui, folder_w, false, |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Folder")
+                        .font(semibold(11.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+        });
+        width_cell(ui, pct_w, true, |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("% of Parent")
+                        .font(semibold(11.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+        });
+        width_cell(ui, size_w, true, |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Size")
+                        .font(semibold(11.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+        });
+        width_cell(ui, files_w, true, |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new("Files")
+                        .font(semibold(11.0))
+                        .color(p.muted),
+                )
+                .selectable(false),
+            );
+        });
+    });
+    ui.separator();
+}
+
+/// Scrollable folder tree rows for the folder map view.
+#[allow(clippy::too_many_arguments)]
+fn usage_tree_rows(
+    ui: &mut Ui,
+    p: &Palette,
+    usage: &filestools::UsageScan,
+    usage_selected: &mut Option<PathBuf>,
+    usage_expanded: &mut HashSet<PathBuf>,
+    open_file: &mut Option<PathBuf>,
+) {
+    let selected_path = usage_selected
+        .as_ref()
+        .cloned()
+        .filter(|path| usage_find(&usage.roots, path).is_some())
+        .or_else(|| usage.roots.first().map(|root| root.path.clone()));
+    let rows = usage_rows(&usage.roots, &*usage_expanded);
+    let (folder_w, pct_w, size_w, files_w, gap) = usage_tree_widths(ui);
+    let mut toggle_path: Option<PathBuf> = None;
+    let mut tree_open: Option<PathBuf> = None;
+    for (depth, node, parent_size) in &rows {
+        let is_selected = selected_path.as_deref() == Some(node.path.as_path());
+        let frame = egui::Frame::none()
+            .fill(if is_selected {
+                p.selection
+            } else {
+                Color32::TRANSPARENT
+            })
+            .rounding(Rounding::same(5.0))
+            .inner_margin(Margin::symmetric(2.0, 1.0));
+        let mut arrow_rect: Option<Rect> = None;
+        let row_inner = frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                width_cell(ui, folder_w, false, |ui| {
+                    let indent = 14.0 * *depth as f32;
+                    ui.add_space(indent);
+                    if node.children.is_empty() {
+                        ui.add_space(16.0);
+                    } else {
+                        let is_open = usage_expanded.contains(&node.path);
+                        let arrow = ui.add(
+                            Label::new(
+                                RichText::new(if is_open { "▾" } else { "▸" })
+                                    .size(12.0)
+                                    .color(p.muted),
+                            )
+                            .selectable(false),
+                        );
+                        arrow_rect = Some(arrow.rect.expand(3.0));
+                    }
+                    let badge: Option<(String, &str)> = if node.removed {
+                        Some((
+                            "deleted".to_string(),
+                            "This folder was deleted or renamed away after the scan.",
+                        ))
+                    } else if node.deleted_files > 0 {
+                        Some((
+                            format!("{} deleted", node.deleted_files),
+                            "Items in this folder were deleted or renamed away after the scan.",
+                        ))
+                    } else {
+                        None
+                    };
+                    let reserve = if badge.is_some() { 62.0 } else { 0.0 };
+                    let max_chars = ((folder_w - indent - 24.0 - reserve) / 6.4).max(4.0) as usize;
+                    ui.add(
+                        Label::new(
+                            RichText::new(truncate_chars(&node.name, max_chars))
+                                .size(12.5)
+                                .color(p.text),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    )
+                    .on_hover_text(node.path.to_string_lossy().into_owned());
+                    if let Some((text, hover)) = badge {
+                        ui.add(
+                            Label::new(
+                                RichText::new(text)
+                                    .font(semibold(10.0))
+                                    .color(p.danger),
+                            )
+                            .selectable(false),
+                        )
+                        .on_hover_text(hover);
+                    }
+                });
+                let pct = format!("{:.1}%", usage_percent(node.size, *parent_size));
+                width_cell(ui, pct_w, true, |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(pct)
+                                .monospace()
+                                .size(11.5)
+                                .color(if is_selected { p.text } else { p.muted }),
+                        )
+                        .selectable(false),
+                    );
+                });
+                width_cell(ui, size_w, true, |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format_bytes(node.size))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.text),
+                        )
+                        .selectable(false),
+                    );
+                });
+                width_cell(ui, files_w, true, |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(node.files.to_string())
+                                .monospace()
+                                .size(11.5)
+                                .color(p.muted),
+                        )
+                        .selectable(false),
+                    );
+                });
+            });
+        });
+        let row_response = ui.interact(
+            row_inner.response.rect,
+            ui.id().with(("usage_row", &node.path)),
+            Sense::click(),
+        );
+        if row_response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if row_response.clicked() {
+            let on_arrow = arrow_rect.is_some_and(|rect| {
+                row_response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| rect.contains(pos))
+            });
+            if on_arrow {
+                toggle_path = Some(node.path.clone());
+            } else {
+                *usage_selected = Some(node.path.clone());
+            }
+        }
+        if row_response.secondary_clicked() {
+            *usage_selected = Some(node.path.clone());
+        }
+        let mut row_open = false;
+        let _ = row_response.context_menu(|ui| {
+            if menu_item(ui, "Show in File Explorer", true).clicked() {
+                row_open = true;
+            }
+            if menu_item(ui, "Copy folder path", true).clicked() {
+                ui.ctx()
+                    .copy_text(node.path.to_string_lossy().into_owned());
+            }
+            ui.separator();
+            let _ = menu_item(ui, "Delete folder…", false).on_disabled_hover_text(
+                "Delete folder stays off because folder map scans cover a whole drive.",
+            );
+        });
+        if row_open {
+            tree_open = Some(node.path.clone());
+        }
+    }
+    if let Some(path) = tree_open {
+        *open_file = Some(path);
+    }
+    if let Some(path) = toggle_path {
+        if !usage_expanded.remove(&path) {
+            usage_expanded.insert(path);
+        }
+    }
+}
+
+/// Header, hint, legend, and squarified map for the selected folder.
+fn usage_map_panel(
+    ui: &mut Ui,
+    p: &Palette,
+    usage: &filestools::UsageScan,
+    usage_selected: &mut Option<PathBuf>,
+    usage_expanded: &mut HashSet<PathBuf>,
+    treemap_height: f32,
+) {
+    let selected_path = usage_selected
+        .as_ref()
+        .cloned()
+        .filter(|path| usage_find(&usage.roots, path).is_some())
+        .or_else(|| usage.roots.first().map(|root| root.path.clone()));
+    let selected_node = selected_path
+        .as_deref()
+        .and_then(|path| usage_find(&usage.roots, path))
+        .unwrap_or(&usage.roots[0]);
+    let parent_path = usage_parent(&usage.roots, &selected_node.path)
+        .map(|parent| parent.path.clone());
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            Label::new(
+                RichText::new("FOLDER MAP")
+                    .font(semibold(10.5))
+                    .color(p.faint),
+            )
+            .selectable(false),
+        );
+        ui.add(
+            Label::new(
+                RichText::new(format!(
+                    "{} — {} ({:.1}% of scan)",
+                    selected_node.name,
+                    format_bytes(selected_node.size),
+                    usage_percent(selected_node.size, usage.total_bytes.max(1))
+                ))
+                .size(11.5)
+                .color(p.muted),
+            )
+            .selectable(false),
+        );
+        if selected_node.removed {
+            ui.add(
+                Label::new(
+                    RichText::new("Deleted since scan")
+                        .font(semibold(10.5))
+                        .color(p.danger),
+                )
+                .selectable(false),
+            )
+            .on_hover_text(
+                "This folder was deleted or renamed away after the scan. The map still shows the scan result.",
+            );
+        } else if selected_node.deleted_files > 0 {
+            let count = if selected_node.deleted_files == 1 {
+                "1 deleted item".to_string()
+            } else {
+                format!("{} deleted items", selected_node.deleted_files)
+            };
+            ui.add(
+                Label::new(
+                    RichText::new(format!("{count} since scan"))
+                        .font(semibold(10.5))
+                        .color(p.danger),
+                )
+                .selectable(false),
+            )
+            .on_hover_text("These files were deleted or renamed away after the scan.");
+        }
+        if let Some(parent) = &parent_path {
+            if action_button(ui, p, "Up one folder", ButtonKind::Ghost, true)
+                .on_hover_text(parent.to_string_lossy().into_owned())
+                .clicked()
+            {
+                *usage_selected = Some(parent.clone());
+            }
+        }
+    });
+    let map_hint = if parent_path.is_some() {
+        "Click a folder block to zoom in and show its labels. Right-click to go up one level. Red blocks mark items deleted after the scan."
+    } else {
+        "Click a folder block to zoom in and show its labels. Red blocks mark items deleted after the scan."
+    };
+    ui.add(
+        Label::new(RichText::new(map_hint).size(11.0).color(p.faint)).wrap(),
+    );
+    ui.add_space(4.0);
+    let treemap = usage_treemap(
+        ui,
+        p,
+        selected_node,
+        parent_path.as_deref(),
+        treemap_height,
+    );
+    if let Some(path) = treemap.clicked {
+        usage_expand_to(&usage.roots, &path, usage_expanded);
+        *usage_selected = Some(path);
+    }
+    if let Some(path) = treemap.up {
+        *usage_selected = Some(path);
+    }
+}
+
 /// Fixed-width cell used by the folder tree and BSOD parameter rows.
 fn width_cell(ui: &mut Ui, width: f32, right: bool, add: impl FnOnce(&mut Ui)) {
     let layout = if right {
@@ -14638,9 +15426,29 @@ fn treemap_color(index: usize) -> Color32 {
         Color32::from_rgb(112, 86, 186),
         Color32::from_rgb(178, 104, 52),
         Color32::from_rgb(62, 138, 88),
-        Color32::from_rgb(166, 72, 88),
+        Color32::from_rgb(168, 84, 148),
         Color32::from_rgb(84, 136, 148),
         Color32::from_rgb(154, 128, 58),
+    ];
+    COLORS[index % COLORS.len()]
+}
+
+/// Brighter, varied colors for nested map chunks so small pieces stand out
+/// next to each other. Red tones stay out of this palette for deletions.
+fn treemap_nested_color(index: usize) -> Color32 {
+    const COLORS: [Color32; 12] = [
+        Color32::from_rgb(48, 140, 156),
+        Color32::from_rgb(64, 122, 206),
+        Color32::from_rgb(208, 122, 60),
+        Color32::from_rgb(134, 102, 214),
+        Color32::from_rgb(74, 162, 102),
+        Color32::from_rgb(190, 152, 66),
+        Color32::from_rgb(82, 158, 176),
+        Color32::from_rgb(168, 104, 176),
+        Color32::from_rgb(124, 166, 86),
+        Color32::from_rgb(86, 154, 212),
+        Color32::from_rgb(206, 136, 84),
+        Color32::from_rgb(138, 112, 218),
     ];
     COLORS[index % COLORS.len()]
 }
@@ -14648,56 +15456,146 @@ fn treemap_color(index: usize) -> Color32 {
 #[derive(Default)]
 struct TreemapActions {
     clicked: Option<PathBuf>,
-    secondary: Option<PathBuf>,
-    open: Option<PathBuf>,
-    delete: Option<PathBuf>,
+    up: Option<PathBuf>,
 }
 
-#[derive(Clone)]
-struct TreemapMenuTarget {
-    path: PathBuf,
-    folder_block: bool,
+fn treemap_chunk_rect(chunk: &filestools::TreemapChunk<'_>) -> Rect {
+    let inset = if chunk.depth == 0 { 1.0 } else { 0.75 };
+    Rect::from_min_size(
+        Pos2::new(chunk.rect.x, chunk.rect.y),
+        egui::vec2(chunk.rect.w, chunk.rect.h),
+    )
+    .shrink(inset)
 }
 
-/// Draw the squarified folder map for `node` and return its click and menu actions.
+fn treemap_chunk_at(chunks: &[filestools::TreemapChunk<'_>], pos: Pos2) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
+            continue;
+        }
+        let area = treemap_chunk_rect(chunk);
+        if area.width() <= 0.0 || area.height() <= 0.0 || !area.contains(pos) {
+            continue;
+        }
+        if best.map_or(true, |current| chunk.depth >= chunks[current].depth) {
+            best = Some(index);
+        }
+    }
+    best
+}
+
+/// Pick the current-level (shallowest) folder chunk under `pos`. Clicking a
+/// named top-level folder block must zoom into that folder, not into an
+/// unnamed nested chunk that happens to sit under the pointer.
+fn treemap_folder_at(chunks: &[filestools::TreemapChunk<'_>], pos: Pos2) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.kind != filestools::TreemapChunkKind::Folder
+            || chunk.rect.w <= 0.0
+            || chunk.rect.h <= 0.0
+        {
+            continue;
+        }
+        let area = treemap_chunk_rect(chunk);
+        if area.width() <= 0.0 || area.height() <= 0.0 || !area.contains(pos) {
+            continue;
+        }
+        if best.map_or(true, |current| chunk.depth < chunks[current].depth) {
+            best = Some(index);
+        }
+    }
+    best
+}
+
+fn treemap_chunk_label<'a>(chunk: &filestools::TreemapChunk<'a>) -> &'a str {
+    let folder = chunk.folder;
+    match &chunk.kind {
+        filestools::TreemapChunkKind::Folder => folder.name.as_str(),
+        filestools::TreemapChunkKind::File => chunk
+            .file_index
+            .and_then(|index| folder.file_entries.get(index))
+            .map(|file| file.name.as_str())
+            .unwrap_or("(file)"),
+        filestools::TreemapChunkKind::Other => "other items",
+        filestools::TreemapChunkKind::DeletedItems => "(deleted items)",
+    }
+}
+
+fn treemap_chunk_fill(
+    chunk: &filestools::TreemapChunk<'_>,
+    chunk_index: usize,
+    hovered: bool,
+) -> Color32 {
+    if chunk.removed {
+        let base = Color32::from_rgb(196, 58, 58);
+        return if hovered {
+            base.gamma_multiply(1.12)
+        } else {
+            base
+        };
+    }
+    if chunk.kind != filestools::TreemapChunkKind::Folder && chunk.deleted {
+        let base = Color32::from_rgb(148, 66, 66);
+        return if hovered {
+            base.gamma_multiply(1.12)
+        } else {
+            base
+        };
+    }
+    // Top-level blocks keep their index color. Every nested piece gets its own
+    // color from the detail palette, so small pieces do not blend into one hue.
+    let base = if chunk.depth == 0 {
+        treemap_color(chunk.top_index)
+    } else {
+        treemap_nested_color(chunk_index)
+    };
+    let (normal, bright) = match chunk.depth {
+        0 => (0.82_f32, 1.05_f32),
+        _ => match &chunk.kind {
+            filestools::TreemapChunkKind::Folder => {
+                if chunk.depth % 2 == 1 {
+                    (0.98_f32, 1.12_f32)
+                } else {
+                    (1.06_f32, 1.18_f32)
+                }
+            }
+            _ => {
+                if chunk.depth % 2 == 1 {
+                    (0.92_f32, 1.06_f32)
+                } else {
+                    (1.0_f32, 1.12_f32)
+                }
+            }
+        },
+    };
+    base.gamma_multiply(if hovered { bright } else { normal })
+}
+
+/// Draw the nested squarified folder map for `node` and return its click and menu actions.
 fn usage_treemap(
     ui: &mut Ui,
     p: &Palette,
     node: &filestools::UsageNode,
-    selected: Option<&Path>,
-    files_busy: bool,
-    scan_roots: &[PathBuf],
+    parent_path: Option<&Path>,
+    treemap_height: f32,
 ) -> TreemapActions {
     let mut actions = TreemapActions::default();
-    let height = 220.0_f32;
+    let height = if treemap_height.is_finite() {
+        treemap_height.max(60.0)
+    } else {
+        220.0
+    };
     let width = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    let child_bytes: u64 = node.children.iter().map(|child| child.size).sum();
-    let direct_files = node.size.saturating_sub(child_bytes);
-    let mut labels: Vec<&str> = node
-        .children
-        .iter()
-        .filter(|child| child.size > 0)
-        .map(|child| child.name.as_str())
-        .collect();
-    let mut sizes: Vec<u64> = node
-        .children
-        .iter()
-        .filter(|child| child.size > 0)
-        .map(|child| child.size)
-        .collect();
-    let mut paths: Vec<Option<&Path>> = node
-        .children
-        .iter()
-        .filter(|child| child.size > 0)
-        .map(|child| Some(child.path.as_path()))
-        .collect();
-    if direct_files > 0 {
-        labels.push("(files in this folder)");
-        sizes.push(direct_files);
-        paths.push(None);
-    }
-    if labels.is_empty() {
+    let chunks = filestools::usage_treemap_chunks(
+        node,
+        rect.min.x,
+        rect.min.y,
+        rect.width(),
+        rect.height(),
+    );
+    if chunks.is_empty() {
         ui.painter().rect_filled(rect, Rounding::same(10.0), p.inset);
         ui.painter().text(
             rect.center(),
@@ -14708,164 +15606,308 @@ fn usage_treemap(
         );
         return actions;
     }
-    let weights: Vec<f64> = sizes.iter().map(|size| *size as f64).collect();
-    let layout = filestools::squarify_rects(
-        &weights,
-        rect.min.x,
-        rect.min.y,
-        rect.width(),
-        rect.height(),
-    );
-    let block_rect = |block: &filestools::TreemapRect| {
-        Rect::from_min_size(
-            Pos2::new(block.x, block.y),
-            egui::vec2(block.w, block.h),
-        )
-        .shrink(1.0)
-    };
-    let hover_pos = response.hover_pos();
-    let mut hovered: Option<usize> = None;
-    for (index, block) in layout.iter().enumerate() {
-        if block.w <= 0.0 || block.h <= 0.0 {
+    let hovered = response
+        .hover_pos()
+        .and_then(|pos| treemap_chunk_at(&chunks, pos));
+    // Fill every chunk first so nested blocks paint over their parent folder.
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
             continue;
         }
-        let area = block_rect(block);
+        let area = treemap_chunk_rect(chunk);
         if area.width() <= 0.0 || area.height() <= 0.0 {
             continue;
         }
-        let is_hovered = hover_pos.is_some_and(|pos| area.contains(pos));
-        let is_selected = paths[index].is_some_and(|path| selected == Some(path));
-        if is_hovered {
-            hovered = Some(index);
+        let is_hovered = hovered == Some(index);
+        let fill = treemap_chunk_fill(chunk, index, is_hovered);
+        let rounding = if chunk.depth == 0 { 2.0_f32 } else { 1.0_f32 };
+        ui.painter().rect_filled(area, Rounding::same(rounding), fill);
+        let header = chunk.header_height;
+        let header_h = (chunk.rect.y + header - area.min.y).max(0.0);
+        if header > 0.0 && chunk.depth > 0 && header_h > 0.0 {
+            // Darken the nested folder header so its name stays readable on
+            // every detail color.
+            let header_rect = Rect::from_min_size(
+                area.min,
+                egui::vec2(area.width(), header_h.min(area.height())),
+            );
+            ui.painter().rect_filled(
+                header_rect,
+                Rounding {
+                    nw: rounding,
+                    ne: rounding,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+                fill.gamma_multiply(0.55),
+            );
         }
-        let base = treemap_color(index);
-        let fill = if is_hovered {
-            base.gamma_multiply(1.12)
-        } else {
-            base.gamma_multiply(0.82)
-        };
-        ui.painter().rect_filled(area, Rounding::same(2.0), fill);
-        if is_selected || is_hovered {
+    }
+    // Draw outlines in passes so child strokes never cover a split folder's
+    // frame and the hover outline stays on top.
+    for chunk in &chunks {
+        if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
+            continue;
+        }
+        let area = treemap_chunk_rect(chunk);
+        if area.width() <= 0.0 || area.height() <= 0.0 {
+            continue;
+        }
+        let rounding = if chunk.depth == 0 { 2.0_f32 } else { 1.0_f32 };
+        // Give every chunk a thin box. Very small tiles skip the box so the
+        // stroke cannot cover their fill.
+        if area.width() >= 4.0 && area.height() >= 4.0 {
             ui.painter().rect_stroke(
                 area,
-                Rounding::same(2.0),
-                Stroke::new(
-                    if is_selected { 2.0_f32 } else { 1.0_f32 },
-                    if is_selected { Color32::WHITE } else { p.text },
-                ),
+                Rounding::same(rounding),
+                Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(10, 13, 18, 95)),
             );
         }
-        if area.width() > 44.0 && area.height() > 16.0 {
-            let max_chars = ((area.width() - 8.0) / 6.2).max(1.0) as usize;
-            let text_color = Color32::from_rgb(245, 247, 250);
-            ui.painter().text(
-                area.min + egui::vec2(5.0, 3.0),
-                Align2::LEFT_TOP,
-                truncate_chars(labels[index], max_chars),
-                FontId::proportional(11.0),
-                text_color,
+        if chunk.removed || chunk.deleted {
+            ui.painter().rect_stroke(
+                area,
+                Rounding::same(rounding),
+                Stroke::new(1.0_f32, Color32::from_rgb(255, 170, 170)),
             );
-            if area.height() > 34.0 {
-                let detail = format!(
-                    "{:.1}% · {}",
-                    usage_percent(sizes[index], node.size.max(1)),
-                    format_bytes(sizes[index])
+        }
+        if chunk.unshown_deleted {
+            // Keep the folder fill normal, but mark that a deletion lives in a
+            // branch too deep or too small to draw as its own red chunk here.
+            let side = (area.width().min(area.height()) * 0.3).clamp(2.5_f32, 7.0_f32);
+            let pad = (area.width().min(area.height()) * 0.1).clamp(1.0_f32, 3.0_f32);
+            if area.width() > side + pad * 2.0 && area.height() > side + pad * 2.0 {
+                let marker = Rect::from_min_size(
+                    Pos2::new(area.max.x - pad - side, area.min.y + pad),
+                    egui::vec2(side, side),
                 );
-                ui.painter().text(
-                    area.min + egui::vec2(5.0, 18.0),
-                    Align2::LEFT_TOP,
-                    truncate_chars(&detail, max_chars),
-                    FontId::proportional(10.0),
-                    text_color,
+                ui.painter().rect_filled(
+                    marker,
+                    Rounding::same(1.0),
+                    Color32::from_rgb(196, 58, 58),
                 );
             }
         }
     }
-    if response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            for (index, block) in layout.iter().enumerate() {
-                if block.w > 0.0
-                    && block.h > 0.0
-                    && paths[index].is_some()
-                    && block_rect(block).contains(pos)
-                {
-                    actions.clicked = paths[index].map(Path::to_path_buf);
-                    break;
+    // Give split folders a stronger frame so folder boxes stay visible even
+    // when they have no header. Draw these after child strokes.
+    for chunk in &chunks {
+        if chunk.kind != filestools::TreemapChunkKind::Folder || !chunk.has_children {
+            continue;
+        }
+        if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
+            continue;
+        }
+        let area = treemap_chunk_rect(chunk);
+        if area.width() <= 0.0 || area.height() <= 0.0 {
+            continue;
+        }
+        let rounding = if chunk.depth == 0 { 2.0_f32 } else { 1.0_f32 };
+        ui.painter().rect_stroke(
+            area,
+            Rounding::same(rounding),
+            Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(10, 13, 18, 190)),
+        );
+    }
+    if let Some(index) = hovered {
+        if let Some(chunk) = chunks.get(index) {
+            if chunk.rect.w > 0.0 && chunk.rect.h > 0.0 {
+                let area = treemap_chunk_rect(chunk);
+                if area.width() > 0.0 && area.height() > 0.0 {
+                    let rounding = if chunk.depth == 0 { 2.0_f32 } else { 1.0_f32 };
+                    let folder_hover = chunk.kind == filestools::TreemapChunkKind::Folder;
+                    ui.painter().rect_stroke(
+                        area,
+                        Rounding::same(rounding),
+                        Stroke::new(
+                            if folder_hover { 1.5_f32 } else { 1.0_f32 },
+                            if folder_hover { Color32::WHITE } else { p.text },
+                        ),
+                    );
                 }
             }
         }
     }
-    let menu_target_id = response.id.with("treemap_menu_target");
-    if response.secondary_clicked() {
-        let folder_block = response.interact_pointer_pos().and_then(|pos| {
-            layout.iter().enumerate().find_map(|(index, block)| {
-                (block.w > 0.0
-                    && block.h > 0.0
-                    && paths[index].is_some()
-                    && block_rect(block).contains(pos))
-                .then(|| paths[index].map(Path::to_path_buf))
-                .flatten()
-            })
-        });
-        let target = TreemapMenuTarget {
-            path: folder_block.clone().unwrap_or_else(|| node.path.clone()),
-            folder_block: folder_block.is_some(),
-        };
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(menu_target_id, target);
-        });
-        if let Some(path) = folder_block {
-            actions.secondary = Some(path);
+    // Top-level chunks get full labels; split nested folders with a header get
+    // a compact name so nested chunks visibly sit inside them. Smaller nested
+    // chunks stay unnamed until the user zooms into their folder. Labels go
+    // last so nested fills never cover them.
+    let text_color = Color32::from_rgb(245, 247, 250);
+    for chunk in &chunks {
+        if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
+            continue;
+        }
+        let area = treemap_chunk_rect(chunk);
+        if area.width() <= 0.0 || area.height() <= 0.0 {
+            continue;
+        }
+        if chunk.depth != 0 {
+            if chunk.kind != filestools::TreemapChunkKind::Folder {
+                continue;
+            }
+            if chunk.header_height <= 0.0 {
+                // Flat nested folders have no header strip, but a compact name
+                // still fits on larger blocks. Split folders without a header
+                // stay unnamed because their children cover the block.
+                if chunk.has_children || area.width() < 28.0 || area.height() < 14.0 {
+                    continue;
+                }
+            }
+            // Leave room for the hidden-deletion marker at the top right.
+            let marker_space = if chunk.unshown_deleted { 16.0 } else { 0.0 };
+            let max_chars = ((area.width() - 8.0 - marker_space) / 5.9).max(1.0) as usize;
+            let label = treemap_chunk_label(chunk);
+            ui.painter().text(
+                area.min + egui::vec2(5.0, filestools::TREEMAP_NESTED_LABEL_TOP),
+                Align2::LEFT_TOP,
+                truncate_chars(label, max_chars),
+                FontId::proportional(10.0),
+                text_color,
+            );
+            continue;
+        }
+        if area.width() <= filestools::TREEMAP_LABEL_MIN_WIDTH
+            || area.height() <= filestools::TREEMAP_LABEL_MIN_HEIGHT
+        {
+            continue;
+        }
+        let max_chars = ((area.width() - 8.0) / 6.2).max(1.0) as usize;
+        let label = treemap_chunk_label(chunk);
+        let container = chunk.parent.unwrap_or(node);
+        let pct = usage_percent(chunk.size, container.size.max(1));
+        ui.painter().text(
+            area.min + egui::vec2(5.0, filestools::TREEMAP_LABEL_TOP),
+            Align2::LEFT_TOP,
+            truncate_chars(label, max_chars),
+            FontId::proportional(11.0),
+            text_color,
+        );
+        if area.height() > filestools::TREEMAP_DETAIL_MIN_HEIGHT {
+            let detail = if chunk.removed {
+                format!("{:.1}% · {} · DELETED", pct, format_bytes(chunk.size))
+            } else if chunk.kind == filestools::TreemapChunkKind::DeletedItems {
+                if chunk.item_count == 1 {
+                    "1 deleted item".to_string()
+                } else {
+                    format!("{} deleted items", chunk.item_count)
+                }
+            } else if chunk.kind == filestools::TreemapChunkKind::Other {
+                if chunk.deleted {
+                    format!(
+                        "{:.1}% · {} · deleted inside",
+                        pct,
+                        format_bytes(chunk.size)
+                    )
+                } else {
+                    format!(
+                        "{:.1}% · {} · {} items",
+                        pct,
+                        format_bytes(chunk.size),
+                        chunk.item_count
+                    )
+                }
+            } else if chunk.kind == filestools::TreemapChunkKind::Folder {
+                if chunk.deleted_inside {
+                    format!(
+                        "{:.1}% · {} · deleted inside",
+                        pct,
+                        format_bytes(chunk.size)
+                    )
+                } else {
+                    format!("{:.1}% · {}", pct, format_bytes(chunk.size))
+                }
+            } else if chunk.deleted {
+                format!("{:.1}% · {} · deleted", pct, format_bytes(chunk.size))
+            } else {
+                format!("{:.1}% · {}", pct, format_bytes(chunk.size))
+            };
+            ui.painter().text(
+                area.min + egui::vec2(5.0, filestools::TREEMAP_DETAIL_TOP),
+                Align2::LEFT_TOP,
+                truncate_chars(&detail, max_chars),
+                FontId::proportional(10.0),
+                text_color,
+            );
         }
     }
-    let _ = response.context_menu(|ui| {
-        let target: Option<TreemapMenuTarget> =
-            ui.ctx().data(|data| data.get_temp(menu_target_id));
-        let Some(target) = target else {
-            return;
-        };
-        if menu_item(ui, "Show in File Explorer", true).clicked() {
-            actions.open = Some(target.path.clone());
+    if response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(index) = treemap_folder_at(&chunks, pos) {
+                actions.clicked = Some(chunks[index].folder.path.clone());
+            }
         }
-        if menu_item(ui, "Copy folder path", true).clicked() {
-            ui.ctx().copy_text(target.path.to_string_lossy().into_owned());
-        }
-        if !target.folder_block {
-            return;
-        }
-        ui.separator();
-        let can_delete = !files_busy && filestools::folder_can_delete(&target.path, scan_roots);
-        let delete = menu_item(ui, "Delete folder…", can_delete);
-        let delete = if files_busy {
-            delete.on_disabled_hover_text("Wait for the current scan or delete to finish.")
-        } else if !can_delete {
-            delete.on_disabled_hover_text(
-                "Scan locations, folders that contain another scan location, and folders during a whole-drive scan cannot be deleted.",
-            )
-        } else {
-            delete
-        };
-        if delete.clicked() {
-            actions.delete = Some(target.path.clone());
-        }
-    });
-    if response.hovered() && hovered.is_some_and(|index| paths[index].is_some()) {
+    }
+    if response.secondary_clicked() {
+        actions.up = parent_path.map(Path::to_path_buf);
+    }
+    if response.hovered()
+        && response
+            .hover_pos()
+            .is_some_and(|pos| treemap_folder_at(&chunks, pos).is_some())
+    {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if let Some(index) = hovered {
-        let hint = if paths[index].is_some() {
-            ". Click to select this folder."
+        let chunk = &chunks[index];
+        let container = chunk.parent.unwrap_or(node);
+        let name = treemap_chunk_label(chunk);
+        let pct = usage_percent(chunk.size, container.size.max(1));
+        let state = if chunk.removed {
+            " · folder deleted since the scan"
+        } else if chunk.kind == filestools::TreemapChunkKind::DeletedItems {
+            " · deleted since the scan"
+        } else if chunk.kind == filestools::TreemapChunkKind::Folder {
+            if chunk.unshown_deleted {
+                " · contains deleted items; zoom in to see where"
+            } else if chunk.deleted_inside {
+                " · contains deleted items"
+            } else {
+                ""
+            }
+        } else if chunk.kind == filestools::TreemapChunkKind::Other && chunk.deleted {
+            " · contains deleted items"
+        } else if chunk.kind == filestools::TreemapChunkKind::File && chunk.deleted {
+            " · deleted since the scan"
         } else {
             ""
         };
-        let text = format!(
-            "{} — {} ({:.1}% of {}){}",
-            labels[index],
-            format_bytes(sizes[index]),
-            usage_percent(sizes[index], node.size.max(1)),
-            node.name,
-            hint
-        );
+        let text = match &chunk.kind {
+            filestools::TreemapChunkKind::Folder => {
+                let hint = if chunk.depth == 0 {
+                    " · Click to zoom in on this folder"
+                } else {
+                    " · Click to zoom in on the enclosing folder"
+                };
+                format!(
+                    "{name} — {} ({pct:.1}% of {}){state}{hint}",
+                    format_bytes(chunk.size),
+                    container.name
+                )
+            }
+            filestools::TreemapChunkKind::File => format!(
+                "{name} — {} ({pct:.1}% of {}){state}",
+                format_bytes(chunk.size),
+                container.name
+            ),
+            filestools::TreemapChunkKind::Other => {
+                let items = if chunk.item_count == 1 {
+                    "1 smaller item".to_string()
+                } else {
+                    format!("{} smaller items", chunk.item_count)
+                };
+                format!(
+                    "Other items — {} ({pct:.1}% of {}) · {items}{state}",
+                    format_bytes(chunk.size),
+                    container.name
+                )
+            }
+            filestools::TreemapChunkKind::DeletedItems => {
+                if chunk.item_count == 1 {
+                    "1 deleted item — deleted since the scan".to_string()
+                } else {
+                    format!("{} deleted items — deleted since the scan", chunk.item_count)
+                }
+            }
+        };
         let _ = response.on_hover_text(text);
     }
     actions
@@ -16249,4 +17291,108 @@ fn speedtest_card(ui: &mut Ui, p: &Palette, state: &mut SpeedTestState) -> Optio
         }
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(value: u8) -> f32 {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |color: Color32| {
+            0.2126 * channel(color.r())
+                + 0.7152 * channel(color.g())
+                + 0.0722 * channel(color.b())
+        };
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn accent_presets_keep_text_contrast() {
+        for dark in [true, false] {
+            for accent in profile::AccentSetting::ALL {
+                let p = Palette::for_theme(dark, accent);
+                assert!(
+                    contrast(p.primary, p.on_accent) >= 4.5,
+                    "primary contrast failed for {accent:?}, dark={dark}"
+                );
+                assert!(
+                    contrast(p.primary_hover, p.on_accent) >= 4.5,
+                    "primary hover contrast failed for {accent:?}, dark={dark}"
+                );
+                assert!(
+                    contrast(p.accent_bright, p.card) >= 4.5,
+                    "card accent contrast failed for {accent:?}, dark={dark}"
+                );
+                assert!(
+                    contrast(p.accent_bright, p.accent_soft) >= 4.5,
+                    "soft accent contrast failed for {accent:?}, dark={dark}"
+                );
+                assert!(
+                    contrast(p.accent_bright, p.selection) >= 4.5,
+                    "selection accent contrast failed for {accent:?}, dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn section_ids_match_profile_page_ids() {
+        let ids: Vec<&str> = SectionGroup::ALL
+            .iter()
+            .flat_map(|group| group.sections().iter().map(|section| section.id()))
+            .collect();
+        assert_eq!(ids.as_slice(), &profile::PAGE_IDS);
+        for id in profile::PAGE_IDS {
+            let section = Section::from_id(id).expect("known page id");
+            assert_eq!(section.id(), id);
+        }
+        assert_eq!(Section::from_id("missing"), None);
+    }
+
+    #[test]
+    fn startup_task_does_not_overwrite_last_page() {
+        assert_eq!(
+            next_recorded_section(true, true, Section::Files, Section::Diagnostics),
+            None
+        );
+        assert_eq!(
+            next_recorded_section(true, false, Section::Files, Section::Overview),
+            Some(Section::Overview)
+        );
+        assert_eq!(
+            next_recorded_section(false, false, Section::Files, Section::Overview),
+            None
+        );
+    }
+
+    #[test]
+    fn copper_palette_matches_original_colors() {
+        let dark = Palette::for_theme(true, profile::AccentSetting::Copper);
+        assert_eq!(dark.accent_border, rgb(0x5A3E2E));
+        assert_eq!(dark.accent, rgb(0xE86C3A));
+        assert_eq!(dark.accent_bright, rgb(0xF08A56));
+        assert_eq!(dark.on_accent, rgb(0x1C1208));
+        assert_eq!(dark.accent_soft, rgb(0x2A1E1A));
+        assert_eq!(dark.selection, rgb(0x3A2820));
+        assert_eq!(dark.primary_hover, rgb(0xF07B4B));
+        let light = Palette::for_theme(false, profile::AccentSetting::Copper);
+        assert_eq!(light.accent_border, rgb(0xEAC7B2));
+        assert_eq!(light.accent, rgb(0xC2581B));
+        assert_eq!(light.accent_bright, rgb(0xA8460F));
+        assert_eq!(light.on_accent, rgb(0x1C1208));
+        assert_eq!(light.accent_soft, rgb(0xFAEEE6));
+        assert_eq!(light.selection, rgb(0xF4DFD0));
+        assert_eq!(light.primary_hover, rgb(0xF0803A));
+    }
 }

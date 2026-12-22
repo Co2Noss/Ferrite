@@ -34,7 +34,11 @@
   "features": {
     "Navigation and right-click menus": {
       "icon": "mouse",
-      "summary": "Tools are grouped into five sidebar sections, and the rail folds down to icons when you want more room. Right-click any page or row for the actions you need."
+      "summary": "Tools are grouped into five sidebar sections, and the rail folds down to icons when you want more room. The Settings button opens theme and startup choices plus GitHub support links. Right-click any page or row for the actions you need."
+    },
+    "Settings and support": {
+      "icon": "sparkles",
+      "summary": "Switch between System, Light, and Dark themes, pick a Copper, Teal, Blue, Violet, or Slate accent, save startup choices, open local folders, and reach GitHub support with the GitHub logo."
     },
     "Storage freed total": {
       "icon": "pie",
@@ -70,7 +74,7 @@
     },
     "Files, duplicates, and app caches": {
       "icon": "folder",
-      "summary": "Map folder sizes, find big files and duplicates, clear app caches, and clean browser and app data. Tick folders or pick one whole drive from a dropdown, then select Scan locations."
+      "summary": "Map folder sizes on a drive, find duplicates, clear app caches, and clean browser and app data. Pick a whole drive, then select Scan locations. Whole NTFS drives use the Master File Table for speed when Ferrite is elevated. Every map block gets a thin box, split folders get a frame and a name header when there is room, drive labels show Windows volume names, and a deleted file turns only its small block red."
     },
     "Startup apps": {
       "icon": "power",

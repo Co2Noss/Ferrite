@@ -14,6 +14,8 @@ pub mod diagnostics;
 pub mod disk;
 pub mod eventlog;
 pub mod filestools;
+pub mod fswatch;
+pub mod mft;
 #[cfg(windows)]
 pub mod netusage;
 #[cfg(windows)]

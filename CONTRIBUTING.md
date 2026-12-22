@@ -37,7 +37,7 @@ On Linux or macOS, only the platform-independent modules and their unit tests bu
 
 - Read [AGENTS.md](AGENTS.md) first. It lists the safety, privacy, and platform rules that changes must keep.
 - Keep each pull request small and focused. Update `README.md` when behavior, commands, or limits change, and add focused tests for pure logic.
-- Ferrite stays local: no telemetry, analytics, background services, auto-update, or network calls beyond VirusTotal hash lookups and the user-started Speedtest.net speed test. Cleanup and uninstaller rules are strict; do not loosen them.
+- Ferrite stays local: no telemetry, analytics, background services, auto-update, or network calls beyond VirusTotal hash lookups, the user-started Speedtest.net speed test, and external pages the user explicitly opens from the app (VirusTotal report/API key pages and the GitHub repository, issue, releases, and website links in Settings). Cleanup and uninstaller rules are strict; do not loosen them.
 - Website content comes from `README.md`, `docs/screenshots/`, and `site/`. The landing page uses a local rust-and-cyan layout with dark and light themes and an interactive sample-data preview at `#preview`. Put sanitized screenshots in `docs/screenshots/`, sanitized demo GIFs or videos in `site/media/`, and edit site links, captions, and summaries in `site/content.json`. Keep the site dependency-free: no Tailwind CDN, Google Fonts, external fonts, trackers, or third-party scripts. Preview the site with `node site/build.mjs` and open `_site/index.html`.
 - Commit messages should say why the change is needed. Keep commits and files free of tool or vendor credit footers.
 - Do not include personal PC data, API keys, logs, reports, raw screenshots, or build output in a commit.

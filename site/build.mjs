@@ -769,7 +769,7 @@ const previewGroups = [
         label: 'Files',
         icon: 'folder',
         title: 'Files, caches & privacy',
-        subtitle: 'Find big files and duplicates, clear app caches, and clean browser and app data.',
+        subtitle: 'Map folder sizes on a drive, find duplicates, clear app caches, and clean browser and app data.',
       },
       {
         key: 'uninstaller',
@@ -877,8 +877,8 @@ const demoInfoPanels = {
     cardTitle: 'Ways to clear space',
     note: 'Scans only read metadata. File deletion is permanent, skips locked files and links, and never leaves the scanned locations. Folder deletion is off during whole-drive scans.',
     rows: [
-      { title: 'Large files & usage', detail: 'Tick folders or pick one whole drive from a dropdown, then select Scan locations.', tag: 'Read-only scan', tone: 'good' },
-      { title: 'Duplicate files', detail: 'Uses the same folders and single-drive dropdown. Compares by size, then SHA-256. Delete asks first.', tag: 'Confirm first', tone: 'neutral' },
+      { title: 'Folder map', detail: 'Pick a whole drive, then select Scan locations. NTFS whole drives use the Master File Table when elevated. Every map block gets a thin box, split folders get a frame and a name header when there is room, drive labels show Windows volume names, click a folder block to zoom in, and only a deleted file\'s small block turns red.', tag: 'Read-only scan', tone: 'good' },
+      { title: 'Duplicate files', detail: 'Uses the same whole-drive dropdown. Compares by size, then SHA-256. Delete asks first.', tag: 'Confirm first', tone: 'neutral' },
       { title: 'App caches & privacy cleaner', detail: 'Clears cache contents, browser data, and app leftovers from fixed paths.', tag: 'Confirm first', tone: 'neutral' },
     ],
   },
@@ -1100,12 +1100,19 @@ const previewHtml = `<div class="preview-wrap" id="preview" aria-labelledby="pre
           <div class="preview-nav" id="preview-nav" role="tablist" aria-label="Ferrite sections" aria-orientation="vertical">
             ${previewTabButtons}
           </div>
-          <div class="elevation-card">
+          <div class="preview-sidebar-footer">
+            <div class="preview-settings-row" role="note" title="Theme, startup, and GitHub support settings are in the app.">
+              ${icon('settings')}
+              <span>Settings</span>
+              <span class="preview-settings-note">In the app</span>
+            </div>
+            <div class="elevation-card">
             <div class="elevation-head">
               <span class="elevation-icon" aria-hidden="true">${icon('lock')}</span>
               <div><strong>Standard user</strong><span>Limited access</span></div>
             </div>
             <button class="elevation-btn" type="button" data-demo-elevate>${icon('shield')}<span>Run as administrator</span></button>
+          </div>
           </div>
         </aside>
         <div class="preview-main">
