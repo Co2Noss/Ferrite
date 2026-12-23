@@ -8,7 +8,7 @@
   "screenshots": {
     "overview": {
       "title": "Overview",
-      "caption": "The home page, with the storage Ferrite has freed and a shortcut to every tool."
+      "caption": "The System overview page with live CPU, memory, and storage cards, quick repair tiles, junk totals, and the process security table."
     },
     "security-checks": {
       "title": "Security checks",

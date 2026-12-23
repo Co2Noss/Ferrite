@@ -8144,12 +8144,14 @@ impl FerriteApp {
                         let available = ui.available_width();
                         let left_width = ((available - gap) * 0.60).max(280.0);
                         let right_width = (available - gap - left_width).max(220.0);
+                        let row_item_spacing = ui.spacing().item_spacing;
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.allocate_ui_with_layout(
                                 egui::vec2(left_width, 0.0),
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing = row_item_spacing;
                                     ui.set_min_width(left_width);
                                     ui.set_max_width(left_width);
                                     overview_card(ui, p, |ui| {
@@ -8246,6 +8248,7 @@ impl FerriteApp {
                                 egui::vec2(right_width, 0.0),
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing = row_item_spacing;
                                     ui.set_min_width(right_width);
                                     ui.set_max_width(right_width);
                                     overview_card(ui, p, |ui| {
