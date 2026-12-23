@@ -1,12 +1,18 @@
 //! Network interface optimizer helpers for the Network page.
 //!
 //! Lists TCP/IP interfaces, toggles low-latency TCP registry values, resets
-//! TCP autotuning, and flushes the DNS cache. Registry changes need
-//! administrator rights and are always driven by an explicit user action.
+//! TCP autotuning, flushes the DNS cache, and resets Winsock. Registry changes,
+//! autotuning resets, and Winsock resets need administrator rights and are
+//! always driven by an explicit user action. Streaming helpers run on a
+//! background thread and report output as it arrives.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use winreg::enums::*;
 use winreg::RegKey;
@@ -14,6 +20,7 @@ use winreg::RegKey;
 use crate::winutil;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 const TCPIP_INTERFACES: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
 const NETWORK_CARDS: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
@@ -215,6 +222,209 @@ pub fn flush_dns() -> Result<String, String> {
         .map(|_| "The DNS resolver cache was flushed.".to_string())
 }
 
+fn spawn_line_reader<R>(
+    reader: R,
+    is_stderr: bool,
+    tx: mpsc::Sender<(bool, String)>,
+) -> thread::JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while matches!(buffer.last(), Some(&b'\n') | Some(&b'\r')) {
+                        buffer.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buffer).into_owned();
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if tx.send((is_stderr, line)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Keep the last few non-empty lines so error messages stay short but useful.
+fn output_tail(output: &str) -> String {
+    const MAX_LINES: usize = 8;
+    const MAX_CHARS: usize = 800;
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(MAX_LINES);
+    let mut tail = lines[start..].join("\n");
+    let chars: Vec<char> = tail.chars().collect();
+    if chars.len() > MAX_CHARS {
+        tail = chars[chars.len() - MAX_CHARS..].iter().collect();
+    }
+    tail
+}
+
+fn command_failure(label: &str, exit_code: i32, output: &str) -> String {
+    let tail = output_tail(output);
+    if tail.is_empty() {
+        format!("{label} failed (exit code {exit_code}).")
+    } else {
+        format!("{label} failed (exit code {exit_code}):\n{tail}")
+    }
+}
+
+fn run_streaming_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    on_output: &mut dyn FnMut(String),
+) -> Result<(i32, String), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("Could not start {program}: {error}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("Could not capture output from {program}."))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("Could not capture output from {program}."))?;
+    let (tx, rx) = mpsc::channel();
+    // Both reader threads own the only senders, so the channel disconnects
+    // once both pipes reach end of file.
+    let stdout_reader = spawn_line_reader(stdout, false, tx.clone());
+    let stderr_reader = spawn_line_reader(stderr, true, tx);
+
+    let deadline = Instant::now() + timeout;
+    let mut combined = String::new();
+    let mut readers_done = false;
+    while !readers_done {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            let tail = output_tail(&combined);
+            let mut message = format!(
+                "{program} timed out after {} seconds.",
+                timeout.as_secs()
+            );
+            if !tail.is_empty() {
+                message.push_str("\nLast output:\n");
+                message.push_str(&tail);
+            }
+            return Err(message);
+        }
+        let wait = remaining.min(Duration::from_millis(50));
+        match rx.recv_timeout(wait) {
+            Ok((is_stderr, line)) => {
+                let display = if is_stderr {
+                    format!("[stderr] {line}")
+                } else {
+                    line
+                };
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&display);
+                on_output(display);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                readers_done = true;
+            }
+        }
+    }
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let tail = output_tail(&combined);
+                    let mut message = format!(
+                        "{program} timed out after {} seconds.",
+                        timeout.as_secs()
+                    );
+                    if !tail.is_empty() {
+                        message.push_str("\nLast output:\n");
+                        message.push_str(&tail);
+                    }
+                    return Err(message);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                return Err(format!("Could not read the exit status of {program}: {error}"));
+            }
+        }
+    };
+    Ok((status.code().unwrap_or(-1), combined))
+}
+
+/// Run a system tool while streaming each combined stdout/stderr line to
+/// `on_output` as it arrives. The caller runs this on a background thread.
+pub fn run_streaming(
+    program: &str,
+    args: &[&str],
+    on_output: &mut dyn FnMut(String),
+) -> Result<(i32, String), String> {
+    run_streaming_with_timeout(program, args, STREAM_TIMEOUT, on_output)
+}
+
+/// Flush the DNS resolver cache, streaming `ipconfig` output as it arrives.
+pub fn flush_dns_streaming(on_output: &mut dyn FnMut(String)) -> Result<String, String> {
+    let program = winutil::system32_dir().join("ipconfig.exe");
+    let (exit_code, output) = run_streaming(&program.to_string_lossy(), &["/flushdns"], on_output)?;
+    if exit_code == 0 {
+        Ok("The DNS resolver cache was flushed.".to_string())
+    } else {
+        Err(command_failure("ipconfig /flushdns", exit_code, &output))
+    }
+}
+
+/// Reset the Winsock catalog, streaming `netsh` output as it arrives. This
+/// needs Administrator rights; a restart may be needed afterwards.
+pub fn reset_winsock_streaming(on_output: &mut dyn FnMut(String)) -> Result<String, String> {
+    if !winutil::is_elevated() {
+        return Err(
+            "Administrator rights are required to reset Winsock. Run Ferrite as Administrator, then try again."
+                .to_string(),
+        );
+    }
+    let program = winutil::system32_dir().join("netsh.exe");
+    let (exit_code, output) = run_streaming(
+        &program.to_string_lossy(),
+        &["winsock", "reset"],
+        on_output,
+    )?;
+    if exit_code == 0 {
+        Ok("Winsock was reset. Restart your PC to finish applying the change.".to_string())
+    } else {
+        Err(command_failure("netsh winsock reset", exit_code, &output))
+    }
+}
+
 /// True when the current process can change machine-wide network settings.
 pub fn can_modify() -> bool {
     winutil::is_elevated()
@@ -236,5 +446,35 @@ mod tests {
         assert_eq!(found.0, "Ethernet");
         assert_eq!(found.1, "Demo Ethernet Adapter");
         assert!(adapter_for(&names, "{00000000-0000-0000-0000-000000000000}").is_none());
+    }
+
+    #[test]
+    fn command_failure_keeps_exit_code_and_tail() {
+        let lines: Vec<String> = (1..=12).map(|index| format!("line {index}")).collect();
+        let message = command_failure("demo tool", 5, &lines.join("\r\n"));
+        assert!(message.contains("demo tool failed (exit code 5)"));
+        assert!(message.contains("line 12"));
+        assert!(message.contains("line 5"));
+        assert!(!message.contains("line 4"));
+        assert_eq!(output_tail("  \n\n"), "");
+        assert_eq!(command_failure("demo", 1, ""), "demo failed (exit code 1).");
+    }
+
+    #[test]
+    fn streaming_forwards_lines_and_keeps_exit_code() {
+        let script = "echo first & echo second 1>&2 & exit /b 7";
+        let mut streamed = Vec::new();
+        let result = run_streaming_with_timeout(
+            "cmd.exe",
+            &["/C", script],
+            Duration::from_secs(15),
+            &mut |line| streamed.push(line),
+        );
+        let (code, output) = result.expect("cmd.exe should stream its output");
+        assert_eq!(code, 7);
+        assert!(output.contains("first"));
+        assert!(output.contains("[stderr] second"));
+        assert_eq!(streamed, output.lines().map(str::to_string).collect::<Vec<_>>());
+        assert!(streamed.iter().all(|line| !line.ends_with('\r')));
     }
 }

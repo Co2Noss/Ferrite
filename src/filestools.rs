@@ -1071,30 +1071,118 @@ fn treemap_sources<'a>(node: &'a UsageNode) -> Vec<TreemapSource<'a>> {
             item_count: unmatched,
         });
     }
-    sources.sort_by(|a, b| b.size.cmp(&a.size));
+    sources.sort_by_key(|source| std::cmp::Reverse(source.size));
     if sources.len() > TREEMAP_MAX_ITEMS {
-        let kept = TREEMAP_MAX_ITEMS.saturating_sub(1);
-        let omitted = sources.split_off(kept);
-        let omitted_count = omitted.len() as u64;
-        let mut omitted_size = 0u64;
-        let mut omitted_deleted = false;
-        for source in &omitted {
-            omitted_size = omitted_size.saturating_add(source.size);
-            omitted_deleted |= source.deleted || source.deleted_inside;
-        }
-        sources.push(TreemapSource {
-            kind: TreemapChunkKind::Other,
-            folder: node,
-            file_index: None,
-            size: omitted_size,
-            removed: false,
-            deleted: omitted_deleted,
-            deleted_inside: omitted_deleted,
-            item_count: omitted_count,
-        });
-        sources.sort_by(|a, b| b.size.cmp(&a.size));
+        treemap_aggregate_tail(node, &mut sources, TREEMAP_MAX_ITEMS - 1);
     }
     sources
+}
+
+/// Build one `Other` source that sums the sizes and deletion flags of every
+/// omitted entry.
+fn treemap_aggregate_sources<'a>(
+    node: &'a UsageNode,
+    omitted: &[TreemapSource<'a>],
+) -> TreemapSource<'a> {
+    let mut omitted_size = 0u64;
+    let mut omitted_deleted = false;
+    for source in omitted {
+        omitted_size = omitted_size.saturating_add(source.size);
+        omitted_deleted |= source.deleted || source.deleted_inside || source.removed;
+    }
+    TreemapSource {
+        kind: TreemapChunkKind::Other,
+        folder: node,
+        file_index: None,
+        size: omitted_size,
+        removed: false,
+        deleted: omitted_deleted,
+        deleted_inside: omitted_deleted,
+        item_count: omitted.len() as u64,
+    }
+}
+
+/// Merge every source after the first `keep` into one `Other` source so a
+/// trimmed level still covers its whole rectangle and keeps honest totals.
+fn treemap_aggregate_tail<'a>(
+    node: &'a UsageNode,
+    sources: &mut Vec<TreemapSource<'a>>,
+    keep: usize,
+) {
+    if keep >= sources.len() {
+        return;
+    }
+    let omitted = sources.split_off(keep);
+    sources.push(treemap_aggregate_sources(node, &omitted));
+    sources.sort_by_key(|source| std::cmp::Reverse(source.size));
+}
+
+/// Fit one level into `slots` chunks. Folders are kept first and reserve child
+/// slots before direct files do, so a tight shared budget cannot flatten every
+/// folder into an `Other` block. All remaining entries merge into one `Other`
+/// source that costs one slot.
+fn treemap_fit_budget<'a>(
+    node: &'a UsageNode,
+    sources: &mut Vec<TreemapSource<'a>>,
+    slots: usize,
+) {
+    if sources.len() <= slots {
+        return;
+    }
+    if slots == 0 {
+        sources.clear();
+        return;
+    }
+    let own_slots = slots.saturating_sub(1);
+    let mut kept = Vec::with_capacity(slots);
+    let mut removed_folders = Vec::new();
+    let mut deferred = Vec::new();
+    let mut omitted = Vec::new();
+    let mut folders_taken = 0usize;
+    for source in sources.drain(..) {
+        if source.kind == TreemapChunkKind::Folder {
+            if source.removed {
+                removed_folders.push(source);
+            } else if folders_taken < own_slots {
+                folders_taken += 1;
+                kept.push(source);
+            } else {
+                omitted.push(source);
+            }
+        } else {
+            deferred.push(source);
+        }
+    }
+    let free = own_slots.saturating_sub(kept.len());
+    // Keep one child slot for every active folder that fit, up to the free
+    // space.
+    let child_reserve = folders_taken.min(free);
+    let mut remaining = free.saturating_sub(child_reserve);
+    // Removed folders have no children to split, but keep their red block
+    // ahead of plain files when room remains.
+    for source in removed_folders {
+        if remaining > 0 {
+            remaining -= 1;
+            kept.push(source);
+        } else {
+            omitted.push(source);
+        }
+    }
+    // `deferred` is still in descending size order, so the largest non-folder
+    // entries stay visible and the smallest join `Other`.
+    for source in deferred {
+        if remaining > 0 {
+            remaining -= 1;
+            kept.push(source);
+        } else {
+            omitted.push(source);
+        }
+    }
+    if !omitted.is_empty() {
+        kept.push(treemap_aggregate_sources(node, &omitted));
+    }
+    kept.sort_by_key(|source| std::cmp::Reverse(source.size));
+    *sources = kept;
 }
 
 /// Chunk-budget weight for one sibling. Folders that hold more files can use
@@ -1128,9 +1216,20 @@ fn layout_treemap_level<'a>(
     {
         return;
     }
-    let sources = treemap_sources(node);
+    let mut sources = treemap_sources(node);
     if sources.is_empty() {
         return;
+    }
+    let remaining_slots = limit.saturating_sub(out.len());
+    if remaining_slots == 0 {
+        return;
+    }
+    // If this level cannot give every source its own block, fold the rest
+    // into one `Other` block before layout. That keeps every source
+    // represented, keeps the sizes complete, and makes the layout tile the
+    // whole rectangle instead of leaving blank space at the chunk limit.
+    if sources.len() > remaining_slots {
+        treemap_fit_budget(node, &mut sources, remaining_slots);
     }
     let floor = (node.size / 200).max(1) as f64;
     let weights: Vec<f64> = sources
@@ -1194,31 +1293,28 @@ fn layout_treemap_level<'a>(
             let fair_total = ((before_slots as u64).saturating_mul(current_weight)
                 / remaining_weight_for_share)
                 .max(1) as usize;
-            // When direct files outnumber the remaining slots, keep one slot
-            // for each later folder before direct files so folder children are
-            // not flattened away. Otherwise keep one slot for every sibling.
+            // Fitting the level above guarantees every later sibling its own
+            // slot. Reserve one child slot for each later folder before giving
+            // extra chunks to the current sibling, so many equal folders all
+            // keep a nested child block instead of rounding down to flat blocks.
+            let slack = slots_after_own.saturating_sub(remaining_siblings);
             let remaining_folder_siblings = sources[index + 1..]
                 .iter()
                 .filter(|sibling| {
                     sibling.kind == TreemapChunkKind::Folder && !sibling.removed
                 })
                 .count();
-            let reserved = if slots_after_own >= remaining_siblings {
-                remaining_siblings
-            } else {
-                remaining_folder_siblings
-            };
-            // Keep one child slot for a folder while room remains, so many
-            // equal siblings cannot round every folder down to a flat block.
+            let reserved_child_slots = remaining_folder_siblings.min(slack);
+            let extra_room = slack.saturating_sub(reserved_child_slots);
             let minimum_extra = usize::from(
                 source.kind == TreemapChunkKind::Folder
                     && !source.removed
-                    && slots_after_own > reserved,
+                    && extra_room > 0,
             );
             fair_total
                 .saturating_sub(1)
                 .max(minimum_extra)
-                .min(slots_after_own.saturating_sub(reserved))
+                .min(extra_room)
         };
         let child_limit = after_own.saturating_add(fair_extra);
         let deletion_branch = source.kind == TreemapChunkKind::Folder
@@ -1375,7 +1471,7 @@ pub fn delete_files_in_roots(paths: &[PathBuf], roots: &[PathBuf]) -> DeleteOutc
 }
 
 /// True when `path` is a filesystem root such as `C:\`, `C:/`, `\\?\C:\`,
-/// or `/`. Folder deletion is disabled during whole-drive scans.
+/// or `/`. A scanned filesystem root cannot be deleted as a folder.
 pub fn is_filesystem_root(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
@@ -1388,18 +1484,22 @@ pub fn is_filesystem_root(path: &Path) -> bool {
     matches!(components.next(), Some(std::path::Component::RootDir)) && components.next().is_none()
 }
 
-/// True when `path` is a folder inside one of the scanned roots, is not a
-/// scanned root itself, does not contain another scanned root, and no scanned
-/// root is a whole drive. Whole-drive scans never allow folder deletion.
-pub fn folder_can_delete(path: &Path, roots: &[PathBuf]) -> bool {
-    if roots.iter().any(|root| is_filesystem_root(root)) {
-        return false;
-    }
+/// True when `path` is strictly inside one of the scanned roots and does not
+/// contain another scanned root. A scanned whole-drive root itself cannot be
+/// deleted, but folders inside that drive can be deleted after confirmation.
+fn folder_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
     let inside = roots
         .iter()
         .any(|root| path.starts_with(root) && path != root);
     let contains_root = roots.iter().any(|root| root.starts_with(path));
     inside && !contains_root
+}
+
+/// True when `path` is a folder inside one of the scanned roots, is not a
+/// scanned root itself, and does not contain another scanned root. Whole-drive
+/// subfolders are allowed; the drive root itself is refused.
+pub fn folder_can_delete(path: &Path, roots: &[PathBuf]) -> bool {
+    folder_within_roots(path, roots)
 }
 
 fn delete_folder_tree(dir: &Path, depth: usize, outcome: &mut DeleteOutcome) -> bool {
@@ -1469,8 +1569,8 @@ fn delete_folder_tree(dir: &Path, depth: usize, outcome: &mut DeleteOutcome) -> 
 }
 
 /// Permanently delete a folder and its files. The folder must be strictly
-/// inside `roots` and must not contain another scanned root. Folder deletion
-/// is refused when any root is a whole drive. Links are never followed or
+/// inside `roots` and must not contain another scanned root, so a scanned
+/// whole-drive root itself cannot be deleted. Links are never followed or
 /// deleted, and locked or inaccessible items are skipped.
 pub fn delete_folder_in_roots(path: &Path, roots: &[PathBuf]) -> DeleteOutcome {
     let canonical_roots: Vec<PathBuf> = roots
@@ -1478,19 +1578,6 @@ pub fn delete_folder_in_roots(path: &Path, roots: &[PathBuf]) -> DeleteOutcome {
         .filter_map(|root| fs::canonicalize(root).ok())
         .collect();
     let mut outcome = DeleteOutcome::default();
-    let whole_drive = roots.iter().any(|root| is_filesystem_root(root))
-        || canonical_roots.iter().any(|root| is_filesystem_root(root));
-    if whole_drive {
-        outcome.skipped = outcome.skipped.saturating_add(1);
-        push_error(
-            &mut outcome.errors,
-            format!(
-                "Refused to delete a folder during a whole-drive scan: {}",
-                path.display()
-            ),
-        );
-        return outcome;
-    }
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) => {
@@ -1518,18 +1605,12 @@ pub fn delete_folder_in_roots(path: &Path, roots: &[PathBuf]) -> DeleteOutcome {
             return outcome;
         }
     };
-    let inside = canonical_roots
-        .iter()
-        .any(|root| canonical.starts_with(root) && canonical != *root);
-    let contains_root = canonical_roots
-        .iter()
-        .any(|root| root.starts_with(&canonical));
-    if !inside || contains_root {
+    if !folder_within_roots(&canonical, &canonical_roots) {
         outcome.skipped = outcome.skipped.saturating_add(1);
         push_error(
             &mut outcome.errors,
             format!(
-                "Refused to delete a folder outside the scan locations or inside a protected scan location: {}",
+                "Refused to delete a folder outside the scan locations or that contains a scan location: {}",
                 path.display()
             ),
         );
@@ -2474,6 +2555,235 @@ mod tests {
     }
 
     #[test]
+    fn treemap_chunks_cover_trimmed_levels_with_other_blocks() {
+        let files_per_folder = 4000usize;
+        let folder = |name: &str| {
+            let files: Vec<UsageFile> = (0..files_per_folder)
+                .map(|index| usage_file(&format!("f{index:04}.bin"), 2 * files_per_folder as u64 - index as u64, false))
+                .collect();
+            let size: u64 = files.iter().map(|file| file.size).sum();
+            usage_node(
+                PathBuf::from("root").join(name),
+                name,
+                size,
+                files_per_folder as u64,
+                Vec::new(),
+                files,
+            )
+        };
+        let movies = folder("movies");
+        let shows = folder("shows");
+        let total_size = movies.size + shows.size;
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            total_size,
+            (files_per_folder * 2) as u64,
+            vec![movies, shows],
+            Vec::new(),
+        );
+        let chunks = usage_treemap_chunks(&root, 0.0, 0.0, 1200.0, 600.0);
+        assert!(chunks.len() <= TREEMAP_MAX_CHUNKS);
+        assert_eq!(chunks.len(), TREEMAP_MAX_CHUNKS);
+        let top_size: u64 = chunks
+            .iter()
+            .filter(|chunk| chunk.depth == 0)
+            .map(|chunk| chunk.size)
+            .sum();
+        assert_eq!(top_size, root.size);
+        let others: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| chunk.kind == TreemapChunkKind::Other)
+            .collect();
+        assert_eq!(others.len(), 2);
+        for folder in chunks.iter().filter(|chunk| chunk.depth == 0) {
+            assert_eq!(folder.kind, TreemapChunkKind::Folder);
+            assert!(folder.has_children);
+            let children: Vec<_> = chunks
+                .iter()
+                .filter(|chunk| {
+                    chunk.depth == 1
+                        && chunk
+                            .parent
+                            .is_some_and(|parent| parent.path == folder.folder.path)
+                })
+                .collect();
+            let child_size: u64 = children.iter().map(|chunk| chunk.size).sum();
+            assert_eq!(child_size, folder.size);
+            assert!(children
+                .iter()
+                .any(|chunk| chunk.kind == TreemapChunkKind::Other));
+            let child_bounds = treemap_child_bounds(folder.header_height, folder.rect);
+            let child_area: f32 = children
+                .iter()
+                .map(|chunk| chunk.rect.w.max(0.0) * chunk.rect.h.max(0.0))
+                .sum();
+            let bounds_area = child_bounds.w.max(0.0) * child_bounds.h.max(0.0);
+            assert!(
+                (child_area - bounds_area).abs() <= bounds_area * 0.001,
+                "trimmed level left a gap: children {child_area}, bounds {bounds_area}"
+            );
+        }
+    }
+
+    #[test]
+    fn treemap_one_remaining_slot_aggregates_all_siblings() {
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            1000,
+            2,
+            Vec::new(),
+            vec![usage_file("large.bin", 600, false), usage_file("small.bin", 400, false)],
+        );
+        let mut chunks = Vec::new();
+        layout_treemap_level(
+            &root,
+            0,
+            None,
+            TreemapRect {
+                x: 10.0,
+                y: 20.0,
+                w: 300.0,
+                h: 150.0,
+            },
+            1,
+            &mut chunks,
+        );
+        assert_eq!(chunks.len(), 1);
+        let other = &chunks[0];
+        assert_eq!(other.kind, TreemapChunkKind::Other);
+        assert_eq!(other.size, 1000);
+        assert_eq!(other.item_count, 2);
+        assert_eq!(other.folder.path, root.path);
+        assert_eq!(other.rect, TreemapRect { x: 10.0, y: 20.0, w: 300.0, h: 150.0 });
+
+        let single = usage_node(
+            PathBuf::from("single"),
+            "single",
+            500,
+            1,
+            Vec::new(),
+            vec![usage_file("only.bin", 500, false)],
+        );
+        let mut one = Vec::new();
+        layout_treemap_level(
+            &single,
+            0,
+            None,
+            TreemapRect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
+            1,
+            &mut one,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].kind, TreemapChunkKind::File);
+        assert_eq!(one[0].size, 500);
+    }
+
+    #[test]
+    fn treemap_budget_keeps_removed_folders_ahead_of_files() {
+        let active = usage_node(
+            PathBuf::from("root").join("keep"),
+            "keep",
+            100,
+            1,
+            Vec::new(),
+            vec![usage_file("still.bin", 100, false)],
+        );
+        let mut removed = usage_node(
+            PathBuf::from("root").join("gone"),
+            "gone",
+            400,
+            1,
+            Vec::new(),
+            vec![usage_file("old.bin", 400, false)],
+        );
+        removed.removed = true;
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            2900,
+            5,
+            vec![active, removed],
+            vec![
+                usage_file("a.bin", 900, false),
+                usage_file("b.bin", 800, false),
+                usage_file("c.bin", 700, false),
+            ],
+        );
+        let mut chunks = Vec::new();
+        layout_treemap_level(
+            &root,
+            0,
+            None,
+            TreemapRect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 },
+            4,
+            &mut chunks,
+        );
+        let top: Vec<_> = chunks.iter().filter(|chunk| chunk.depth == 0).collect();
+        assert_eq!(top.len(), 3);
+        assert!(top
+            .iter()
+            .any(|chunk| chunk.kind == TreemapChunkKind::Folder
+                && chunk.removed
+                && chunk.size == 400));
+        assert!(top
+            .iter()
+            .any(|chunk| chunk.kind == TreemapChunkKind::Folder
+                && !chunk.removed
+                && chunk.size == 100));
+        let other = top
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::Other)
+            .expect("trimmed other block");
+        assert_eq!(other.size, 2400);
+        assert_eq!(other.item_count, 3);
+        let top_size: u64 = top.iter().map(|chunk| chunk.size).sum();
+        assert_eq!(top_size, root.size);
+    }
+
+    #[test]
+    fn treemap_budget_trimmed_branch_marks_other_deleted() {
+        let root = usage_node(
+            PathBuf::from("root"),
+            "root",
+            1900,
+            3,
+            Vec::new(),
+            vec![
+                usage_file("large.bin", 1000, false),
+                usage_file("deleted.bin", 500, true),
+                usage_file("normal.bin", 400, false),
+            ],
+        );
+        let mut chunks = Vec::new();
+        layout_treemap_level(
+            &root,
+            0,
+            None,
+            TreemapRect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 },
+            2,
+            &mut chunks,
+        );
+        assert_eq!(chunks.len(), 2);
+        let file = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::File)
+            .expect("kept file");
+        assert_eq!(file.size, 1000);
+        assert!(!file.deleted);
+        let other = chunks
+            .iter()
+            .find(|chunk| chunk.kind == TreemapChunkKind::Other)
+            .expect("trimmed other block");
+        assert_eq!(other.size, 900);
+        assert_eq!(other.item_count, 2);
+        assert!(other.deleted);
+        assert!(other.deleted_inside);
+        assert!(!other.removed);
+    }
+
+    #[test]
     fn delete_refuses_paths_outside_scan_roots() {
         let inside = TempTree::new("inside");
         let outside = TempTree::new("outside");
@@ -2525,27 +2835,32 @@ mod tests {
         assert!(is_filesystem_root(Path::new("/")));
         assert!(!is_filesystem_root(&windows));
         assert!(!is_filesystem_root(Path::new("/tmp/scan")));
-        assert!(!folder_can_delete(&windows, std::slice::from_ref(&drive)));
-        assert!(!folder_can_delete(&windows, &[drive.clone(), documents.clone()]));
+        assert!(folder_can_delete(&windows, std::slice::from_ref(&drive)));
+        assert!(folder_can_delete(
+            &drive.join("Program Files"),
+            std::slice::from_ref(&drive)
+        ));
+        assert!(!folder_can_delete(&drive, std::slice::from_ref(&drive)));
+        assert!(!folder_can_delete(&windows, &[drive.clone(), windows.clone()]));
         assert!(!folder_can_delete(&documents, &[drive.clone(), documents.clone()]));
-        assert!(!folder_can_delete(
+        assert!(folder_can_delete(
             &documents.join("sub"),
             &[drive.clone(), documents.clone()]
         ));
-        assert!(!folder_can_delete(&drive.join("Program Files"), &[drive]));
+        assert!(folder_within_roots(&windows, std::slice::from_ref(&drive)));
+        assert!(!folder_within_roots(&drive, std::slice::from_ref(&drive)));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn delete_folder_refuses_whole_drive_scan() {
-        let tree = TempTree::new("whole-drive-folder");
-        let target = tree.root.join("target");
-        let file = tree.write("target/keep.bin", b"keep");
-        let outcome = delete_folder_in_roots(&target, &[PathBuf::from(r"C:\"), tree.root.clone()]);
+    fn delete_folder_refuses_whole_drive_root() {
+        let outcome = delete_folder_in_roots(Path::new(r"C:\"), &[PathBuf::from(r"C:\")]);
         assert_eq!(outcome.deleted, 0);
-        assert_eq!(outcome.skipped, 1);
-        assert!(target.exists());
-        assert!(file.exists());
-        assert!(outcome.errors.iter().any(|error| error.contains("whole-drive")));
+        assert!(outcome.skipped >= 1);
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("Refused to delete")));
     }
 
     #[test]

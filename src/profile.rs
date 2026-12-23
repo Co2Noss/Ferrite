@@ -23,12 +23,13 @@ pub const MIN_BOOSTER_INTERVAL_SECS: u64 = 15;
 pub const MAX_BOOSTER_INTERVAL_SECS: u64 = 600;
 
 /// Page ids that can be saved as the last open page.
-pub const PAGE_IDS: [&str; 14] = [
+pub const PAGE_IDS: [&str; 17] = [
     "overview",
     "diagnostics",
     "bsod",
     "restore",
     "eventlog",
+    "hardware-checks",
     "cleaner",
     "disks",
     "files",
@@ -38,6 +39,8 @@ pub const PAGE_IDS: [&str; 14] = [
     "startup",
     "ram",
     "network",
+    "tweaks",
+    "updates",
 ];
 
 /// Theme choice saved in the profile.

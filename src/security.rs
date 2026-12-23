@@ -1,12 +1,21 @@
-//! Read-only checks of selected Windows security settings.
+//! Read-only checks of selected Windows security settings, plus explicit
+//! user-triggered Defender folder exclusion helpers.
 //!
 //! The page inspects Microsoft Defender, Windows Firewall, Remote Desktop,
 //! SMBv1, User Account Control, Secure Boot, Windows Update, and BitLocker.
-//! Every check only reads local state. It never changes a setting and never
-//! uses the network. The only action that changes system activity is the
-//! explicit **Run quick scan** button, which asks Microsoft Defender to scan
-//! when the user clicks it. Pure parsing and evaluation stay host-tested;
-//! registry reads and Windows management (WMI) queries are Windows-only.
+//! Every check only reads local state, never changes a setting, and never
+//! uses the network. The actions that change system activity are explicit
+//! buttons only: **Run quick scan**, which asks Microsoft Defender to scan,
+//! and the **Game Folder Defender Exclusion** helper, which adds or removes a
+//! folder the user picks after confirmation. Those exclusion helpers are a
+//! deliberate, narrow exception to the normal rule that this module does not
+//! start `powershell.exe`: the user asked for `Add-MpPreference` and
+//! `Remove-MpPreference` directly. They run Windows PowerShell without a
+//! console window on a helper thread, pass the selected path through an
+//! environment variable so it cannot inject commands, require Administrator
+//! rights, and never add wildcard or whole-drive exclusions. Pure parsing,
+//! validation, and evaluation stay host-tested; registry reads and Windows
+//! management (WMI) queries are Windows-only.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefenderStatus {
@@ -1400,6 +1409,452 @@ pub fn scan() -> Vec<SecurityCheck> {
     evaluate(&snapshot)
 }
 
+// --- Game Folder Defender Exclusion helpers ---
+//
+// The read-only checks above never start PowerShell. The exclusion helpers
+// below are the explicit user-triggered exception described in the module
+// documentation. They only add or remove a single folder path chosen by the
+// user and never touch Defender's protection toggles.
+
+fn trim_exclusion_input(input: &str) -> &str {
+    let mut text = input.trim();
+    loop {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2
+            && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+                || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+        {
+            text = text[1..text.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    text
+}
+
+fn has_windows_absolute_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive_absolute || text.starts_with("\\\\") || text.starts_with("//")
+}
+
+fn path_is_root(path: &std::path::Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(|character| character == '\\' || character == '/');
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validate and normalize a user-selected folder for adding a Microsoft
+/// Defender exclusion. Surrounding whitespace and matching quotes are removed.
+/// Empty input, control characters, quotes, wildcards, relative paths,
+/// missing paths, files, and drive/filesystem roots are rejected so the helper
+/// cannot exclude a whole drive or an unintended pattern.
+pub fn validate_exclusion_folder(input: &str) -> Result<String, String> {
+    let text = trim_exclusion_input(input);
+    if text.is_empty() {
+        return Err("Choose a game folder to exclude.".to_string());
+    }
+    if text.chars().count() > 32_000 {
+        return Err("The folder path is too long.".to_string());
+    }
+    if text.chars().any(char::is_control) {
+        return Err("The folder path contains control characters.".to_string());
+    }
+    if text.contains('"') {
+        return Err("The folder path contains a double quote.".to_string());
+    }
+    if text
+        .chars()
+        .any(|character| matches!(character, '*' | '?' | '<' | '>' | '|'))
+    {
+        return Err(
+            "Choose one exact folder path. Wildcards and pattern characters are not allowed."
+                .to_string(),
+        );
+    }
+    let path = std::path::Path::new(text);
+    if !path.is_absolute() && !has_windows_absolute_prefix(text) {
+        return Err("Choose a full folder path, such as C:\\Games\\My Game.".to_string());
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir))
+    {
+        return Err("The folder path cannot contain relative path segments.".to_string());
+    }
+    let trimmed = text.trim_end_matches(|character| character == '\\' || character == '/');
+    if path_is_root(path) || path_is_root(std::path::Path::new(trimmed)) {
+        return Err("Choose a game folder, not a whole drive or filesystem root.".to_string());
+    }
+    if !path.is_dir() {
+        return Err(format!("That folder does not exist or cannot be read: {text}"));
+    }
+    let normalized = trimmed;
+    if normalized.is_empty() {
+        return Err("Choose a game folder, not a whole drive or filesystem root.".to_string());
+    }
+    Ok(normalized.to_string())
+}
+
+/// Validate an exclusion argument for removal. The folder may already be gone,
+/// so the path does not need to exist; empty input, control characters, and
+/// double quotes are still rejected.
+pub fn validate_exclusion_argument(input: &str) -> Result<String, String> {
+    let text = trim_exclusion_input(input);
+    if text.is_empty() {
+        return Err("The exclusion path is empty.".to_string());
+    }
+    if text.chars().count() > 32_000 {
+        return Err("The exclusion path is too long.".to_string());
+    }
+    if text.chars().any(char::is_control) {
+        return Err("The exclusion path contains control characters.".to_string());
+    }
+    if text.contains('"') {
+        return Err("The exclusion path contains a double quote.".to_string());
+    }
+    Ok(text.to_string())
+}
+
+/// Format a value as a PowerShell single-quoted literal, doubling any single
+/// quotes inside it. The Defender helpers pass paths through an environment
+/// variable instead, but this helper keeps quoting behavior tested and clear.
+pub fn powershell_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Parse the JSON printed by `(Get-MpPreference).ExclusionPath | ConvertTo-Json
+/// -Compress`. Accepts nothing/`null`, one JSON string, or an array of strings;
+/// trims entries, drops blanks, and removes duplicates while keeping order.
+pub fn parse_exclusion_list(json: &str) -> Vec<String> {
+    let text = json.trim().trim_start_matches('\u{feff}');
+    if text.is_empty() || text.eq_ignore_ascii_case("null") {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = Vec::new();
+    let mut push = |item: &str| {
+        let cleaned = item.trim();
+        if !cleaned.is_empty() && !paths.iter().any(|existing| existing == cleaned) {
+            paths.push(cleaned.to_string());
+        }
+    };
+    match value {
+        serde_json::Value::String(item) => push(&item),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let serde_json::Value::String(item) = item {
+                    push(&item);
+                }
+            }
+        }
+        _ => {}
+    }
+    paths
+}
+
+#[cfg(windows)]
+const EXCLUSION_PATH_ENV: &str = "FERRITE_EXCLUSION_PATH";
+#[cfg(windows)]
+const PICKER_INITIAL_ENV: &str = "FERRITE_PICKER_INITIAL";
+#[cfg(windows)]
+const DEFENDER_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+#[cfg(windows)]
+const FOLDER_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+const LIST_EXCLUSIONS_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $items = @((Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }); if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -Compress }";
+#[cfg(windows)]
+const ADD_EXCLUSION_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; Add-MpPreference -ExclusionPath $env:FERRITE_EXCLUSION_PATH -ErrorAction Stop";
+#[cfg(windows)]
+const REMOVE_EXCLUSION_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; Remove-MpPreference -ExclusionPath $env:FERRITE_EXCLUSION_PATH -ErrorAction Stop";
+#[cfg(windows)]
+const PICK_FOLDER_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.Description = 'Select a game folder to exclude from Microsoft Defender scanning'; $dialog.ShowNewFolderButton = $false; if ($env:FERRITE_PICKER_INITIAL) { if (Test-Path -LiteralPath $env:FERRITE_PICKER_INITIAL -PathType Container) { $dialog.SelectedPath = $env:FERRITE_PICKER_INITIAL } }; $result = $dialog.ShowDialog(); if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }";
+
+#[cfg(windows)]
+struct PowerShellOutput {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+#[cfg(windows)]
+fn powershell_program() -> std::path::PathBuf {
+    let candidate = crate::winutil::system32_dir()
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        std::path::PathBuf::from("powershell.exe")
+    }
+}
+
+#[cfg(windows)]
+fn decode_powershell(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string()
+}
+
+/// Run Windows PowerShell with no profile and no console window, streaming
+/// output through reader threads so pipes cannot deadlock. The optional
+/// environment value keeps user-selected paths out of the script text.
+#[cfg(windows)]
+fn run_powershell(
+    script: &str,
+    sta: bool,
+    env: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+) -> Result<PowerShellOutput, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut command = Command::new(powershell_program());
+    command.arg("-NoProfile").arg("-NonInteractive");
+    if sta {
+        command.arg("-STA");
+    }
+    command
+        .arg("-Command")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .env_remove(EXCLUSION_PATH_ENV)
+        .env_remove(PICKER_INITIAL_ENV);
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start Windows PowerShell: {error}"))?;
+    let stdout_reader = child.stdout.take().map(read_pipe);
+    let stderr_reader = child.stderr.take().map(read_pipe);
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(finished)) => {
+                status = Some(finished);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let stdout = stdout_reader
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    Ok(PowerShellOutput {
+        code: status.and_then(|status| status.code()),
+        stdout: decode_powershell(&stdout),
+        stderr: decode_powershell(&stderr),
+        timed_out,
+    })
+}
+
+#[cfg(windows)]
+fn require_defender_admin() -> Result<(), String> {
+    if crate::winutil::is_elevated() {
+        Ok(())
+    } else {
+        Err(
+            "Administrator rights are required to manage Microsoft Defender exclusions. Run Ferrite as administrator, then try again."
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn powershell_failure_detail(output: &PowerShellOutput) -> String {
+    let raw = if !output.stderr.trim().is_empty() {
+        output.stderr.trim()
+    } else {
+        output.stdout.trim()
+    };
+    let cleaned = crate::util::clean_inline(raw);
+    crate::util::truncate_chars(&cleaned, 300)
+}
+
+/// Read the current Microsoft Defender exclusion paths. Requires Administrator
+/// rights. Runs on a callable background thread; the UI must call it from a
+/// worker thread so the window never waits on PowerShell.
+#[cfg(windows)]
+pub fn list_defender_exclusions() -> Result<Vec<String>, String> {
+    require_defender_admin()?;
+    let output = run_powershell(LIST_EXCLUSIONS_SCRIPT, false, None, DEFENDER_QUERY_TIMEOUT)?;
+    if output.timed_out {
+        return Err("Microsoft Defender did not respond in time while reading exclusions.".to_string());
+    }
+    if output.code != Some(0) {
+        let detail = powershell_failure_detail(&output);
+        return Err(if detail.is_empty() {
+            format!(
+                "Could not read Microsoft Defender exclusions (PowerShell exit code {}).",
+                output.code.map_or("unknown".to_string(), |code| code.to_string())
+            )
+        } else {
+            format!("Could not read Microsoft Defender exclusions: {detail}")
+        });
+    }
+    let raw = output.stdout.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        return Ok(Vec::new());
+    }
+    if serde_json::from_str::<serde_json::Value>(raw).is_err() {
+        let detail = crate::util::truncate_chars(&crate::util::clean_inline(raw), 200);
+        return Err(format!(
+            "Windows returned an unexpected Defender exclusion list: {detail}"
+        ));
+    }
+    Ok(parse_exclusion_list(raw))
+}
+
+/// Add one user-selected folder to Microsoft Defender's exclusion list. The
+/// caller must confirm the exact folder with the user first. Requires
+/// Administrator rights and runs PowerShell on the calling background thread.
+#[cfg(windows)]
+pub fn add_defender_exclusion(path: &str) -> Result<String, String> {
+    require_defender_admin()?;
+    let folder = validate_exclusion_folder(path)?;
+    let output = run_powershell(
+        ADD_EXCLUSION_SCRIPT,
+        false,
+        Some((EXCLUSION_PATH_ENV, &folder)),
+        DEFENDER_QUERY_TIMEOUT,
+    )?;
+    if output.timed_out {
+        return Err("Microsoft Defender did not respond in time while adding the exclusion.".to_string());
+    }
+    if output.code != Some(0) {
+        let detail = powershell_failure_detail(&output);
+        return Err(if detail.is_empty() {
+            format!(
+                "Microsoft Defender could not add the exclusion (PowerShell exit code {}).",
+                output.code.map_or("unknown".to_string(), |code| code.to_string())
+            )
+        } else {
+            format!("Microsoft Defender could not add the exclusion: {detail}")
+        });
+    }
+    Ok(format!(
+        "Added a Microsoft Defender exclusion for this user-selected folder: {folder}"
+    ))
+}
+
+/// Remove one exclusion path from Microsoft Defender. The folder no longer
+/// needs to exist. Requires Administrator rights and runs PowerShell on the
+/// calling background thread.
+#[cfg(windows)]
+pub fn remove_defender_exclusion(path: &str) -> Result<String, String> {
+    require_defender_admin()?;
+    let target = validate_exclusion_argument(path)?;
+    let output = run_powershell(
+        REMOVE_EXCLUSION_SCRIPT,
+        false,
+        Some((EXCLUSION_PATH_ENV, &target)),
+        DEFENDER_QUERY_TIMEOUT,
+    )?;
+    if output.timed_out {
+        return Err("Microsoft Defender did not respond in time while removing the exclusion.".to_string());
+    }
+    if output.code != Some(0) {
+        let detail = powershell_failure_detail(&output);
+        return Err(if detail.is_empty() {
+            format!(
+                "Microsoft Defender could not remove the exclusion (PowerShell exit code {}).",
+                output.code.map_or("unknown".to_string(), |code| code.to_string())
+            )
+        } else {
+            format!("Microsoft Defender could not remove the exclusion: {detail}")
+        });
+    }
+    Ok(format!("Removed the Microsoft Defender exclusion: {target}"))
+}
+
+/// Open the native Windows folder picker through Windows PowerShell in STA
+/// mode. Runs hidden on the calling background thread and blocks until the
+/// user chooses a folder or cancels (bounded to 15 minutes). Returns
+/// `Ok(None)` on cancel. The initial folder travels through an environment
+/// variable, never the script text.
+#[cfg(windows)]
+pub fn pick_folder_dialog(initial: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
+    let initial = initial.map(str::trim).filter(|text| !text.is_empty());
+    let env = initial.map(|text| (PICKER_INITIAL_ENV, text));
+    let output = run_powershell(PICK_FOLDER_SCRIPT, true, env, FOLDER_PICKER_TIMEOUT)?;
+    if output.timed_out {
+        return Err("The folder picker closed after waiting too long.".to_string());
+    }
+    if output.code != Some(0) {
+        let detail = powershell_failure_detail(&output);
+        return Err(if detail.is_empty() {
+            "The Windows folder picker could not open.".to_string()
+        } else {
+            format!("The Windows folder picker could not open: {detail}")
+        });
+    }
+    let selected = output
+        .stdout
+        .trim_end_matches(|character| character == '\r' || character == '\n');
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(std::path::PathBuf::from(selected)))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn list_defender_exclusions() -> Result<Vec<String>, String> {
+    Err("Microsoft Defender exclusions are only available on Windows.".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn add_defender_exclusion(_path: &str) -> Result<String, String> {
+    Err("Microsoft Defender exclusions are only available on Windows.".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn remove_defender_exclusion(_path: &str) -> Result<String, String> {
+    Err("Microsoft Defender exclusions are only available on Windows.".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder_dialog(_initial: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
+    Err("The Windows folder picker is only available on Windows.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,5 +2352,151 @@ mod tests {
         }
         assert!(report.contains("Read-only checks"));
         assert!(report.contains("not a full security audit"));
+    }
+
+    #[test]
+    fn exclusion_arguments_trim_quotes_and_reject_unsafe_text() {
+        assert_eq!(
+            validate_exclusion_argument("  \"C:\\Games\\My Game\"  ").expect("quoted path"),
+            "C:\\Games\\My Game"
+        );
+        assert_eq!(
+            validate_exclusion_argument("  C:\\Games\\Gone  ").expect("missing folder"),
+            "C:\\Games\\Gone"
+        );
+        assert!(validate_exclusion_argument("").is_err());
+        assert!(validate_exclusion_argument("   ").is_err());
+        assert!(validate_exclusion_argument("\"\"").is_err());
+        assert!(validate_exclusion_argument("C:\\Games\nEvil").is_err());
+        assert!(validate_exclusion_argument("C:\\Games\r\nEvil").is_err());
+        assert!(validate_exclusion_argument("C:\\Games\0Evil").is_err());
+        assert!(validate_exclusion_argument("C:\\Games\"Evil").is_err());
+        assert!(validate_exclusion_argument(&"a".repeat(32_001)).is_err());
+    }
+
+    #[test]
+    fn powershell_single_quoting_doubles_apostrophes() {
+        assert_eq!(powershell_single_quoted("C:\\Games"), "'C:\\Games'");
+        assert_eq!(
+            powershell_single_quoted("C:\\Bob's Games"),
+            "'C:\\Bob''s Games'"
+        );
+        assert_eq!(powershell_single_quoted(""), "''");
+    }
+
+    #[test]
+    fn exclusion_list_parser_handles_null_string_array_and_noise() {
+        assert!(parse_exclusion_list("").is_empty());
+        assert!(parse_exclusion_list("  null  ").is_empty());
+        assert!(parse_exclusion_list("null").is_empty());
+        let single = parse_exclusion_list(r#""C:\\Games\\One""#);
+        assert_eq!(single, vec!["C:\\Games\\One".to_string()]);
+        let many = parse_exclusion_list(
+            r#"[" C:\\Games\\One ", "", "C:\\Games\\Two", "C:\\Games\\One", "   "]"#,
+        );
+        assert_eq!(
+            many,
+            vec!["C:\\Games\\One".to_string(), "C:\\Games\\Two".to_string()]
+        );
+        let multi = parse_exclusion_list(r#"["C:\\Games\\One"]"#);
+        assert_eq!(multi, vec!["C:\\Games\\One".to_string()]);
+        let bom = parse_exclusion_list("\u{feff}[\"C:\\\\Games\\\\One\"]");
+        assert_eq!(bom, vec!["C:\\Games\\One".to_string()]);
+        assert!(parse_exclusion_list("not json").is_empty());
+        assert!(parse_exclusion_list("[1, 2, null]").is_empty());
+        assert!(parse_exclusion_list(r#"{"path": "C:\\Games"}"#).is_empty());
+    }
+
+    #[test]
+    fn exclusion_folder_requires_existing_non_root_directory() {
+        let unique = format!(
+            "ferrite-security-test-exclusion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let folder = root.join("My Game");
+        let file = root.join("not-a-folder.txt");
+        let missing = root.join("Missing Folder");
+        std::fs::create_dir_all(&folder).expect("create test folder");
+        std::fs::write(&file, b"x").expect("write test file");
+        let folder_text = folder.to_string_lossy().into_owned();
+        let file_text = file.to_string_lossy().into_owned();
+        let missing_text = missing.to_string_lossy().into_owned();
+
+        let quoted = format!("  \"{folder_text}\"  ");
+        assert_eq!(
+            validate_exclusion_folder(&quoted).expect("quoted folder"),
+            folder_text
+        );
+        let root_text = root.to_string_lossy().into_owned();
+        let expected_root = root_text
+            .trim_end_matches(|character| character == '\\' || character == '/')
+            .to_string();
+        assert_eq!(
+            validate_exclusion_folder(&root_text).expect("folder"),
+            expected_root
+        );
+        let single_quoted = format!("'{folder_text}'");
+        assert_eq!(
+            validate_exclusion_folder(&single_quoted).expect("single quoted"),
+            folder_text
+        );
+        assert!(validate_exclusion_folder("").is_err());
+        assert!(validate_exclusion_folder("relative\\folder").is_err());
+        assert!(validate_exclusion_folder(&missing_text).is_err());
+        assert!(validate_exclusion_folder(&file_text).is_err());
+        let with_newline = format!("\"{folder_text}\"\nEvil");
+        assert!(validate_exclusion_folder(&with_newline).is_err());
+        let with_quote = format!("{folder_text}\\\"Evil\"");
+        assert!(validate_exclusion_folder(&with_quote).is_err());
+        let with_parent = format!("{folder_text}\\..\\Other");
+        assert!(validate_exclusion_folder(&with_parent).is_err());
+        let with_wildcard = format!("{folder_text}\\*.log");
+        assert!(validate_exclusion_folder(&with_wildcard).is_err());
+        let with_relative_component = format!("{folder_text}\\sub/../up");
+        assert!(validate_exclusion_folder(&with_relative_component).is_err());
+
+        let filesystem_root = std::path::Path::new(&folder_text)
+            .ancestors()
+            .last()
+            .expect("filesystem root")
+            .to_string_lossy()
+            .into_owned();
+        let root_error = validate_exclusion_folder(&filesystem_root).expect_err("root refused");
+        assert!(root_error.contains("whole drive") || root_error.contains("filesystem root"));
+        #[cfg(windows)]
+        {
+            let drive = filesystem_root.chars().next().unwrap_or('C');
+            let backslash_root = format!("{drive}:\\");
+            let slash_root = format!("{drive}:/");
+            for text in [backslash_root, slash_root] {
+                let error = validate_exclusion_folder(&text).expect_err("drive root refused");
+                assert!(error.contains("whole drive") || error.contains("filesystem root"));
+            }
+        }
+
+        std::fs::remove_file(&file).expect("remove test file");
+        std::fs::remove_dir_all(&root).expect("remove test root");
+    }
+
+    #[test]
+    fn exclusion_scripts_use_safe_env_path_and_expected_cmdlets() {
+        #[cfg(windows)]
+        {
+            assert!(LIST_EXCLUSIONS_SCRIPT.contains("Get-MpPreference"));
+            assert!(ADD_EXCLUSION_SCRIPT.contains(
+                r"Add-MpPreference -ExclusionPath $env:FERRITE_EXCLUSION_PATH"
+            ));
+            assert!(REMOVE_EXCLUSION_SCRIPT.contains(
+                r"Remove-MpPreference -ExclusionPath $env:FERRITE_EXCLUSION_PATH"
+            ));
+            assert!(!ADD_EXCLUSION_SCRIPT.contains("C:"));
+            assert!(PICK_FOLDER_SCRIPT.contains("FolderBrowserDialog"));
+            assert!(PICK_FOLDER_SCRIPT.contains(r"$env:FERRITE_PICKER_INITIAL"));
+        }
     }
 }

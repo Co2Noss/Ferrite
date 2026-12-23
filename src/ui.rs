@@ -1,6 +1,6 @@
 //! Native Windows 11 user interface for Ferrite, built with eframe/egui.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -22,8 +22,11 @@ use crate::disk;
 use crate::eventlog;
 use crate::appcache::{self, AppCache};
 use crate::filestools;
+use crate::folder_nav;
+use crate::hardware_checks::{self, HardwareBadge, HardwareCheck};
 use crate::netusage;
 use crate::nic;
+use crate::overview;
 use crate::privacy::{self, PrivacyApp, PrivacyCategory};
 use crate::processes::{self, HashEvent, HashState, ProcessInfo, ResourceUsage};
 use crate::profile;
@@ -34,7 +37,10 @@ use crate::secrets;
 use crate::security;
 use crate::speedtest;
 use crate::startup::{self, StartupEntry};
+use crate::treemap_cache::{CachedTreemapChunk, TreemapCache};
+use crate::tweaks::{self, TweakGroup};
 use crate::uninstaller::{self, InstalledApp};
+use crate::updates::{self, GpuDriverInfo, UpgradeEntry};
 use crate::util::{
     display_timestamp_for_secs, file_timestamp_now, format_bytes, format_duration_short,
     format_elapsed, now_unix_secs, short_timestamp, truncate_chars,
@@ -70,6 +76,7 @@ const IC_EVENTLOG: &str = "\u{E9D9}";
 const IC_COLLAPSE: &str = "\u{E76B}";
 const IC_EXPAND: &str = "\u{E76C}";
 const IC_SETTINGS: &str = "\u{E713}";
+const IC_UPDATES: &str = "\u{E896}";
 
 // Project logo mark embedded as raw RGBA so the binary needs no image decoder.
 const LOGO_SIZE: usize = 128;
@@ -129,6 +136,7 @@ struct Palette {
     warning_bg: Color32,
     info: Color32,
     info_bg: Color32,
+    dark: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +292,7 @@ impl Palette {
                 warning_bg: rgb(0x3A3118),
                 info: rgb(0x3BB2B8),
                 info_bg: rgb(0x163236),
+                dark: true,
             }
         } else {
             Self {
@@ -317,6 +326,7 @@ impl Palette {
                 warning_bg: rgb(0xFFF4CE),
                 info: rgb(0x176C98),
                 info_bg: rgb(0xE5F1F9),
+                dark: false,
             }
         }
     }
@@ -1416,6 +1426,7 @@ enum Section {
     Bsod,
     Restore,
     EventLog,
+    HardwareChecks,
     Disks,
     Cleaner,
     Files,
@@ -1424,6 +1435,8 @@ enum Section {
     Startup,
     Ram,
     Network,
+    Tweaks,
+    Updates,
 }
 
 impl Section {
@@ -1435,6 +1448,7 @@ impl Section {
             Section::Bsod => "BSOD analyzer",
             Section::Restore => "System Restore",
             Section::EventLog => "Event log & reliability",
+            Section::HardwareChecks => "Hardware checks",
             Section::Disks => "Disk tools",
             Section::Cleaner => "Cleanup",
             Section::Files => "Files, caches & privacy",
@@ -1443,17 +1457,20 @@ impl Section {
             Section::Startup => "Startup apps",
             Section::Ram => "RAM booster",
             Section::Network => "Network optimizer",
+            Section::Tweaks => "Tweaks & tuning",
+            Section::Updates => "Updates",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Section::Overview => "Fix Windows, clear junk, check what is running, and watch your drives without bouncing between a dozen tools.",
+            Section::Overview => "Live telemetry, repairs, and cleanup controls",
             Section::Diagnostics => "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic and watch the output as it comes in.",
-            Section::Security => "Check selected Windows security settings. Ferrite only reads them and never changes a thing.",
+            Section::Security => "Check selected Windows security settings and manage one user-selected Game Folder Defender exclusion.",
             Section::Bsod => "Look through Windows bug checks and crash dump files on this PC. Nothing gets uploaded.",
             Section::Restore => "See your restore points, create one before a change, or go back to an earlier point.",
             Section::EventLog => "Read recent Windows errors and warnings in plain English. See what happened, what matters, and what to try.",
+            Section::HardwareChecks => "Read-only checks for Resizable BAR, RAM speed, monitor refresh rate, and anti-cheat readiness.",
             Section::Disks => "Check drive health, temperature, and S.M.A.R.T. or NVMe data on this PC. Nothing gets uploaded.",
             Section::Cleaner => "Measure temp files and caches first. Then delete only what you picked.",
             Section::Files => "Map folder sizes on a drive, find duplicates, clear app caches, and clean browser and app data.",
@@ -1462,6 +1479,8 @@ impl Section {
             Section::Startup => "See what starts with Windows and switch entries on or off without deleting anything.",
             Section::Ram => "Trim cached RAM when you click, or let the booster do it when free memory runs low.",
             Section::Network => "Check adapters, run a speed test, and change TCP settings.",
+            Section::Tweaks => "Apply safe, reversible Windows tweaks. Ferrite backs up the original state first and logs every change.",
+            Section::Updates => "Update apps with winget and check GPU driver age from official vendor pages.",
         }
     }
 
@@ -1473,6 +1492,7 @@ impl Section {
             Section::Bsod => "BSOD analyzer",
             Section::Restore => "System Restore",
             Section::EventLog => "Event log",
+            Section::HardwareChecks => "Hardware checks",
             Section::Disks => "Disk tools",
             Section::Cleaner => "Cleaner",
             Section::Files => "Files",
@@ -1481,6 +1501,8 @@ impl Section {
             Section::Startup => "Startup",
             Section::Ram => "RAM booster",
             Section::Network => "Network",
+            Section::Tweaks => "Tweaks & tuning",
+            Section::Updates => "Updates",
         }
     }
 
@@ -1492,6 +1514,7 @@ impl Section {
             Section::Bsod => "bsod",
             Section::Restore => "restore",
             Section::EventLog => "eventlog",
+            Section::HardwareChecks => "hardware-checks",
             Section::Disks => "disks",
             Section::Cleaner => "cleaner",
             Section::Files => "files",
@@ -1500,6 +1523,8 @@ impl Section {
             Section::Startup => "startup",
             Section::Ram => "ram",
             Section::Network => "network",
+            Section::Tweaks => "tweaks",
+            Section::Updates => "updates",
         }
     }
 
@@ -1511,6 +1536,7 @@ impl Section {
             "bsod" => Some(Section::Bsod),
             "restore" => Some(Section::Restore),
             "eventlog" => Some(Section::EventLog),
+            "hardware-checks" => Some(Section::HardwareChecks),
             "disks" => Some(Section::Disks),
             "cleaner" => Some(Section::Cleaner),
             "files" => Some(Section::Files),
@@ -1519,6 +1545,8 @@ impl Section {
             "startup" => Some(Section::Startup),
             "ram" => Some(Section::Ram),
             "network" => Some(Section::Network),
+            "tweaks" => Some(Section::Tweaks),
+            "updates" => Some(Section::Updates),
             _ => None,
         }
     }
@@ -1531,6 +1559,7 @@ impl Section {
             Section::Bsod => IC_WARN,
             Section::Restore => IC_RESTORE,
             Section::EventLog => IC_EVENTLOG,
+            Section::HardwareChecks => IC_RAM,
             Section::Disks => IC_DISK,
             Section::Cleaner => IC_CLEANER,
             Section::Files => IC_FILES,
@@ -1539,6 +1568,8 @@ impl Section {
             Section::Startup => IC_STARTUP,
             Section::Ram => IC_RAM,
             Section::Network => IC_NETWORK,
+            Section::Tweaks => IC_SETTINGS,
+            Section::Updates => IC_UPDATES,
         }
     }
 }
@@ -1579,6 +1610,7 @@ impl SectionGroup {
                 Section::Bsod,
                 Section::Restore,
                 Section::EventLog,
+                Section::HardwareChecks,
             ],
             SectionGroup::DiskCleanup => &[
                 Section::Cleaner,
@@ -1587,10 +1619,125 @@ impl SectionGroup {
                 Section::Uninstaller,
             ],
             SectionGroup::SecurityMonitoring => &[Section::Security, Section::Processes],
-            SectionGroup::PerformanceNetwork => {
-                &[Section::Startup, Section::Ram, Section::Network]
-            }
+            SectionGroup::PerformanceNetwork => &[
+                Section::Startup,
+                Section::Ram,
+                Section::Network,
+                Section::Tweaks,
+                Section::Updates,
+            ],
         }
+    }
+}
+
+fn open_windows_target(target: &str) -> Result<(), String> {
+    winutil::open_path(Path::new(target))
+}
+
+fn open_display_settings_advanced() -> Result<(), String> {
+    match open_windows_target(hardware_checks::DISPLAY_SETTINGS_ADVANCED_URL) {
+        Ok(()) => Ok(()),
+        Err(_) => open_windows_target(hardware_checks::DISPLAY_SETTINGS_FALLBACK_URL)
+            .map_err(|error| format!("Could not open Windows display settings: {error}")),
+    }
+}
+
+fn hardware_badge_style(
+    badge: HardwareBadge,
+    p: &Palette,
+) -> (Color32, Color32, &'static str) {
+    match badge {
+        HardwareBadge::Optimal => (p.success, p.success_bg, IC_CHECK),
+        HardwareBadge::ActionRecommended => (p.warning, p.warning_bg, IC_WARN),
+        HardwareBadge::Info => (p.info, p.info_bg, IC_INFO),
+        HardwareBadge::UnableToVerify => (p.muted, p.inset, IC_INFO),
+    }
+}
+
+fn restore_point_confirm() -> TweakConfirm {
+    TweakConfirm {
+        action: TweakAction::CreateRestorePoint,
+        title: "Create a restore point?".to_string(),
+        body: "Ferrite will run Windows PowerShell's Checkpoint-Computer with the description \"Ferrite Pre-Tweak\" and type MODIFY_SETTINGS. This needs Administrator rights. Windows may limit how often restore points can be created.".to_string(),
+        warning: Some(
+            "If System Protection is off, the command fails and makes no change. Turn it on from System Restore first."
+                .to_string(),
+        ),
+        confirm_label: "Create restore point",
+        danger: false,
+    }
+}
+
+fn restart_explorer_confirm() -> TweakConfirm {
+    TweakConfirm {
+        action: TweakAction::RestartExplorer,
+        title: "Restart Windows Explorer?".to_string(),
+        body: "Ferrite will stop explorer.exe and start it again so the classic context menu or other Explorer changes appear. Open File Explorer windows close, and the taskbar disappears for a moment.".to_string(),
+        warning: Some("Save open work first. This does not restart Windows or close other apps.".to_string()),
+        confirm_label: "Restart Explorer",
+        danger: true,
+    }
+}
+
+fn set_power_plan_confirm(plan: &tweaks::PowerPlan) -> TweakConfirm {
+    TweakConfirm {
+        action: TweakAction::SetPowerPlan {
+            guid: plan.guid.clone(),
+            name: plan.name.clone(),
+        },
+        title: "Switch power plan?".to_string(),
+        body: format!(
+            "Ferrite will make \"{}\" the active Windows power plan with powercfg /setactive. You can switch back at any time. This action is logged to the activity log.",
+            plan.name
+        ),
+        warning: None,
+        confirm_label: "Switch plan",
+        danger: false,
+    }
+}
+
+fn unlock_ultimate_confirm() -> TweakConfirm {
+    TweakConfirm {
+        action: TweakAction::UnlockUltimate,
+        title: "Unlock Ultimate Performance?".to_string(),
+        body: "Ferrite will run powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 to create the hidden Ultimate Performance power plan. This needs Administrator rights. The plan then appears in the list so you can choose when to use it.".to_string(),
+        warning: Some("Ultimate Performance keeps hardware at higher power states and is intended for desktops. On laptops it can reduce battery life.".to_string()),
+        confirm_label: "Unlock plan",
+        danger: false,
+    }
+}
+
+fn tweak_apply_confirm(def: &tweaks::TweakDefinition) -> TweakConfirm {
+    let mut body = format!("Ferrite will apply \"{}\". {}", def.name, def.description);
+    if let Some(note) = def.note {
+        body.push(' ');
+        body.push_str(note);
+    }
+    body.push_str("\n\nFerrite saves the original state to %APPDATA%\\Ferrite\\backups before changing anything, so you can revert with one click. This action is logged to the activity log.");
+    let mut warnings: Vec<&str> = Vec::new();
+    if def.badges.admin {
+        warnings.push("Requires Administrator rights.");
+    }
+    if def.badges.reboot {
+        warnings.push("A Windows restart is required to finish.");
+    }
+    if def.badges.explorer_restart {
+        warnings.push("Restarting Explorer may be needed to see the change.");
+    }
+    if def.badges.desktop_only {
+        warnings.push("Desktop PCs only; not intended for laptops or battery-powered systems.");
+    }
+    TweakConfirm {
+        action: TweakAction::Apply(def.id.to_string()),
+        title: format!("Apply {}?", def.name),
+        body,
+        warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join(" "))
+        },
+        confirm_label: "Apply tweak",
+        danger: false,
     }
 }
 
@@ -1910,20 +2057,30 @@ struct ProcessState {
     network_note_shown: bool,
     hash_cache: HashCache,
     monitor_stop: Option<Arc<AtomicBool>>,
+    monitor_full: bool,
     monitor_failed: bool,
     confirm: Option<ProcessConfirm>,
     notice: Option<Notice>,
 }
 
 /// Background worker for the Processes page. It re-lists processes about once
-/// per second, samples live CPU, memory, disk, and network usage, and hashes
-/// each distinct executable path only once per session (results stay in
-/// memory in `hash_cache`). It stops when `stop` is set or when the UI drops
-/// the receiver.
-fn run_process_monitor(tx: mpsc::Sender<ProcessEvent>, stop: Arc<AtomicBool>, hash_cache: HashCache) {
+/// per second and samples live CPU, memory, and disk usage. In full mode,
+/// used by Processes, it also samples per-process network use and hashes each
+/// distinct executable path once per session (results stay in `hash_cache`).
+/// Overview uses the lighter mode so opening it does not hash every
+/// executable or start network sampling. It stops when `stop` is set or when
+/// the UI drops the receiver.
+fn run_process_monitor(
+    tx: mpsc::Sender<ProcessEvent>,
+    stop: Arc<AtomicBool>,
+    hash_cache: HashCache,
+    full: bool,
+) {
     let mut sampler = processes::ResourceSampler::new();
-    let mut network = netusage::NetworkUsage::start();
-    let network_note = network.unavailable_reason().map(|reason| reason.to_string());
+    let mut network = full.then(netusage::NetworkUsage::start);
+    let network_note = network
+        .as_ref()
+        .and_then(|network| network.unavailable_reason().map(|reason| reason.to_string()));
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1950,24 +2107,31 @@ fn run_process_monitor(tx: mpsc::Sender<ProcessEvent>, stop: Arc<AtomicBool>, ha
                         Ok(hash) => HashState::Ready(hash),
                         Err(message) => HashState::Unavailable(message),
                     };
-                } else {
+                } else if full {
                     process.hash = HashState::Pending;
                     match missing.iter_mut().find(|(cache_key, _, _)| cache_key == &key) {
                         Some((_, _, pids)) => pids.push(process.pid),
                         None => missing.push((key, path.clone(), vec![process.pid])),
                     }
+                } else {
+                    process.hash = HashState::Unavailable(
+                        "Not hashed in Overview. Open Processes to hash executables for VirusTotal checks."
+                            .to_string(),
+                    );
                 }
             }
         }
 
         let pids: Vec<u32> = list.iter().map(|process| process.pid).collect();
         let mut usage = sampler.sample(&pids);
-        if network.is_active() {
-            let rates = network.sample(&pids);
-            for pid in &pids {
-                let rate = rates.get(pid).copied().unwrap_or(0.0);
-                if let Some(entry) = usage.get_mut(pid) {
-                    entry.network_bytes_per_sec = Some(rate);
+        if let Some(network) = network.as_mut() {
+            if network.is_active() {
+                let rates = network.sample(&pids);
+                for pid in &pids {
+                    let rate = rates.get(pid).copied().unwrap_or(0.0);
+                    if let Some(entry) = usage.get_mut(pid) {
+                        entry.network_bytes_per_sec = Some(rate);
+                    }
                 }
             }
         }
@@ -1982,7 +2146,7 @@ fn run_process_monitor(tx: mpsc::Sender<ProcessEvent>, stop: Arc<AtomicBool>, ha
             return;
         }
 
-        if !missing.is_empty() {
+        if full && !missing.is_empty() {
             if tx.send(ProcessEvent::Hashing(true)).is_err() {
                 return;
             }
@@ -2280,6 +2444,10 @@ enum FilesEvent {
     DuplicatesDone(filestools::DuplicateScan),
     CachesDone(Vec<(AppCache, ScanResult)>),
     DeleteDone(filestools::DeleteOutcome),
+    FolderDeleted {
+        path: PathBuf,
+        outcome: filestools::DeleteOutcome,
+    },
     CachesCleaned(Vec<(AppCache, CleanResult)>),
 }
 
@@ -2287,12 +2455,50 @@ enum FilesEvent {
 enum FilesConfirm {
     DeleteDuplicates,
     ClearCaches,
+    DeleteFolder { path: PathBuf, size: u64, files: u64 },
 }
 
 struct CacheRow {
     cache: AppCache,
     selected: bool,
     scan: Option<ScanResult>,
+}
+
+const DEFAULT_MAP_FRACTION: f32 = 0.42;
+/// Space kept inside the map panel for the breadcrumb, summary and action row,
+/// hint, and spacing. The split fraction applies to the drawing space left
+/// after this chrome so the default map area matches the old layout.
+const MAP_PANEL_CHROME: f32 = 112.0;
+/// Smallest map drawing area the splitter leaves inside the panel.
+const MIN_MAP_DRAW_HEIGHT: f32 = 72.0;
+const MIN_TREE_HEIGHT: f32 = 72.0;
+const MIN_TREEMAP_HEIGHT: f32 = 40.0;
+
+#[derive(Default)]
+struct UsageSearchState {
+    query: String,
+    matches: Vec<PathBuf>,
+    total: usize,
+    index: usize,
+    synced: Option<(String, u64)>,
+}
+
+impl UsageSearchState {
+    fn sync(&mut self, roots: &[filestools::UsageNode], revision: u64) {
+        let key = (self.query.trim().to_string(), revision);
+        if self.synced.as_ref() == Some(&key) {
+            return;
+        }
+        let result = folder_nav::search_folders(
+            roots,
+            &self.query,
+            folder_nav::FOLDER_SEARCH_LIMIT,
+        );
+        self.matches = result.matches;
+        self.total = result.total;
+        self.index = 0;
+        self.synced = Some(key);
+    }
 }
 
 struct FilesState {
@@ -2312,6 +2518,13 @@ struct FilesState {
     usage: Option<filestools::UsageScan>,
     usage_expanded: HashSet<PathBuf>,
     usage_selected: Option<PathBuf>,
+    usage_revision: u64,
+    usage_search: UsageSearchState,
+    map_fraction: f32,
+    map_maximized: bool,
+    map_key_target: Option<PathBuf>,
+    treemap_cache: TreemapCache,
+    tree_scroll_selected: bool,
     dups: Option<filestools::DuplicateScan>,
     dup_checked: HashSet<PathBuf>,
     dup_roots: Vec<PathBuf>,
@@ -2349,6 +2562,13 @@ impl FilesState {
             usage: None,
             usage_expanded: HashSet::new(),
             usage_selected: None,
+            usage_revision: 0,
+            usage_search: UsageSearchState::default(),
+            map_fraction: DEFAULT_MAP_FRACTION,
+            map_maximized: false,
+            map_key_target: None,
+            treemap_cache: TreemapCache::new(),
+            tree_scroll_selected: false,
             dups: None,
             dup_checked: HashSet::new(),
             dup_roots: Vec::new(),
@@ -2374,6 +2594,32 @@ impl FilesState {
             stop.store(true, Ordering::Relaxed);
         }
         self.watch_rx = None;
+    }
+
+    fn start_watch(&mut self) {
+        self.stop_watch();
+        let roots = self.large_roots.clone();
+        if roots.is_empty()
+            || !self
+                .usage
+                .as_ref()
+                .is_some_and(|usage| !usage.roots.is_empty())
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.watch_stop = Some(stop.clone());
+        self.watch_rx = Some(rx);
+        crate::fswatch::spawn_watch(roots, stop, tx);
+    }
+
+    fn reset_usage_view(&mut self) {
+        self.usage_search = UsageSearchState::default();
+        self.map_key_target = None;
+        self.tree_scroll_selected = false;
+        self.usage_revision = self.usage_revision.wrapping_add(1);
+        self.treemap_cache.clear();
     }
 }
 
@@ -2817,6 +3063,12 @@ impl DiskState {
 
 // --- Security checks page state ---
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExclusionConfirm {
+    Add(String),
+    Remove(String),
+}
+
 struct SecurityState {
     checks: Vec<security::SecurityCheck>,
     rx: Option<Receiver<Vec<security::SecurityCheck>>>,
@@ -2827,6 +3079,16 @@ struct SecurityState {
     quick_scan_running: bool,
     quick_scan_stopping: bool,
     notice: Option<Notice>,
+    exclusion_input: String,
+    exclusions: Vec<String>,
+    exclusion_loaded: bool,
+    exclusion_loading: bool,
+    exclusion_busy: bool,
+    exclusion_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    exclusion_action_rx: Option<Receiver<Result<String, String>>>,
+    exclusion_pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    exclusion_confirm: Option<ExclusionConfirm>,
+    exclusion_notice: Option<Notice>,
 }
 
 impl SecurityState {
@@ -2841,6 +3103,234 @@ impl SecurityState {
             quick_scan_running: false,
             quick_scan_stopping: false,
             notice: None,
+            exclusion_input: String::new(),
+            exclusions: Vec::new(),
+            exclusion_loaded: false,
+            exclusion_loading: false,
+            exclusion_busy: false,
+            exclusion_rx: None,
+            exclusion_action_rx: None,
+            exclusion_pick_rx: None,
+            exclusion_confirm: None,
+            exclusion_notice: None,
+        }
+    }
+}
+
+// --- Hardware checks page state ---
+
+struct HardwareState {
+    checks: Vec<HardwareCheck>,
+    rx: Option<Receiver<Vec<HardwareCheck>>>,
+    loading: bool,
+    loaded: bool,
+    notice: Option<Notice>,
+}
+
+impl HardwareState {
+    fn new() -> Self {
+        Self {
+            checks: Vec::new(),
+            rx: None,
+            loading: false,
+            loaded: false,
+            notice: None,
+        }
+    }
+}
+
+// --- Tweaks & tuning page state ---
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TweaksTab {
+    Gaming,
+    SlowPrivacy,
+    Enthusiast,
+}
+
+impl TweaksTab {
+    const ALL: [TweaksTab; 3] = [
+        TweaksTab::Gaming,
+        TweaksTab::SlowPrivacy,
+        TweaksTab::Enthusiast,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            TweaksTab::Gaming => "Gaming",
+            TweaksTab::SlowPrivacy => "Slow PCs & Privacy",
+            TweaksTab::Enthusiast => "Enthusiast",
+        }
+    }
+
+    fn group(self) -> TweakGroup {
+        match self {
+            TweaksTab::Gaming => TweakGroup::Gaming,
+            TweaksTab::SlowPrivacy => TweakGroup::SlowPrivacy,
+            TweaksTab::Enthusiast => TweakGroup::Enthusiast,
+        }
+    }
+
+    fn intro(self) -> &'static str {
+        match self {
+            TweaksTab::Gaming => "Safe gaming options. Ferrite backs up the original state before each change and never disables Defender, Windows Update, or Microsoft Store.",
+            TweaksTab::SlowPrivacy => "Reduce optional noise and visual effects. Windows security features and required updates stay on.",
+            TweaksTab::Enthusiast => "Power-user options. Restarting Explorer or Windows may be needed after a change.",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TweakAction {
+    Apply(String),
+    Revert(String),
+    CreateRestorePoint,
+    RestartExplorer,
+    SetPowerPlan { guid: String, name: String },
+    UnlockUltimate,
+}
+
+impl TweakAction {
+    fn busy_label(&self) -> String {
+        match self {
+            TweakAction::Apply(id) => format!(
+                "Applying {}…",
+                tweak_definition(id).map(|def| def.name).unwrap_or(id.as_str())
+            ),
+            TweakAction::Revert(id) => format!(
+                "Reverting {}…",
+                tweak_definition(id).map(|def| def.name).unwrap_or(id.as_str())
+            ),
+            TweakAction::CreateRestorePoint => "Creating restore point…".to_string(),
+            TweakAction::RestartExplorer => "Restarting Explorer…".to_string(),
+            TweakAction::SetPowerPlan { name, .. } => format!("Switching to {name}…"),
+            TweakAction::UnlockUltimate => "Unlocking Ultimate Performance…".to_string(),
+        }
+    }
+}
+
+fn tweak_definition(id: &str) -> Option<&'static tweaks::TweakDefinition> {
+    tweaks::definitions().iter().find(|def| def.id == id)
+}
+
+#[derive(Clone)]
+struct TweakConfirm {
+    action: TweakAction,
+    title: String,
+    body: String,
+    warning: Option<String>,
+    confirm_label: &'static str,
+    danger: bool,
+}
+
+struct TweaksLoad {
+    states: Vec<tweaks::TweakState>,
+    protection: tweaks::ProtectionStatus,
+    laptop: bool,
+    activity: Vec<String>,
+    plans: Result<Vec<tweaks::PowerPlan>, String>,
+}
+
+struct TweaksState {
+    states: Vec<tweaks::TweakState>,
+    protection: Option<tweaks::ProtectionStatus>,
+    laptop: bool,
+    loaded: bool,
+    loading: bool,
+    rx: Option<Receiver<TweaksLoad>>,
+    busy_action: Option<String>,
+    action_rx: Option<Receiver<(TweakAction, Result<tweaks::TweakOutcome, String>)>>,
+    activity: Vec<String>,
+    tab: TweaksTab,
+    plans: Vec<tweaks::PowerPlan>,
+    plans_error: Option<String>,
+    confirm: Option<TweakConfirm>,
+    explorer_restart_needed: bool,
+    notice: Option<Notice>,
+}
+
+impl TweaksState {
+    fn new() -> Self {
+        Self {
+            states: Vec::new(),
+            protection: None,
+            laptop: false,
+            loaded: false,
+            loading: false,
+            rx: None,
+            busy_action: None,
+            action_rx: None,
+            activity: Vec::new(),
+            tab: TweaksTab::Gaming,
+            plans: Vec::new(),
+            plans_error: None,
+            confirm: None,
+            explorer_restart_needed: false,
+            notice: None,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.loading || self.busy_action.is_some()
+    }
+}
+
+// --- Updates page state ---
+
+enum UpgradesEvent {
+    Listed {
+        winget_found: bool,
+        result: Result<Vec<UpgradeEntry>, String>,
+    },
+}
+
+enum UpdateRunEvent {
+    Output(String),
+    Finished(updates::UpdateOutcome),
+}
+
+struct UpdatesState {
+    upgrades: Vec<UpgradeEntry>,
+    upgrades_loading: bool,
+    upgrades_loaded: bool,
+    winget_found: Option<bool>,
+    upgrades_error: Option<String>,
+    selected: HashSet<String>,
+    upgrades_rx: Option<Receiver<UpgradesEvent>>,
+    drivers: Vec<GpuDriverInfo>,
+    drivers_loading: bool,
+    drivers_loaded: bool,
+    drivers_error: Option<String>,
+    drivers_rx: Option<Receiver<Result<Vec<GpuDriverInfo>, String>>>,
+    update_running: bool,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_rx: Option<Receiver<UpdateRunEvent>>,
+    output: Vec<String>,
+    update_notice: Option<Notice>,
+    confirm_ids: Option<Vec<String>>,
+}
+
+impl UpdatesState {
+    fn new() -> Self {
+        Self {
+            upgrades: Vec::new(),
+            upgrades_loading: false,
+            upgrades_loaded: false,
+            winget_found: None,
+            upgrades_error: None,
+            selected: HashSet::new(),
+            upgrades_rx: None,
+            drivers: Vec::new(),
+            drivers_loading: false,
+            drivers_loaded: false,
+            drivers_error: None,
+            drivers_rx: None,
+            update_running: false,
+            update_cancel: None,
+            update_rx: None,
+            output: Vec::new(),
+            update_notice: None,
+            confirm_ids: None,
         }
     }
 }
@@ -2875,6 +3365,7 @@ enum NicAction {
     RestoreLowLatency,
     ResetAutotuning,
     FlushDns,
+    ResetWinsock,
 }
 
 impl NicAction {
@@ -2884,6 +3375,7 @@ impl NicAction {
             NicAction::RestoreLowLatency => "Restore default TCP values",
             NicAction::ResetAutotuning => "Reset TCP autotuning to normal",
             NicAction::FlushDns => "Flush DNS cache",
+            NicAction::ResetWinsock => "Reset Winsock catalog",
         }
     }
 
@@ -2892,7 +3384,8 @@ impl NicAction {
             NicAction::ApplyLowLatency => "Adds TcpAckFrequency=1, TCPNoDelay=1, and TcpDelAckTicks=0 to the selected adapters. Some games and apps respond faster; CPU use can rise slightly. A restart or adapter reset may be needed.",
             NicAction::RestoreLowLatency => "Removes TcpAckFrequency, TCPNoDelay, and TcpDelAckTicks from the selected adapters so Windows uses its default behavior.",
             NicAction::ResetAutotuning => "Runs netsh to set the Windows TCP receive-window autotuning level to normal. This applies to all adapters.",
-            NicAction::FlushDns => "Clears the Windows DNS resolver cache. Safe to run at any time.",
+            NicAction::FlushDns => "Runs ipconfig /flushdns to clear the Windows DNS resolver cache. Safe to run at any time.",
+            NicAction::ResetWinsock => "Runs netsh winsock reset to restore the Windows network socket catalog. This can fix some connection problems, but you must restart Windows afterward. Third-party firewall or network filter software may need reinstalling. Requires Administrator rights.",
         }
     }
 
@@ -2901,14 +3394,20 @@ impl NicAction {
     }
 }
 
+enum NicEvent {
+    Output(String),
+    Finished(Result<String, String>),
+}
+
 struct NicState {
     interfaces: Vec<nic::NicInterface>,
     selected: HashSet<String>,
     loaded: bool,
     busy: bool,
-    rx: Option<Receiver<Result<String, String>>>,
+    rx: Option<Receiver<NicEvent>>,
     action: Option<NicAction>,
     confirm: Option<NicAction>,
+    log: Vec<String>,
     notice: Option<Notice>,
 }
 
@@ -3032,6 +3531,58 @@ impl SpeedTestState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewDiagState {
+    Passed,
+    NeedsAttention,
+    Failed,
+    Cancelled,
+    Launched,
+}
+
+/// Overview page state: live samples arrive from a background telemetry
+/// thread, the junk scan runs in its own worker, and diagnostic results are
+/// copied here so the health ring only counts real outcomes from this session.
+struct OverviewState {
+    sample: Option<overview::OverviewSample>,
+    cpu_history: VecDeque<f32>,
+    telemetry_rx: Option<Receiver<overview::OverviewSample>>,
+    telemetry_stop: Option<Arc<AtomicBool>>,
+    telemetry_live: bool,
+    telemetry_error: Option<String>,
+    junk: Option<overview::JunkScan>,
+    drive_health: Option<overview::DriveHealth>,
+    junk_rx: Option<Receiver<overview::JunkReport>>,
+    junk_loading: bool,
+    junk_loaded: bool,
+    junk_error: Option<String>,
+    junk_rescan: bool,
+    diag_results: HashMap<DiagnosticKind, OverviewDiagState>,
+    diag_order: Vec<DiagnosticKind>,
+}
+
+impl OverviewState {
+    fn new() -> Self {
+        Self {
+            sample: None,
+            cpu_history: VecDeque::new(),
+            telemetry_rx: None,
+            telemetry_stop: None,
+            telemetry_live: false,
+            telemetry_error: None,
+            junk: None,
+            drive_health: None,
+            junk_rx: None,
+            junk_loading: false,
+            junk_loaded: false,
+            junk_error: None,
+            junk_rescan: false,
+            diag_results: HashMap::new(),
+            diag_order: Vec::new(),
+        }
+    }
+}
+
 struct FerriteApp {
     section: Section,
     nav_collapsed: bool,
@@ -3051,6 +3602,7 @@ struct FerriteApp {
     github_mark: egui::TextureHandle,
     savings: savings::Savings,
     savings_error: Option<String>,
+    overview: OverviewState,
     pending_startup_task: Option<DiagnosticKind>,
     global_notice: Option<(Notice, Instant)>,
     profile_path: Option<PathBuf>,
@@ -3064,10 +3616,13 @@ struct FerriteApp {
     bsod: BsodState,
     restore: RestoreState,
     eventlog: EventLogState,
+    hardware: HardwareState,
     disks: DiskState,
     security: SecurityState,
     ram: RamState,
     nic: NicState,
+    tweaks: TweaksState,
+    updates: UpdatesState,
     speedtest: SpeedTestState,
 }
 
@@ -3228,6 +3783,7 @@ impl FerriteApp {
             github_mark,
             savings: savings_total,
             savings_error,
+            overview: OverviewState::new(),
             pending_startup_task: startup_task,
             global_notice: startup_notice.map(|notice| (notice, Instant::now())),
             profile_path,
@@ -3261,6 +3817,7 @@ impl FerriteApp {
             },
             restore: RestoreState::new(),
             eventlog: EventLogState::new(),
+            hardware: HardwareState::new(),
             disks,
             security: SecurityState::new(),
             ram: RamState {
@@ -3286,8 +3843,11 @@ impl FerriteApp {
                 rx: None,
                 action: None,
                 confirm: None,
+                log: Vec::new(),
                 notice: None,
             },
+            tweaks: TweaksState::new(),
+            updates: UpdatesState::new(),
             speedtest: speedtest_state,
             processes: ProcessState {
                 processes: Vec::new(),
@@ -3317,6 +3877,7 @@ impl FerriteApp {
                 network_note_shown: false,
                 hash_cache: Arc::new(Mutex::new(HashMap::new())),
                 monitor_stop: None,
+                monitor_full: false,
                 monitor_failed: false,
                 confirm: None,
                 notice: None,
@@ -3516,9 +4077,133 @@ impl FerriteApp {
             || self.restore.loading
             || self.restore.action_rx.is_some()
             || self.eventlog.loading
+            || self.security.exclusion_loading
+            || self.security.exclusion_busy
+            || self.security.exclusion_rx.is_some()
+            || self.security.exclusion_action_rx.is_some()
+            || self.security.exclusion_pick_rx.is_some()
+            || self.hardware.rx.is_some()
+            || self.tweaks.rx.is_some()
+            || self.tweaks.action_rx.is_some()
+            || self.updates.upgrades_rx.is_some()
+            || self.updates.drivers_rx.is_some()
+            || self.updates.update_rx.is_some()
     }
 
     // --- Worker starts ---
+
+    fn start_overview_telemetry(&mut self) {
+        if self.overview.telemetry_rx.is_some() {
+            return;
+        }
+        self.overview.telemetry_error = None;
+        self.overview.telemetry_live = false;
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.overview.telemetry_rx = Some(rx);
+        self.overview.telemetry_stop = Some(stop.clone());
+        thread::spawn(move || overview::run_telemetry_loop(tx, stop));
+    }
+
+    fn stop_overview_telemetry(&mut self) {
+        if let Some(stop) = self.overview.telemetry_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.overview.telemetry_rx = None;
+        self.overview.telemetry_live = false;
+        self.overview.cpu_history.clear();
+        self.overview.sample = None;
+    }
+
+    fn start_overview_junk_scan(&mut self) {
+        if self.overview.junk_rx.is_some() {
+            return;
+        }
+        self.overview.junk_loading = true;
+        self.overview.junk_error = None;
+        let is_admin = self.is_admin;
+        let (tx, rx) = mpsc::channel();
+        self.overview.junk_rx = Some(rx);
+        thread::spawn(move || {
+            let report = overview::scan_junk_report(is_admin);
+            let _ = tx.send(report);
+        });
+    }
+
+    fn refresh_overview_data(&mut self) {
+        self.stop_overview_telemetry();
+        self.start_overview_telemetry();
+        if self.overview.junk_rx.is_some() {
+            self.overview.junk_rescan = true;
+        } else {
+            self.start_overview_junk_scan();
+        }
+    }
+
+    fn poll_overview(&mut self) {
+        let mut latest_sample = None;
+        let mut telemetry_disconnected = false;
+        if let Some(rx) = &self.overview.telemetry_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(sample) => latest_sample = Some(sample),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        telemetry_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(sample) = latest_sample {
+            if let Some(usage) = sample.cpu.usage_percent {
+                self.overview.cpu_history.push_back(usage.clamp(0.0, 100.0));
+                while self.overview.cpu_history.len() > overview::CPU_HISTORY_LIMIT {
+                    self.overview.cpu_history.pop_front();
+                }
+            }
+            self.overview.sample = Some(sample);
+            self.overview.telemetry_live = true;
+        }
+        if telemetry_disconnected && self.overview.telemetry_rx.is_some() {
+            self.overview.telemetry_rx = None;
+            self.overview.telemetry_stop = None;
+            self.overview.telemetry_live = false;
+            self.overview.telemetry_error = Some(
+                "Live telemetry stopped unexpectedly. Use Refresh to start it again.".to_string(),
+            );
+        }
+
+        let junk_result = match &self.overview.junk_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(report) => Some(Ok(report)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "The junk scan worker stopped unexpectedly. Use Refresh to try again."
+                        .to_string(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = junk_result {
+            self.overview.junk_rx = None;
+            self.overview.junk_loading = false;
+            self.overview.junk_loaded = true;
+            match result {
+                Ok(report) => {
+                    self.overview.junk = Some(report.junk);
+                    self.overview.drive_health = report.drive_health;
+                }
+                Err(message) => {
+                    self.overview.junk_error = Some(message);
+                }
+            }
+        }
+        if self.overview.junk_rescan && self.overview.junk_rx.is_none() {
+            self.overview.junk_rescan = false;
+            self.start_overview_junk_scan();
+        }
+    }
 
     fn start_diag(&mut self, kind: DiagnosticKind, ctx: &egui::Context) {
         if self
@@ -3635,16 +4320,25 @@ impl FerriteApp {
     }
 
     fn start_process_monitor(&mut self) {
+        self.start_process_monitor_mode(true);
+    }
+
+    fn start_overview_process_monitor(&mut self) {
+        self.start_process_monitor_mode(false);
+    }
+
+    fn start_process_monitor_mode(&mut self, full: bool) {
         self.stop_process_monitor();
         self.processes.loading = true;
         self.processes.hashing = false;
+        self.processes.monitor_full = full;
         self.processes.notice = None;
         let (tx, rx) = mpsc::channel();
         self.processes.rx = Some(rx);
         let stop = Arc::new(AtomicBool::new(false));
         self.processes.monitor_stop = Some(stop.clone());
         let hash_cache = Arc::clone(&self.processes.hash_cache);
-        thread::spawn(move || run_process_monitor(tx, stop, hash_cache));
+        thread::spawn(move || run_process_monitor(tx, stop, hash_cache, full));
     }
 
     fn rehash_processes(&mut self) {
@@ -3676,6 +4370,7 @@ impl FerriteApp {
         self.processes.rx = None;
         self.processes.loading = false;
         self.processes.hashing = false;
+        self.processes.monitor_full = false;
     }
 
     fn check_vt(&mut self, sha256: &str) {
@@ -3822,6 +4517,7 @@ impl FerriteApp {
         self.files.usage = None;
         self.files.usage_expanded.clear();
         self.files.usage_selected = None;
+        self.files.reset_usage_view();
         self.files.rx = None;
         let (tx, rx) = mpsc::channel();
         self.files.rx = Some(rx);
@@ -3911,6 +4607,36 @@ impl FerriteApp {
         thread::spawn(move || {
             let outcome = filestools::delete_files_in_roots(&paths, &roots);
             let _ = tx.send(FilesEvent::DeleteDone(outcome));
+        });
+    }
+
+    fn start_folder_delete(&mut self, path: PathBuf) {
+        if self.files.busy {
+            self.files.confirm = None;
+            return;
+        }
+        let roots: Vec<PathBuf> = self
+            .files
+            .usage
+            .as_ref()
+            .map(|usage| usage.roots.iter().map(|root| root.path.clone()).collect())
+            .unwrap_or_default();
+        if roots.is_empty() {
+            self.files.confirm = None;
+            self.files.notice = Some(Notice::warning("Scan again before deleting folders."));
+            return;
+        }
+        self.files.stop_watch();
+        self.files.busy = true;
+        self.files.confirm = None;
+        self.files.notice = None;
+        self.files.cancel = None;
+        self.files.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.files.rx = Some(rx);
+        thread::spawn(move || {
+            let outcome = filestools::delete_folder_in_roots(&path, &roots);
+            let _ = tx.send(FilesEvent::FolderDeleted { path, outcome });
         });
     }
 
@@ -4069,6 +4795,7 @@ impl FerriteApp {
         self.nic.busy = true;
         self.nic.action = Some(action);
         self.nic.rx = None;
+        self.nic.log.clear();
         let (tx, rx) = mpsc::channel();
         self.nic.rx = Some(rx);
         thread::spawn(move || {
@@ -4076,9 +4803,22 @@ impl FerriteApp {
                 NicAction::ApplyLowLatency => apply_nic_tweak(&guids, true),
                 NicAction::RestoreLowLatency => apply_nic_tweak(&guids, false),
                 NicAction::ResetAutotuning => nic::reset_autotuning(),
-                NicAction::FlushDns => nic::flush_dns(),
+                NicAction::FlushDns => {
+                    let stream_tx = tx.clone();
+                    let mut on_output = |line: String| {
+                        let _ = stream_tx.send(NicEvent::Output(line));
+                    };
+                    nic::flush_dns_streaming(&mut on_output)
+                }
+                NicAction::ResetWinsock => {
+                    let stream_tx = tx.clone();
+                    let mut on_output = |line: String| {
+                        let _ = stream_tx.send(NicEvent::Output(line));
+                    };
+                    nic::reset_winsock_streaming(&mut on_output)
+                }
             };
-            let _ = tx.send(result);
+            let _ = tx.send(NicEvent::Finished(result));
         });
     }
 
@@ -4357,39 +5097,67 @@ impl FerriteApp {
     // --- Polling ---
 
     fn poll_diag(&mut self) {
-        let Some(active) = self.active_diag.as_mut() else {
-            return;
-        };
-        if active.outcome.is_some() {
-            return;
+        let mut overview_update: Option<(DiagnosticKind, OverviewDiagState)> = None;
+        {
+            let Some(active) = self.active_diag.as_mut() else {
+                return;
+            };
+            if active.outcome.is_some() {
+                return;
+            }
+            loop {
+                match active.rx.try_recv() {
+                    Ok(DiagEvent::Status(status)) => active.status = status,
+                    Ok(DiagEvent::Output(line)) => active.push_log_line(line, false),
+                    Ok(DiagEvent::OutputUpdate(line)) => active.push_log_line(line, true),
+                    Ok(DiagEvent::Finished(outcome)) => {
+                        let kind = outcome.kind;
+                        let state = if outcome.cancelled {
+                            OverviewDiagState::Cancelled
+                        } else if kind == DiagnosticKind::MemoryDiagnostic && outcome.success {
+                            OverviewDiagState::Launched
+                        } else if outcome.success && outcome.attention {
+                            OverviewDiagState::NeedsAttention
+                        } else if outcome.success {
+                            OverviewDiagState::Passed
+                        } else {
+                            OverviewDiagState::Failed
+                        };
+                        overview_update = Some((kind, state));
+                        active.finished_at = Some(Instant::now());
+                        active.status = outcome.summary.clone();
+                        active.outcome = Some(outcome);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let kind = active.kind;
+                        active.finished_at = Some(Instant::now());
+                        active.status = "The diagnostic worker stopped unexpectedly.".to_string();
+                        active.outcome = Some(DiagOutcome {
+                            kind,
+                            success: false,
+                            cancelled: false,
+                            attention: false,
+                            exit_code: None,
+                            summary: active.status.clone(),
+                            report_path: None,
+                        });
+                        overview_update = Some((kind, OverviewDiagState::Failed));
+                        break;
+                    }
+                }
+            }
         }
-        loop {
-            match active.rx.try_recv() {
-                Ok(DiagEvent::Status(status)) => active.status = status,
-                Ok(DiagEvent::Output(line)) => active.push_log_line(line, false),
-                Ok(DiagEvent::OutputUpdate(line)) => active.push_log_line(line, true),
-                Ok(DiagEvent::Finished(outcome)) => {
-                    active.finished_at = Some(Instant::now());
-                    active.status = outcome.summary.clone();
-                    active.outcome = Some(outcome);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    let kind = active.kind;
-                    active.finished_at = Some(Instant::now());
-                    active.status = "The diagnostic worker stopped unexpectedly.".to_string();
-                    active.outcome = Some(DiagOutcome {
-                        kind,
-                        success: false,
-                        cancelled: false,
-                        attention: false,
-                        exit_code: None,
-                        summary: active.status.clone(),
-                        report_path: None,
-                    });
-                    break;
-                }
+        if let Some((kind, state)) = overview_update {
+            if state != OverviewDiagState::Cancelled
+                || !self.overview.diag_results.contains_key(&kind)
+            {
+                self.overview.diag_results.insert(kind, state);
+            }
+            if state != OverviewDiagState::Cancelled {
+                self.overview.diag_order.retain(|item| *item != kind);
+                self.overview.diag_order.push(kind);
             }
         }
     }
@@ -4817,6 +5585,7 @@ impl FerriteApp {
                     text.push_str(&skipped_note);
                     Notice::info(text)
                 });
+                self.files.reset_usage_view();
                 self.files.usage_expanded = usage
                     .roots
                     .iter()
@@ -4826,21 +5595,7 @@ impl FerriteApp {
                 self.files.usage_selected = usage.roots.first().map(|root| root.path.clone());
                 self.files.usage = Some(usage);
                 self.files.scan_options_open = !has_results;
-                self.files.stop_watch();
-                let roots = self.files.large_roots.clone();
-                if !roots.is_empty()
-                    && self
-                        .files
-                        .usage
-                        .as_ref()
-                        .is_some_and(|usage| !usage.roots.is_empty())
-                {
-                    let (tx, rx) = mpsc::channel();
-                    let stop = Arc::new(AtomicBool::new(false));
-                    self.files.watch_stop = Some(stop.clone());
-                    self.files.watch_rx = Some(rx);
-                    crate::fswatch::spawn_watch(roots, stop, tx);
-                }
+                self.files.start_watch();
             }
             FilesEvent::DuplicatesDone(scan) => {
                 let mut checked = HashSet::new();
@@ -4892,6 +5647,89 @@ impl FerriteApp {
                         format_bytes(outcome.freed_bytes),
                         total_note
                     ))
+                });
+            }
+            FilesEvent::FolderDeleted { path, outcome } => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let folder_removed =
+                    outcome.skipped == 0 && outcome.errors.is_empty() && !path.exists();
+                let partial = !folder_removed && outcome.skipped > 0 && outcome.deleted > 0;
+                let mut updated = false;
+                if outcome.deleted > 0 || folder_removed {
+                    self.record_savings(outcome.freed_bytes);
+                }
+                if folder_removed {
+                    let parent = self
+                        .files
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage_parent(&usage.roots, &path))
+                        .map(|node| node.path.clone());
+                    if let Some(usage) = self.files.usage.as_mut() {
+                        filestools::usage_remove_node(usage, &path);
+                        if self
+                            .files
+                            .usage_selected
+                            .as_deref()
+                            .is_some_and(|selected| selected.starts_with(&path))
+                        {
+                            self.files.usage_selected = parent
+                                .filter(|parent| usage_find(&usage.roots, parent).is_some())
+                                .or_else(|| usage.roots.first().map(|root| root.path.clone()));
+                        }
+                    }
+                    self.files
+                        .usage_expanded
+                        .retain(|expanded| !expanded.starts_with(&path));
+                    self.files.reset_usage_view();
+                    updated = true;
+                }
+                if partial {
+                    self.files.stop_watch();
+                    self.files.usage = None;
+                    self.files.usage_selected = None;
+                    self.files.usage_expanded.clear();
+                    self.files.reset_usage_view();
+                    self.files.scan_options_open = true;
+                } else {
+                    self.files.start_watch();
+                }
+                let action = if outcome.deleted == 0 {
+                    format!("Deleted empty folder {name}")
+                } else {
+                    format!("Deleted {} files from {name}", outcome.deleted)
+                };
+                let refresh_note = if updated {
+                    " The folder map was updated."
+                } else if partial {
+                    " Scan again to refresh the results."
+                } else {
+                    ""
+                };
+                let freed = format_bytes(outcome.freed_bytes);
+                let result_text = if outcome.freed_bytes > 0 {
+                    format!("{action} and freed {freed}.")
+                } else {
+                    format!("{action}.")
+                };
+                let total_note = self.savings_total_note();
+                self.files.notice = Some(if outcome.deleted == 0 && !folder_removed {
+                    Notice::warning(format!(
+                        "Could not delete {name}. {} items were skipped.{}",
+                        outcome.skipped,
+                        error_suffix(&outcome.errors)
+                    ))
+                } else if outcome.skipped > 0 || !outcome.errors.is_empty() {
+                    Notice::warning(format!(
+                        "{result_text} {} items were skipped. {total_note}{refresh_note}{}",
+                        outcome.skipped,
+                        error_suffix(&outcome.errors)
+                    ))
+                } else {
+                    Notice::success(format!("{result_text} {total_note}{refresh_note}"))
                 });
             }
             FilesEvent::CachesCleaned(results) => {
@@ -4968,6 +5806,9 @@ impl FerriteApp {
                     marked = marked.saturating_add(1);
                 }
             }
+        }
+        if marked > 0 {
+            self.files.usage_revision = self.files.usage_revision.wrapping_add(1);
         }
         if self.files.tab == FilesTab::LargeFiles {
             if failed {
@@ -5387,6 +6228,525 @@ impl FerriteApp {
         }
     }
 
+    // --- Hardware checks workers ---
+
+    fn start_hardware_scan(&mut self) {
+        if self.hardware.loading {
+            return;
+        }
+        self.hardware.loading = true;
+        self.hardware.notice = None;
+        self.hardware.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.hardware.rx = Some(rx);
+        thread::spawn(move || {
+            let checks = hardware_checks::scan_hardware_checks();
+            let _ = tx.send(checks);
+        });
+    }
+
+    fn poll_hardware(&mut self) {
+        let received = match &self.hardware.rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(checks) => Some(Ok(checks)),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return,
+        };
+        self.hardware.rx = None;
+        self.hardware.loading = false;
+        self.hardware.loaded = true;
+        match received {
+            Some(Ok(checks)) => {
+                self.hardware.checks = checks;
+            }
+            _ => {
+                self.hardware.notice = Some(Notice::error(
+                    "The hardware check worker stopped unexpectedly. Press Refresh to try again.",
+                ));
+            }
+        }
+    }
+
+    // --- Tweaks workers ---
+
+    fn start_tweaks_load(&mut self) {
+        self.tweaks.loading = true;
+        self.tweaks.rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.tweaks.rx = Some(rx);
+        thread::spawn(move || {
+            let load = TweaksLoad {
+                states: tweaks::read_states(),
+                protection: tweaks::system_protection_status(),
+                laptop: tweaks::is_laptop_or_battery(),
+                activity: tweaks::read_activity(20),
+                plans: tweaks::list_power_plans(),
+            };
+            let _ = tx.send(load);
+        });
+    }
+
+    fn start_tweak_action(&mut self, action: TweakAction) {
+        if self.tweaks.busy() {
+            return;
+        }
+        self.tweaks.busy_action = Some(action.busy_label());
+        self.tweaks.action_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.tweaks.action_rx = Some(rx);
+        thread::spawn(move || {
+            let outcome: Result<tweaks::TweakOutcome, String> = match &action {
+                TweakAction::Apply(id) => tweaks::apply_tweak(id),
+                TweakAction::Revert(id) => tweaks::revert_tweak(id),
+                TweakAction::CreateRestorePoint => tweaks::create_restore_point().map(|message| {
+                    tweaks::TweakOutcome {
+                        message,
+                        ..Default::default()
+                    }
+                }),
+                TweakAction::RestartExplorer => tweaks::restart_explorer().map(|_| {
+                    tweaks::TweakOutcome {
+                        message: "Windows Explorer restarted.".to_string(),
+                        ..Default::default()
+                    }
+                }),
+                TweakAction::SetPowerPlan { guid, .. } => tweaks::set_power_plan(guid).map(
+                    |message| tweaks::TweakOutcome {
+                        message,
+                        ..Default::default()
+                    },
+                ),
+                TweakAction::UnlockUltimate => tweaks::unlock_ultimate_performance().map(
+                    |message| tweaks::TweakOutcome {
+                        message,
+                        ..Default::default()
+                    },
+                ),
+            };
+            let _ = tx.send((action, outcome));
+        });
+    }
+
+    fn poll_tweaks(&mut self) {
+        let action_received = match &self.tweaks.action_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        if let Some(received) = action_received {
+            self.tweaks.action_rx = None;
+            self.tweaks.busy_action = None;
+            match received {
+                Ok((action, result)) => match result {
+                    Ok(outcome) => {
+                        if outcome.needs_explorer_restart {
+                            self.tweaks.explorer_restart_needed = true;
+                        }
+                        if matches!(action, TweakAction::RestartExplorer) {
+                            self.tweaks.explorer_restart_needed = false;
+                        }
+                        if outcome.needs_reboot {
+                            self.tweaks.notice = Some(Notice::warning(format!(
+                                "{} Restart Windows to finish.",
+                                outcome.message
+                            )));
+                        } else {
+                            self.tweaks.notice = Some(Notice::success(outcome.message));
+                        }
+                    }
+                    Err(message) => {
+                        self.tweaks.notice = Some(Notice::error(message));
+                    }
+                },
+                Err(()) => {
+                    self.tweaks.notice = Some(Notice::error(
+                        "The tweak worker stopped unexpectedly. Refresh and try again.",
+                    ));
+                }
+            }
+            self.start_tweaks_load();
+        }
+
+        let load_received = match &self.tweaks.rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(load) => Some(Ok(load)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        if let Some(received) = load_received {
+            self.tweaks.rx = None;
+            self.tweaks.loading = false;
+            self.tweaks.loaded = true;
+            match received {
+                Ok(load) => {
+                    self.tweaks.states = load.states;
+                    self.tweaks.protection = Some(load.protection);
+                    self.tweaks.laptop = load.laptop;
+                    self.tweaks.activity = load.activity;
+                    match load.plans {
+                        Ok(plans) => {
+                            self.tweaks.plans = plans;
+                            self.tweaks.plans_error = None;
+                        }
+                        Err(message) => {
+                            self.tweaks.plans.clear();
+                            self.tweaks.plans_error = Some(message);
+                        }
+                    }
+                }
+                Err(()) => {
+                    self.tweaks.notice = Some(Notice::error(
+                        "The tweak state reader stopped unexpectedly. Press Refresh to try again.",
+                    ));
+                }
+            }
+        }
+    }
+
+    // --- Updates workers ---
+
+    fn start_upgrades_list(&mut self) {
+        if self.updates.upgrades_loading || self.updates.update_running {
+            return;
+        }
+        self.updates.upgrades_loading = true;
+        self.updates.upgrades_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.updates.upgrades_rx = Some(rx);
+        thread::spawn(move || {
+            let winget_found = updates::find_winget().is_some();
+            let result = if winget_found {
+                updates::list_upgrades()
+            } else {
+                Err("winget was not found on this PC. Install or update App Installer from Microsoft Store, then press Refresh.".to_string())
+            };
+            let _ = tx.send(UpgradesEvent::Listed {
+                winget_found,
+                result,
+            });
+        });
+    }
+
+    fn start_gpu_scan(&mut self) {
+        if self.updates.drivers_loading {
+            return;
+        }
+        self.updates.drivers_loading = true;
+        self.updates.drivers_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.updates.drivers_rx = Some(rx);
+        thread::spawn(move || {
+            let result = updates::scan_gpu_drivers();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_app_updates(&mut self, ids: Vec<String>) {
+        if ids.is_empty() || self.updates.update_running {
+            return;
+        }
+        self.updates.update_running = true;
+        self.updates.confirm_ids = None;
+        self.updates.update_notice = None;
+        self.updates.output.clear();
+        self.updates.update_rx = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.updates.update_cancel = Some(cancel.clone());
+        let (tx, rx) = mpsc::channel();
+        self.updates.update_rx = Some(rx);
+        thread::spawn(move || {
+            let outcome = {
+                let mut on_output = |line: String| {
+                    let _ = tx.send(UpdateRunEvent::Output(line));
+                };
+                updates::upgrade_apps(&ids, &cancel, &mut on_output)
+            };
+            let _ = tx.send(UpdateRunEvent::Finished(outcome));
+        });
+    }
+
+    fn poll_updates(&mut self) {
+        let upgrades_received = match &self.updates.upgrades_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(UpgradesEvent::Listed {
+                    winget_found,
+                    result,
+                }) => Some(Ok((winget_found, result))),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        if let Some(received) = upgrades_received {
+            self.updates.upgrades_rx = None;
+            self.updates.upgrades_loading = false;
+            self.updates.upgrades_loaded = true;
+            match received {
+                Ok((winget_found, result)) => {
+                    self.updates.winget_found = Some(winget_found);
+                    match result {
+                        Ok(entries) => {
+                            let known: HashSet<String> =
+                                entries.iter().map(|entry| entry.id.clone()).collect();
+                            self.updates.selected.retain(|id| known.contains(id));
+                            self.updates.upgrades = entries;
+                            self.updates.upgrades_error = None;
+                        }
+                        Err(message) => {
+                            self.updates.upgrades.clear();
+                            self.updates.selected.clear();
+                            self.updates.upgrades_error = Some(message);
+                        }
+                    }
+                }
+                Err(()) => {
+                    self.updates.upgrades_error = Some(
+                        "The winget list worker stopped unexpectedly. Press Refresh to try again."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        let drivers_received = match &self.updates.drivers_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "The GPU driver check worker stopped unexpectedly. Press Refresh to try again."
+                        .to_string(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = drivers_received {
+            self.updates.drivers_rx = None;
+            self.updates.drivers_loading = false;
+            self.updates.drivers_loaded = true;
+            match result {
+                Ok(drivers) => {
+                    self.updates.drivers = drivers;
+                    self.updates.drivers_error = None;
+                }
+                Err(message) => {
+                    self.updates.drivers.clear();
+                    self.updates.drivers_error = Some(message);
+                }
+            }
+        }
+
+        let mut run_events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.updates.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => run_events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+        let mut finished: Option<updates::UpdateOutcome> = None;
+        for event in run_events {
+            match event {
+                UpdateRunEvent::Output(line) => {
+                    if self.updates.output.len() >= 3000 {
+                        self.updates.output.remove(0);
+                    }
+                    self.updates.output.push(line);
+                }
+                UpdateRunEvent::Finished(outcome) => {
+                    finished = Some(outcome);
+                }
+            }
+        }
+        if finished.is_none() && !disconnected {
+            return;
+        }
+        self.updates.update_rx = None;
+        self.updates.update_running = false;
+        self.updates.update_cancel = None;
+        match finished {
+            Some(outcome) => {
+                self.updates.output.push(format!(
+                    "--- winget finished: {} updated, {} failed{} ---",
+                    outcome.updated.len(),
+                    outcome.failed.len(),
+                    if outcome.cancelled { ", stopped" } else { "" }
+                ));
+                self.updates.update_notice = Some(if outcome.cancelled {
+                    Notice::warning(format!(
+                        "Stopped the update run. Updated {} app(s); {} did not finish.",
+                        outcome.updated.len(),
+                        outcome.failed.len()
+                    ))
+                } else if outcome.success {
+                    Notice::success(format!(
+                        "Updated {} app(s) with winget.",
+                        outcome.updated.len()
+                    ))
+                } else {
+                    let message = outcome.error.clone().unwrap_or_else(|| {
+                        format!(
+                            "winget finished with errors. Updated {} app(s); {} failed.",
+                            outcome.updated.len(),
+                            outcome.failed.len()
+                        )
+                    });
+                    if outcome.updated.is_empty() {
+                        Notice::error(message)
+                    } else {
+                        Notice::warning(message)
+                    }
+                });
+                self.start_upgrades_list();
+            }
+            None => {
+                self.updates.update_notice = Some(Notice::error(
+                    "The winget update worker stopped unexpectedly. Check the output and try again.",
+                ));
+            }
+        }
+    }
+
+    // --- Defender exclusion workers ---
+
+    fn start_exclusions_load(&mut self) {
+        if self.security.exclusion_loading || self.security.exclusion_busy {
+            return;
+        }
+        self.security.exclusion_loading = true;
+        self.security.exclusion_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.security.exclusion_rx = Some(rx);
+        thread::spawn(move || {
+            let result = security::list_defender_exclusions();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_exclusion_pick(&mut self) {
+        if self.security.exclusion_pick_rx.is_some() || self.security.exclusion_busy {
+            return;
+        }
+        let initial = {
+            let text = self.security.exclusion_input.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        self.security.exclusion_pick_rx = Some(rx);
+        thread::spawn(move || {
+            let result = security::pick_folder_dialog(initial.as_deref());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_exclusion_action(&mut self, confirm: ExclusionConfirm) {
+        if self.security.exclusion_busy {
+            return;
+        }
+        self.security.exclusion_busy = true;
+        self.security.exclusion_notice = None;
+        self.security.exclusion_action_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.security.exclusion_action_rx = Some(rx);
+        thread::spawn(move || {
+            let result = match confirm {
+                ExclusionConfirm::Add(path) => security::add_defender_exclusion(&path),
+                ExclusionConfirm::Remove(path) => security::remove_defender_exclusion(&path),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_security_exclusions(&mut self) {
+        let pick_received = match &self.security.exclusion_pick_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "The folder picker worker stopped unexpectedly.".to_string(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = pick_received {
+            self.security.exclusion_pick_rx = None;
+            match result {
+                Ok(Some(path)) => {
+                    self.security.exclusion_input = path.to_string_lossy().into_owned();
+                    self.security.exclusion_notice = None;
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    self.security.exclusion_notice = Some(Notice::error(message));
+                }
+            }
+        }
+
+        let action_received = match &self.security.exclusion_action_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "The Defender exclusion worker stopped unexpectedly.".to_string(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = action_received {
+            self.security.exclusion_action_rx = None;
+            self.security.exclusion_busy = false;
+            self.security.exclusion_notice = Some(match result {
+                Ok(message) => Notice::success(message),
+                Err(message) => Notice::error(message),
+            });
+            if self.is_admin {
+                self.start_exclusions_load();
+            }
+        }
+
+        let load_received = match &self.security.exclusion_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "The Defender exclusion list worker stopped unexpectedly.".to_string(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = load_received {
+            self.security.exclusion_rx = None;
+            self.security.exclusion_loading = false;
+            self.security.exclusion_loaded = true;
+            match result {
+                Ok(paths) => {
+                    self.security.exclusions = paths;
+                }
+                Err(message) => {
+                    self.security.exclusion_notice = Some(Notice::error(message));
+                }
+            }
+        }
+    }
+
     fn start_disk_scan(&mut self) {
         if self.disks.loading {
             return;
@@ -5559,28 +6919,48 @@ impl FerriteApp {
     }
 
     fn poll_nic(&mut self) {
-        let Some(rx) = &self.nic.rx else {
-            return;
-        };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                self.nic.rx = None;
-                self.nic.busy = false;
-                self.nic.action = None;
-                self.nic.notice = Some(Notice::error(
-                    "The network action worker stopped unexpectedly. Try again.",
-                ));
-                return;
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.nic.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
-        };
+        } else {
+            return;
+        }
+        let mut finished: Option<Result<String, String>> = None;
+        for event in events {
+            match event {
+                NicEvent::Output(line) => {
+                    if self.nic.log.len() >= 3000 {
+                        self.nic.log.remove(0);
+                    }
+                    self.nic.log.push(line);
+                }
+                NicEvent::Finished(result) => {
+                    finished = Some(result);
+                }
+            }
+        }
+        if finished.is_none() && !disconnected {
+            return;
+        }
         self.nic.rx = None;
         self.nic.busy = false;
         let action = self.nic.action.take();
-        self.nic.notice = Some(match result {
-            Ok(message) => Notice::success(message),
-            Err(message) => Notice::error(message),
+        self.nic.notice = Some(match finished {
+            Some(Ok(message)) => Notice::success(message),
+            Some(Err(message)) => Notice::error(message),
+            None => Notice::error(
+                "The network action worker stopped unexpectedly. Try again.".to_string(),
+            ),
         });
         if matches!(
             action,
@@ -5935,10 +7315,10 @@ impl FerriteApp {
         }
         if let Some(section) = select {
             if self.section != section {
-                if self.section == Section::Processes {
+                if section != Section::Processes && section != Section::Overview {
                     self.stop_process_monitor();
                 }
-                if section == Section::Processes {
+                if section == Section::Processes || section == Section::Overview {
                     self.processes.monitor_failed = false;
                 }
                 self.section = section;
@@ -6316,7 +7696,18 @@ impl FerriteApp {
 
     fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Palette) {
         let section = self.section;
+        let is_overview = section == Section::Overview;
+        let overview_mode = is_overview.then(|| {
+            if self.overview.telemetry_error.is_some() {
+                ("Offline", p.warning, p.warning_bg)
+            } else if self.overview.telemetry_rx.is_some() && self.overview.telemetry_live {
+                ("Live", p.success, p.success_bg)
+            } else {
+                ("Connecting…", p.muted, p.raised)
+            }
+        });
         let mut elevate = false;
+        let mut refresh_overview = false;
 
         egui::Frame::none()
             .fill(p.card)
@@ -6326,7 +7717,8 @@ impl FerriteApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let left_width = (ui.available_width() - 330.0).max(240.0);
+                    let right_reserve = if is_overview { 420.0 } else { 330.0 };
+                    let left_width = (ui.available_width() - right_reserve).max(240.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(left_width);
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -6373,9 +7765,30 @@ impl FerriteApp {
                         {
                             elevate = true;
                         }
+                        if is_overview {
+                            if action_button(ui, p, "Refresh", ButtonKind::Secondary, true)
+                                .on_hover_text(
+                                    "Refresh live telemetry and scan temp files and caches again.",
+                                )
+                                .clicked()
+                            {
+                                refresh_overview = true;
+                            }
+                            if let Some((label, fg, bg)) = overview_mode {
+                                overview_badge(ui, fg, bg, label);
+                            }
+                        }
                     });
                 });
             });
+
+        if refresh_overview {
+            self.refresh_overview_data();
+            self.global_notice = Some((
+                Notice::info("Refreshing live telemetry and junk scan."),
+                Instant::now(),
+            ));
+        }
 
         if let Some((notice, _)) = &self.global_notice {
             ui.add_space(8.0);
@@ -6398,12 +7811,13 @@ impl FerriteApp {
             .show(ctx, |ui| {
                 self.top_bar(ui, ctx, p);
                 match self.section {
-                    Section::Overview => self.page_overview(ui, p),
+                    Section::Overview => self.page_overview(ui, ctx, p),
                     Section::Diagnostics => self.page_diagnostics(ui, ctx, p),
                     Section::Security => self.page_security(ui, p),
                     Section::Bsod => self.page_bsod(ui, ctx, p),
                     Section::Restore => self.page_restore(ui, p),
                     Section::EventLog => self.page_eventlog(ui, p),
+                    Section::HardwareChecks => self.page_hardware(ui, p),
                     Section::Disks => self.page_disks(ui, p),
                     Section::Cleaner => self.page_cleaner(ui, ctx, p),
                     Section::Files => self.page_files(ui, p),
@@ -6412,16 +7826,49 @@ impl FerriteApp {
                     Section::Startup => self.page_startup(ui, p),
                     Section::Ram => self.page_ram(ui, p),
                     Section::Network => self.page_network(ui, p),
+                    Section::Tweaks => self.page_tweaks(ui, p),
+                    Section::Updates => self.page_updates(ui, p),
                 }
             });
     }
 
-    fn page_overview(&mut self, ui: &mut Ui, p: &Palette) {
-        let mut go: Option<Section> = None;
+    fn page_overview(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Palette) {
+        if self.overview.telemetry_rx.is_none() {
+            self.start_overview_telemetry();
+        }
+        if !self.overview.junk_loaded && self.overview.junk_rx.is_none() {
+            self.start_overview_junk_scan();
+        }
+        if self.processes.rx.is_none() && !self.processes.monitor_failed {
+            self.start_overview_process_monitor();
+        }
+
         let mut refresh_system = false;
+        let mut refresh_overview = false;
+        let mut go: Option<Section> = None;
+        let mut start_kind: Option<DiagnosticKind> = None;
+        let mut open_process: Option<String> = None;
+
         let system = self.system.clone();
         let savings_total = self.savings;
         let savings_error = self.savings_error.clone();
+        let sample = self.overview.sample.clone();
+        let cpu_history = self.overview.cpu_history.clone();
+        let telemetry_error = self.overview.telemetry_error.clone();
+        let junk = self.overview.junk.clone().filter(|junk| junk.scanned);
+        let junk_loading = self.overview.junk_loading;
+        let junk_error = self.overview.junk_error.clone();
+        let drive_health = self.overview.drive_health;
+        let diag_results = self.overview.diag_results.clone();
+        let diag_order = self.overview.diag_order.clone();
+        let monitor_failed = self.processes.monitor_failed;
+        let running_kind = self
+            .active_diag
+            .as_ref()
+            .filter(|active| active.is_running())
+            .map(|active| active.kind);
+        let is_admin = self.is_admin;
+
         let summary_text = format!(
             "{} · {} · {} {} (build {}) · uptime {}",
             system.computer_name,
@@ -6431,7 +7878,16 @@ impl FerriteApp {
             system.build,
             format_duration_short(system.uptime_secs)
         );
+        let total_ram_bytes = sample
+            .as_ref()
+            .map(|sample| sample.ram.total_bytes)
+            .unwrap_or(0);
+        let process_rows = overview_process_rows(&self.processes, total_ram_bytes, 6);
+
         page_context_menu(ui, "overview_page", |ui| {
+            if menu_item(ui, "Refresh telemetry and junk scan", true).clicked() {
+                refresh_overview = true;
+            }
             if menu_item(ui, "Refresh system info", true).clicked() {
                 refresh_system = true;
             }
@@ -6440,247 +7896,722 @@ impl FerriteApp {
             }
         });
 
+        let integrity = overview_integrity_outcomes(&diag_results, &diag_order);
+        let health = overview::system_health(&integrity, drive_health);
+
         ScrollArea::vertical()
             .id_salt("overview_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::none()
-                    .fill(p.card)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(16.0))
-                    .inner_margin(Margin::same(24.0))
-                    .shadow(p.card_shadow())
+                    .fill(overview_surface_color(p))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(Margin::symmetric(12.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.add(
-                            Label::new(
-                                RichText::new(APP_TAGLINE)
-                                    .font(semibold(24.0))
-                                    .color(p.text),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new("Fix Windows, clear junk, check what is running, and keep an eye on your drives without bouncing between a dozen tools.")
-                                    .size(13.5)
-                                    .color(p.text_soft),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            pill(
-                                ui,
-                                p,
-                                Some(IC_SHIELD),
-                                if self.is_admin {
-                                    "Administrator"
-                                } else {
-                                    "Standard user"
-                                },
-                                if self.is_admin { p.success } else { p.warning },
-                                if self.is_admin {
-                                    p.success_bg
-                                } else {
-                                    p.warning_bg
-                                },
-                            );
-                            let edition = format!(
-                                "{} {}",
-                                system.product_name, system.display_version
-                            );
-                            pill(ui, p, None, edition.trim(), p.text, p.card);
-                            pill(
-                                ui,
-                                p,
-                                None,
-                                &format!(
-                                    "Uptime {}",
-                                    format_duration_short(system.uptime_secs)
-                                ),
-                                p.text,
-                                p.card,
-                            );
-                        });
-                    });
 
-                ui.add_space(12.0);
-                card(ui, p, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        icon_tile(ui, p, IC_CLEANER, 36.0);
-                        ui.vertical(|ui| {
-                            ui.add(Label::new(
-                                RichText::new("Storage freed with Ferrite")
-                                    .size(12.0)
-                                    .color(p.muted),
-                            ));
-                            ui.add(Label::new(
-                                RichText::new(format_bytes(savings_total.bytes_freed))
-                                    .font(semibold(22.0))
-                                    .color(p.accent_bright),
-                            ));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if savings_total.bytes_freed > 0 {
-                                let label = if savings_total.cleanups == 1 {
-                                    "1 cleanup".to_string()
-                                } else {
-                                    format!("{} cleanups", savings_total.cleanups)
-                                };
-                                pill(ui, p, Some(IC_CHECK), &label, p.success, p.success_bg);
-                            } else {
-                                pill(ui, p, None, "No cleanups yet", p.muted, p.inset);
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new("This counts only disk space Ferrite actually deleted in Cleaner, app cache cleanup, privacy cleanup, and duplicate-file deletion. Skipped files, RAM trims, and repair commands do not count.")
-                                .size(11.5)
-                                .color(p.faint),
-                        )
-                        .wrap(),
-                    );
-                    if let Some(error) = &savings_error {
-                        ui.add_space(6.0);
-                        banner(ui, p, Tone::Warning, error);
-                    }
-                });
-
-                ui.add_space(16.0);
-                let tools = [
-                    (
-                        Section::Diagnostics,
-                        IC_DIAGNOSTICS,
-                        "Repair & diagnostics",
-                        "Run DISM, SFC, dxdiag, and Windows Memory Diagnostic without typing flags. Output shows up live as it runs.",
-                        "Open diagnostics",
-                    ),
-                    (
-                        Section::Cleaner,
-                        IC_CLEANER,
-                        "Smart cleanup",
-                        "See how much space temp files and caches are using first. Clean only what you tick, and Ferrite skips locked files.",
-                        "Open cleaner",
-                    ),
-                    (
-                        Section::Processes,
-                        IC_PROCESSES,
-                        "Processes & VirusTotal",
-                        "See what is running, where each .exe lives, and its SHA-256 hash. Send a hash to VirusTotal when you want a second opinion.",
-                        "Open processes",
-                    ),
-                    (
-                        Section::Uninstaller,
-                        IC_APPS,
-                        "Application uninstaller",
-                        "Browse installed apps from every registry view and start the app's own uninstaller.",
-                        "Open uninstaller",
-                    ),
-                    (
-                        Section::Restore,
-                        IC_RESTORE,
-                        "System Restore",
-                        "See Windows restore points, create one before a driver or app change, or go back to an earlier point.",
-                        "Open System Restore",
-                    ),
-                    (
-                        Section::EventLog,
-                        IC_EVENTLOG,
-                        "Event log & reliability",
-                        "Read recent errors and warnings in plain English. See what matters, what is routine, and what to try next.",
-                        "Open event log",
-                    ),
-                ];
-
-                for pair in tools.chunks(2) {
-                    ui.columns(2, |cols| {
-                        for (index, tool) in pair.iter().enumerate() {
-                            if overview_tool_card(
-                                &mut cols[index],
-                                p,
-                                tool.1,
-                                tool.2,
-                                tool.3,
-                                tool.4,
-                            ) {
-                                go = Some(tool.0);
-                            }
+                        if let Some(error) = &telemetry_error {
+                            banner(ui, p, Tone::Warning, error);
+                            ui.add_space(8.0);
                         }
-                    });
-                    ui.add_space(14.0);
-                }
+                        if let Some(error) = &junk_error {
+                            banner(ui, p, Tone::Warning, error);
+                            ui.add_space(8.0);
+                        }
+                        ui.add_space(4.0);
 
-                ui.columns(2, |cols| {
-                    card(&mut cols[0], p, |ui| {
-                        ui.set_min_height(178.0);
-                        ui.horizontal(|ui| {
-                            icon_tile(ui, p, IC_HOME, 30.0);
-                            ui.add(Label::new(
-                                RichText::new("This PC")
-                                    .font(semibold(15.0))
-                                    .color(p.text),
-                            ));
-                        });
-                        ui.add_space(8.0);
-                        info_row(ui, p, "Device", &system.computer_name);
-                        info_row(ui, p, "User", &system.user_name);
-                        let edition = format!("{} {}", system.product_name, system.display_version);
-                        info_row(ui, p, "Edition", edition.trim());
-                        info_row(ui, p, "Build", &system.build);
-                        info_row(
-                            ui,
-                            p,
-                            "Uptime",
-                            &format_duration_short(system.uptime_secs),
-                        );
-                    });
+                        // Row 1: four KPI cards.
+                        ui.columns(4, |cols| {
+                            overview_card(&mut cols[0], p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.set_min_height(98.0);
+                                ui.horizontal(|ui| {
+                                    overview_ring_gauge(ui, p, health.map(|value| value.percent));
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.add(Label::new(
+                                            RichText::new("System health")
+                                                .size(10.5)
+                                                .color(p.muted),
+                                        ));
+                                        let (status, color) = match health {
+                                            Some(value) => match value.rating {
+                                                overview::SystemHealthRating::Healthy => {
+                                                    (value.rating.label(), p.success)
+                                                }
+                                                overview::SystemHealthRating::NeedsAttention => {
+                                                    (value.rating.label(), p.warning)
+                                                }
+                                                overview::SystemHealthRating::AtRisk => {
+                                                    (value.rating.label(), p.danger)
+                                                }
+                                            },
+                                            None => ("Not run", p.muted),
+                                        };
+                                        ui.add(Label::new(
+                                            RichText::new(status)
+                                                .font(semibold(12.5))
+                                                .color(color),
+                                        ));
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(overview_health_subtext(
+                                                    &integrity,
+                                                    drive_health,
+                                                    junk_loading,
+                                                ))
+                                                .size(9.5)
+                                                .color(p.faint),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                            });
 
-                    card(&mut cols[1], p, |ui| {
-                        ui.set_min_height(178.0);
-                        ui.horizontal(|ui| {
-                            icon_tile(ui, p, IC_SHIELD, 30.0);
-                            ui.add(Label::new(
-                                RichText::new("Small and private")
-                                    .font(semibold(15.0))
-                                    .color(p.text),
-                            ));
-                        });
-                        ui.add_space(8.0);
-                        for text in [
-                            "No ads, telemetry, or background service.",
-                            "VirusTotal checks send only a SHA-256 hash, and only when you ask.",
-                            "Cleanup measures first and skips files that are locked or in use.",
-                            "Your VirusTotal API key stays in Windows Credential Manager.",
-                        ] {
-                            ui.horizontal(|ui| {
+                            overview_card(&mut cols[1], p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.set_min_height(98.0);
                                 ui.add(Label::new(
-                                    RichText::new(IC_CHECK)
-                                        .font(icon_font(12.0))
-                                        .color(p.success),
+                                    RichText::new("CPU usage").size(10.5).color(p.muted),
                                 ));
+                                let usage = sample
+                                    .as_ref()
+                                    .and_then(|sample| sample.cpu.usage_percent);
+                                let ghz = sample.as_ref().and_then(|sample| sample.cpu.ghz);
+                                ui.horizontal(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new(match usage {
+                                            Some(value) => format!("{value:.0}%"),
+                                            None => "—".to_string(),
+                                        })
+                                        .font(semibold(21.0))
+                                        .color(p.text),
+                                    ));
+                                    ui.add(Label::new(
+                                        RichText::new(match ghz {
+                                            Some(value) => format!("{value:.1} GHz"),
+                                            None => "— GHz".to_string(),
+                                        })
+                                        .size(10.5)
+                                        .color(p.muted),
+                                    ));
+                                });
+                                overview_sparkline(
+                                    ui,
+                                    p,
+                                    &cpu_history,
+                                    telemetry_error.is_some(),
+                                );
+                                ui.add_space(2.0);
+                                let cpu = sample.as_ref().map(|sample| &sample.cpu);
+                                let temp = cpu
+                                    .and_then(|cpu| cpu.temperature_c)
+                                    .map(|value| format!("{value} °C"))
+                                    .unwrap_or_else(|| "Temp n/a".to_string());
+                                let threads = cpu
+                                    .and_then(|cpu| cpu.logical_threads)
+                                    .map(|value| format!("{value} threads"))
+                                    .unwrap_or_else(|| "Threads —".to_string());
                                 ui.add(
-                                    Label::new(RichText::new(text).size(12.5).color(p.muted))
+                                    Label::new(
+                                        RichText::new(format!("{temp} · {threads}"))
+                                            .size(9.8)
+                                            .color(p.faint),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                            overview_card(&mut cols[2], p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.set_min_height(98.0);
+                                ui.add(Label::new(
+                                    RichText::new("Memory (RAM)").size(10.5).color(p.muted),
+                                ));
+                                let ram = sample.as_ref().map(|sample| &sample.ram);
+                                let used_percent = ram
+                                    .filter(|ram| ram.total_bytes > 0)
+                                    .map(|ram| ram.used_percent);
+                                ui.horizontal(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new(match used_percent {
+                                            Some(value) => format!("{value:.0}%"),
+                                            None => "—".to_string(),
+                                        })
+                                        .font(semibold(21.0))
+                                        .color(p.text),
+                                    ));
+                                    ui.add(Label::new(
+                                        RichText::new(overview_ram_amount(ram))
+                                            .size(10.0)
+                                            .color(p.muted),
+                                    ));
+                                });
+                                ui.add_space(6.0);
+                                overview_progress_bar(
+                                    ui,
+                                    p,
+                                    used_percent.map(|value| value / 100.0).unwrap_or(0.0),
+                                    overview_warm_start(p),
+                                    rgb(0xF5A623),
+                                );
+                                ui.add_space(6.0);
+                                let footer = ram.map(overview_ram_footer).unwrap_or_else(|| {
+                                    if telemetry_error.is_some() {
+                                        "Memory details unavailable".to_string()
+                                    } else {
+                                        "Reading memory details…".to_string()
+                                    }
+                                });
+                                ui.add(
+                                    Label::new(RichText::new(footer).size(9.8).color(p.faint))
                                         .wrap(),
                                 );
                             });
-                            ui.add_space(2.0);
-                        }
+
+                            overview_card(&mut cols[3], p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.set_min_height(98.0);
+                                let storage = sample.as_ref().map(|sample| &sample.storage);
+                                let drive = storage
+                                    .map(|storage| storage.drive_letter.as_str())
+                                    .unwrap_or("C:");
+                                ui.horizontal(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("System storage")
+                                            .size(10.5)
+                                            .color(p.muted),
+                                    ));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        overview_badge(ui, p.muted, p.raised, drive);
+                                    });
+                                });
+                                let free = storage.and_then(overview::StorageStats::free_percent);
+                                ui.horizontal(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new(match free {
+                                            Some(value) => format!("{value:.0}%"),
+                                            None => "—".to_string(),
+                                        })
+                                        .font(semibold(21.0))
+                                        .color(p.text),
+                                    ));
+                                    ui.add(Label::new(
+                                        RichText::new("Free").size(10.0).color(p.muted),
+                                    ));
+                                });
+                                ui.add_space(6.0);
+                                overview_progress_bar(
+                                    ui,
+                                    p,
+                                    storage
+                                        .and_then(overview::StorageStats::used_fraction)
+                                        .unwrap_or(0.0),
+                                    overview_cyan_color(p),
+                                    lerp_color(overview_cyan_color(p), Color32::WHITE, 0.25),
+                                );
+                                ui.add_space(6.0);
+                                let footer = storage
+                                    .filter(|storage| storage.total_bytes > 0)
+                                    .map(|storage| {
+                                        format!(
+                                            "{} used / {} · {}",
+                                            format_bytes(storage.used_bytes()),
+                                            format_bytes(storage.total_bytes),
+                                            overview_drive_status(drive_health, junk_loading)
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if telemetry_error.is_some() {
+                                            "Drive usage unavailable".to_string()
+                                        } else {
+                                            "Checking drive usage…".to_string()
+                                        }
+                                    });
+                                ui.add(
+                                    Label::new(RichText::new(footer).size(9.8).color(p.faint))
+                                        .wrap(),
+                                );
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Row 2: asymmetric 60/40 split.
+                        let gap = 12.0;
+                        let available = ui.available_width();
+                        let left_width = ((available - gap) * 0.60).max(280.0);
+                        let right_width = (available - gap - left_width).max(220.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_width, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_min_width(left_width);
+                                    ui.set_max_width(left_width);
+                                    overview_card(ui, p, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.set_min_height(204.0);
+                                        ui.horizontal(|ui| {
+                                            overview_section_header(
+                                                ui,
+                                                p,
+                                                IC_DIAGNOSTICS,
+                                                "Quick maintenance & repairs",
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    overview_badge(
+                                                        ui,
+                                                        p.muted,
+                                                        p.raised,
+                                                        "Local tools",
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(8.0);
+                                        let tasks = [
+                                            DiagnosticKind::DismRestoreHealth,
+                                            DiagnosticKind::SfcScannow,
+                                            DiagnosticKind::DxDiagExport,
+                                            DiagnosticKind::MemoryDiagnostic,
+                                        ];
+                                        for (row_index, pair) in tasks.chunks(2).enumerate() {
+                                            ui.columns(2, |cols| {
+                                                for (index, kind) in pair.iter().enumerate() {
+                                                    let kind = *kind;
+                                                    let (title, desc, icon) =
+                                                        overview_diag_tile_spec(kind);
+                                                    let (icon_fg, icon_bg) =
+                                                        overview_diag_icon_colors(kind, p);
+                                                    let (badge, badge_fg, badge_bg) =
+                                                        overview_diag_badge(
+                                                            kind,
+                                                            running_kind,
+                                                            diag_results.get(&kind),
+                                                            is_admin,
+                                                            p,
+                                                        );
+                                                    let enabled = running_kind.is_none();
+                                                    let hover = overview_diag_hover(
+                                                        kind,
+                                                        running_kind,
+                                                        diag_results.get(&kind),
+                                                        is_admin,
+                                                    );
+                                                    let response = overview_task_tile(
+                                                        &mut cols[index],
+                                                        p,
+                                                        title,
+                                                        desc,
+                                                        icon,
+                                                        icon_fg,
+                                                        icon_bg,
+                                                        &badge,
+                                                        badge_fg,
+                                                        badge_bg,
+                                                        enabled,
+                                                        &hover,
+                                                    );
+                                                    if response.clicked() {
+                                                        start_kind = Some(kind);
+                                                    }
+                                                }
+                                            });
+                                            if row_index == 0 {
+                                                ui.add_space(8.0);
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "Tiles run the real local task on Diagnostics and stream live output.",
+                                                )
+                                                .size(10.2)
+                                                .color(p.faint),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                },
+                            );
+                            ui.add_space(gap);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(right_width, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_min_width(right_width);
+                                    ui.set_max_width(right_width);
+                                    overview_card(ui, p, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.set_min_height(204.0);
+                                        ui.horizontal(|ui| {
+                                            overview_section_header(
+                                                ui,
+                                                p,
+                                                IC_CLEANER,
+                                                "Disk clutter & junk",
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if junk_loading {
+                                                        ui.add(
+                                                            egui::Spinner::new()
+                                                                .size(12.0)
+                                                                .color(p.accent),
+                                                        );
+                                                        ui.add(Label::new(
+                                                            RichText::new("Scanning…")
+                                                                .size(9.5)
+                                                                .color(p.muted),
+                                                        ));
+                                                    } else if junk.is_some() {
+                                                        overview_badge(
+                                                            ui,
+                                                            p.info,
+                                                            p.info_bg,
+                                                            "Measured",
+                                                        );
+                                                    } else if junk_error.is_some() {
+                                                        overview_badge(
+                                                            ui,
+                                                            p.warning,
+                                                            p.warning_bg,
+                                                            "Scan failed",
+                                                        );
+                                                    } else {
+                                                        overview_badge(
+                                                            ui,
+                                                            p.muted,
+                                                            p.inset,
+                                                            "Not measured",
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(8.0);
+                                        let recoverable =
+                                            junk.as_ref().map(|junk| junk.total_bytes());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(Label::new(
+                                                RichText::new(format_bytes(
+                                                    savings_total.bytes_freed,
+                                                ))
+                                                .font(semibold(18.0))
+                                                .color(p.text),
+                                            ));
+                                            ui.add(Label::new(
+                                                RichText::new("freed total")
+                                                    .size(10.5)
+                                                    .color(p.muted),
+                                            ));
+                                            ui.add(Label::new(
+                                                RichText::new("·").size(12.0).color(p.faint),
+                                            ));
+                                            ui.add(Label::new(
+                                                RichText::new(match recoverable {
+                                                    Some(bytes) => format_bytes(bytes),
+                                                    None => "—".to_string(),
+                                                })
+                                                .font(semibold(18.0))
+                                                .color(overview_accent_color(p)),
+                                            ));
+                                            ui.add(Label::new(
+                                                RichText::new("recoverable")
+                                                    .size(10.5)
+                                                    .color(p.muted),
+                                            ));
+                                        });
+                                        ui.add_space(8.0);
+                                        let temp_bytes =
+                                            junk.as_ref().map(|junk| junk.temp_bytes);
+                                        let shader_bytes =
+                                            junk.as_ref().map(|junk| junk.shader_bytes);
+                                        let log_bytes =
+                                            junk.as_ref().map(|junk| junk.log_cache_bytes);
+                                        overview_stacked_bar(
+                                            ui,
+                                            p,
+                                            &[
+                                                (
+                                                    temp_bytes.unwrap_or(0),
+                                                    overview_accent_color(p),
+                                                ),
+                                                (shader_bytes.unwrap_or(0), rgb(0xF5A623)),
+                                                (
+                                                    log_bytes.unwrap_or(0),
+                                                    overview_cyan_color(p),
+                                                ),
+                                            ],
+                                        );
+                                        ui.add_space(5.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            overview_legend(
+                                                ui,
+                                                p,
+                                                overview_accent_color(p),
+                                                &overview_junk_legend_text("Temp", temp_bytes),
+                                            );
+                                            overview_legend(
+                                                ui,
+                                                p,
+                                                rgb(0xF5A623),
+                                                &overview_junk_legend_text(
+                                                    "Shader",
+                                                    shader_bytes,
+                                                ),
+                                            );
+                                            overview_legend(
+                                                ui,
+                                                p,
+                                                overview_cyan_color(p),
+                                                &overview_junk_legend_text(
+                                                    "Logs/Cache",
+                                                    log_bytes,
+                                                ),
+                                            );
+                                        });
+                                        ui.add_space(10.0);
+                                        if overview_primary_cta(
+                                            ui,
+                                            p,
+                                            "Open Cleaner to clean",
+                                        )
+                                        .on_hover_text(
+                                            "Opens Cleaner with your saved picks. Cleaner measures first and asks before deleting.",
+                                        )
+                                        .clicked()
+                                        {
+                                            go = Some(Section::Cleaner);
+                                        }
+                                        ui.add_space(6.0);
+                                        let foot = overview_junk_footnote(junk.as_ref(), junk_loading);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(foot).size(9.8).color(p.faint),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if let Some(error) = &savings_error {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(error)
+                                                        .size(9.8)
+                                                        .color(p.warning),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Row 3: process and security table.
+                        overview_card(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                overview_section_header(
+                                    ui,
+                                    p,
+                                    IC_PROCESSES,
+                                    "Processes & security",
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Open Processes",
+                                        ButtonKind::Secondary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        go = Some(Section::Processes);
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            if monitor_failed && !process_rows.is_empty() {
+                                banner(
+                                    ui,
+                                    p,
+                                    Tone::Warning,
+                                    "The process monitor stopped. Showing the last sample; open Processes and press Refresh to try again.",
+                                );
+                                ui.add_space(8.0);
+                            }
+                            if process_rows.is_empty() {
+                                if monitor_failed {
+                                    inset_frame(ui, p, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "The process list is unavailable right now. Open Processes and press Refresh to try again.",
+                                                )
+                                                .size(11.5)
+                                                .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                                        ui.add(Label::new(
+                                            RichText::new("Reading running processes…")
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        ));
+                                    });
+                                }
+                            } else {
+                                let table = TableBuilder::new(ui)
+                                    .id_salt("overview_process_table")
+                                    .striped(false)
+                                    .sense(Sense::click())
+                                    .cell_layout(Layout::left_to_right(Align::Center))
+                                    .column(Column::remainder().at_least(140.0).clip(true))
+                                    .column(Column::initial(64.0).at_least(52.0).clip(true))
+                                    .column(Column::initial(68.0).at_least(52.0).clip(true))
+                                    .column(Column::initial(86.0).at_least(68.0).clip(true))
+                                    .column(Column::initial(176.0).at_least(140.0).clip(true))
+                                    .auto_shrink([false, true]);
+                                let table = table.header(26.0, |mut header| {
+                                    for title in
+                                        ["PROCESS", "PID", "CPU", "RAM", "VIRUSTOTAL STATUS"]
+                                    {
+                                        header.col(|ui| {
+                                            ui.add(Label::new(
+                                                RichText::new(title)
+                                                    .font(semibold(10.0))
+                                                    .color(p.muted),
+                                            ));
+                                        });
+                                    }
+                                });
+                                table.body(|body| {
+                                    body.rows(30.0, process_rows.len(), |mut row| {
+                                        let item = &process_rows[row.index()];
+                                        row.col(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&item.name)
+                                                        .size(12.0)
+                                                        .color(p.text),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(item.pid.to_string())
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(p.muted),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(match item.cpu_percent {
+                                                        Some(value) => format!("{value:.1}%"),
+                                                        None => "—".to_string(),
+                                                    })
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.text_soft),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(match item.ram_bytes {
+                                                        Some(bytes) => format_bytes(bytes),
+                                                        None => "—".to_string(),
+                                                    })
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.text_soft),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            let response = overview_vt_pill(
+                                                ui,
+                                                p,
+                                                &item.vt_text,
+                                                item.vt_tone,
+                                            );
+                                            if let Some(hover) = &item.vt_hover {
+                                                response.on_hover_text(hover.as_str());
+                                            }
+                                        });
+                                        let response = row.response();
+                                        if response.clicked() {
+                                            open_process = Some(item.key.clone());
+                                        }
+                                    });
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        "VirusTotal lookups send only a SHA-256 hash, with your own API key, and only when you ask for a check on the Processes page. A status stays Not checked until then.",
+                                    )
+                                    .size(10.2)
+                                    .color(p.faint),
+                                )
+                                .wrap(),
+                            );
+                        });
                     });
-                });
-                ui.add_space(8.0);
             });
 
         if refresh_system {
             self.system = winutil::system_summary();
-            self.set_global_notice(Notice::info("System summary refreshed."));
+            self.global_notice = Some((
+                Notice::info("System summary refreshed."),
+                Instant::now(),
+            ));
+        }
+        if refresh_overview {
+            self.refresh_overview_data();
+            self.global_notice = Some((
+                Notice::info("Refreshing live telemetry and junk scan."),
+                Instant::now(),
+            ));
+        }
+        if let Some(kind) = start_kind {
+            self.start_diag(kind, ctx);
+        }
+        if let Some(key) = open_process {
+            self.processes.selected_key = Some(key);
+            go = Some(Section::Processes);
         }
         if let Some(section) = go {
             self.section = section;
+            self.global_notice = None;
         }
     }
 
@@ -7307,7 +9238,9 @@ impl FerriteApp {
     }
 
     fn page_processes(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Palette) {
-        if self.processes.rx.is_none() && !self.processes.monitor_failed {
+        let needs_monitor = (self.processes.rx.is_none() && !self.processes.monitor_failed)
+            || (self.processes.rx.is_some() && !self.processes.monitor_full);
+        if needs_monitor {
             self.start_process_monitor();
         }
         let ready_count = self
@@ -8841,13 +10774,14 @@ impl FerriteApp {
                         self.files.large_roots.clear();
                         self.files.usage_expanded.clear();
                         self.files.usage_selected = None;
+                        self.files.reset_usage_view();
                         self.files.notice = None;
                         self.files.scan_options_open = true;
                     }
                 }
                 ui.add(
                     Label::new(
-                                                    RichText::new("Pick one whole drive. Delete folder stays off for whole-drive scans. On an NTFS drive, running Ferrite as administrator uses the fast Master File Table (MFT) scan.")
+                                                    RichText::new("Pick one whole drive. Right-click a folder to delete it after you confirm; the drive root stays protected. On an NTFS drive, running Ferrite as administrator uses the fast Master File Table (MFT) scan.")
                             .size(11.5)
                             .color(p.muted),
                     )
@@ -8880,7 +10814,7 @@ impl FerriteApp {
                     });
                     ui.add(
                         Label::new(
-                            RichText::new("Scans one whole drive at a time and reads metadata only: every file counts toward the folder map, with no minimum file size. Right-click a folder or block to open it in File Explorer, copy its path, or go up one level.")
+                            RichText::new("Scans one whole drive at a time and reads metadata only: every file counts toward the folder map, with no minimum file size. Right-click the map for folder actions such as Open folder, Show in File Explorer, Copy folder path, Up one folder, and Delete folder.")
                                 .size(11.5)
                                 .color(p.faint),
                         )
@@ -9113,6 +11047,14 @@ impl FerriteApp {
         let drive_labels = self.files.drive_labels.clone();
         let mut selected_drive = self.files.selected_drive.clone();
         let mut drive_changed = false;
+        let mut folder_copied = false;
+        let mut map_maximized = self.files.map_maximized;
+        let mut map_fraction = self.files.map_fraction;
+        let mut map_key_target = self.files.map_key_target.clone();
+        let mut treemap_cache = std::mem::take(&mut self.files.treemap_cache);
+        let mut tree_scroll_selected = self.files.tree_scroll_selected;
+        let mut pending_confirm: Option<FilesConfirm> = None;
+        let files_busy = self.files.busy;
 
         // While the scan card is expanded (Change clicked), the results step
         // aside so the options card and its message fit at the minimum window
@@ -9126,57 +11068,157 @@ impl FerriteApp {
                 .is_some_and(|usage| !usage.roots.is_empty());
         if pinned_map {
             if let Some(usage) = self.files.usage.as_ref() {
-                usage_toolbar(
+                let focus_search = ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                });
+                let toolbar = usage_toolbar(
                     ui,
                     p,
                     usage,
                     &drives,
                     &drive_labels,
                     &mut selected_drive,
-                    self.files.busy,
+                    files_busy,
+                    &mut self.files.usage_search,
+                    self.files.usage_revision,
+                    focus_search,
                 );
+                if let Some(path) = toolbar.jump {
+                    usage_expand_to(&usage.roots, &path, &mut usage_expanded);
+                    usage_selected = Some(path);
+                    tree_scroll_selected = true;
+                }
                 ui.add_space(6.0);
-                let avail_h = (ui.available_height() - 12.0).max(0.0);
-                let chrome_h = 64.0_f32;
-                let usable = (avail_h - chrome_h).max(80.0);
-                let treemap_h = (usable * 0.42)
-                    .clamp(60.0, 240.0)
-                    .min((usable - 50.0).max(50.0));
-                let tree_h = (usable - treemap_h).max(50.0);
-                let header_top = ui.cursor().top();
-                usage_tree_header(ui, p);
-                let header_h = (ui.cursor().top() - header_top).max(0.0);
-                let rows_h = (tree_h - header_h).max(40.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), rows_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_min_height(rows_h);
-                        ui.set_max_height(rows_h);
-                        ScrollArea::vertical()
-                            .id_salt("files_tree_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                usage_tree_rows(
-                                    ui,
-                                    p,
-                                    usage,
-                                    &mut usage_selected,
-                                    &mut usage_expanded,
-                                    &mut open_file,
-                                );
-                            });
-                    },
-                );
-                ui.add_space(4.0);
-                usage_map_panel(
+                let content_h = (ui.available_height() - 10.0).max(140.0);
+                let splitter_h = 10.0_f32;
+                let usable = (content_h - splitter_h).max(120.0);
+                let split_usable = (usable - MAP_PANEL_CHROME).max(1.0);
+                let min_map_h = (MAP_PANEL_CHROME + MIN_MAP_DRAW_HEIGHT).min(usable);
+                let max_map_h = (usable - MIN_TREE_HEIGHT).max(min_map_h).min(usable);
+                let (tree_h, map_h) = if map_maximized {
+                    (0.0, content_h)
+                } else {
+                    let shown_map_h = (MAP_PANEL_CHROME + split_usable * map_fraction)
+                        .clamp(min_map_h, max_map_h);
+                    ((usable - shown_map_h).max(0.0), shown_map_h)
+                };
+                if !map_maximized {
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, tree_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_height(tree_h);
+                            ui.set_max_height(tree_h);
+                            let header_top = ui.cursor().top();
+                            usage_tree_header(ui, p);
+                            let header_h = (ui.cursor().top() - header_top).max(0.0);
+                            // Keep the scanned drive row pinned above the
+                            // scrolling child rows so the top level stays in view.
+                            let root_top = ui.cursor().top();
+                            usage_tree_rows(
+                                ui,
+                                p,
+                                usage,
+                                &mut usage_selected,
+                                &mut usage_expanded,
+                                &mut open_file,
+                                &mut pending_confirm,
+                                files_busy,
+                                &mut tree_scroll_selected,
+                                true,
+                            );
+                            let root_h = (ui.cursor().top() - root_top).max(0.0);
+                            let rows_h = (tree_h - header_h - root_h).max(0.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), rows_h),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_height(rows_h);
+                                    ui.set_max_height(rows_h);
+                                    ScrollArea::vertical()
+                                        .id_salt("files_tree_scroll")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            usage_tree_rows(
+                                                ui,
+                                                p,
+                                                usage,
+                                                &mut usage_selected,
+                                                &mut usage_expanded,
+                                                &mut open_file,
+                                                &mut pending_confirm,
+                                                files_busy,
+                                                &mut tree_scroll_selected,
+                                                false,
+                                            );
+                                        });
+                                },
+                            );
+                        },
+                    );
+                    let (splitter_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), splitter_h),
+                        Sense::hover(),
+                    );
+                    let splitter = ui.interact(
+                        splitter_rect,
+                        ui.id().with("files_map_splitter"),
+                        Sense::click_and_drag(),
+                    );
+                    if splitter.hovered() || splitter.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                    }
+                    if splitter.dragged() {
+                        let delta = splitter.drag_delta().y;
+                        if delta != 0.0 {
+                            let next = (map_h + delta).clamp(min_map_h, max_map_h);
+                            map_fraction =
+                                ((next - MAP_PANEL_CHROME) / split_usable).clamp(0.0, 1.0);
+                        }
+                    }
+                    if splitter.double_clicked() {
+                        map_fraction = DEFAULT_MAP_FRACTION;
+                    }
+                    let bar_color = if splitter.dragged() || splitter.hovered() {
+                        p.accent_bright
+                    } else {
+                        p.border_strong
+                    };
+                    let bar = Rect::from_center_size(splitter_rect.center(), egui::vec2(42.0, 4.0));
+                    ui.painter().rect_filled(bar, Rounding::same(2.0), bar_color);
+                    let _ = splitter.on_hover_text(
+                        "Drag to resize the folder map. Double-click to reset.",
+                    );
+                }
+                let selected_before_panel = usage_selected.clone();
+                let panel = usage_map_panel(
                     ui,
                     p,
                     usage,
                     &mut usage_selected,
                     &mut usage_expanded,
-                    treemap_h,
+                    map_h,
+                    &mut treemap_cache,
+                    self.files.usage_revision,
+                    &mut map_key_target,
+                    map_maximized,
+                    &mut open_file,
+                    !toolbar.search_had_focus,
+                    files_busy,
                 );
+                if panel.toggle_maximize {
+                    map_maximized = !map_maximized;
+                }
+                if panel.copied {
+                    folder_copied = true;
+                }
+                if let Some(confirm) = panel.delete_folder {
+                    pending_confirm = Some(confirm);
+                }
+                if usage_selected != selected_before_panel {
+                    tree_scroll_selected = true;
+                }
             }
         } else {
         ScrollArea::vertical()
@@ -9454,6 +11496,19 @@ impl FerriteApp {
         }
         self.files.usage_expanded = usage_expanded;
         self.files.usage_selected = usage_selected;
+        self.files.map_maximized = map_maximized;
+        self.files.map_fraction = map_fraction;
+        self.files.map_key_target = map_key_target;
+        self.files.treemap_cache = treemap_cache;
+        self.files.tree_scroll_selected = tree_scroll_selected;
+        if folder_copied {
+            self.files.notice = Some(Notice::info("Folder path copied to the clipboard."));
+        }
+        if let Some(confirm) = pending_confirm {
+            if !self.files.busy {
+                self.files.confirm = Some(confirm);
+            }
+        }
 
         if let Some(path) = open_file {
             if let Err(message) = reveal_in_explorer(&path) {
@@ -9563,12 +11618,28 @@ impl FerriteApp {
                     "Clear caches",
                 )
             }
+            FilesConfirm::DeleteFolder { path, size, files } => (
+                "Delete this folder?",
+                format!(
+                    "Ferrite will permanently delete this folder and its contents ({} files, {}).",
+                    files,
+                    format_bytes(*size)
+                ),
+                vec![path.to_string_lossy().into_owned()],
+                "This cannot be undone. Files in use or locked are skipped. Links are never followed or deleted, and a folder that contains a link stays in place.",
+                "Delete folder",
+            ),
         };
 
+        let window_title = if matches!(&kind, FilesConfirm::DeleteFolder { .. }) {
+            "Confirm folder deletion"
+        } else {
+            "Confirm file cleanup"
+        };
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("Confirm file cleanup")
+        egui::Window::new(window_title)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9615,6 +11686,7 @@ impl FerriteApp {
             match kind {
                 FilesConfirm::DeleteDuplicates => self.start_duplicate_delete(),
                 FilesConfirm::ClearCaches => self.start_cache_clean(),
+                FilesConfirm::DeleteFolder { path, .. } => self.start_folder_delete(path),
             }
         } else if cancel || !open {
             self.files.confirm = None;
@@ -10452,6 +12524,18 @@ impl FerriteApp {
         let admin = self.is_admin;
         let scan_running = self.security.quick_scan_running;
         let scan_stopping = self.security.quick_scan_stopping;
+        let mut exclusion_pick = false;
+        let mut exclusion_load = false;
+        let mut exclusion_add: Option<String> = None;
+        let mut exclusion_remove: Option<String> = None;
+        if admin
+            && !self.security.exclusion_loaded
+            && !self.security.exclusion_loading
+            && !self.security.exclusion_busy
+        {
+            self.security.exclusion_loaded = true;
+            self.start_exclusions_load();
+        }
 
         page_context_menu(ui, "security_page", |ui| {
             let refresh = menu_item(ui, "Refresh security checks", !loading);
@@ -10519,7 +12603,7 @@ impl FerriteApp {
         ui.add_space(8.0);
         ui.add(
             Label::new(
-                RichText::new("Checks these Windows settings on this PC: Microsoft Defender, Windows Firewall, Remote Desktop, SMBv1, User Account Control, Secure Boot, Windows Update, and drive encryption. The checks only read them, never change them, and use no network. A quick scan runs only when you click Run quick scan. Quick scans and BitLocker status need Administrator rights.")
+                RichText::new("Checks these Windows settings on this PC: Microsoft Defender, Windows Firewall, Remote Desktop, SMBv1, User Account Control, Secure Boot, Windows Update, and drive encryption. Setting checks only read them and use no network. A quick scan runs only when you click Run quick scan. The Game Folder Defender Exclusion card below can add or remove one folder you choose after confirmation. Quick scans, exclusions, and BitLocker status need Administrator rights.")
                     .size(11.5)
                     .color(p.faint),
             )
@@ -10527,25 +12611,17 @@ impl FerriteApp {
         );
         ui.add_space(10.0);
 
-        if checks.is_empty() {
-            if loading {
-                spinner_message(ui, p, "Checking security settings…");
-            } else {
-                centered_message(
-                    ui,
-                    p,
-                    IC_SHIELD,
-                    "No security results",
-                    "Press Refresh to read the security settings on this PC.",
-                );
-            }
-            return;
-        }
-
+        let mut exclusion_input = self.security.exclusion_input.clone();
+        let exclusions = self.security.exclusions.clone();
+        let exclusion_loading = self.security.exclusion_loading;
+        let exclusion_busy = self.security.exclusion_busy;
+        let exclusion_notice = self.security.exclusion_notice.clone();
+        let exclusion_pick_running = self.security.exclusion_pick_rx.is_some();
         ScrollArea::vertical()
             .id_salt("security_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if has_checks {
                 let (good, attention, unknown) = security::counts(&checks);
                 card(ui, p, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -10688,6 +12764,183 @@ impl FerriteApp {
                         }
                     });
                 });
+                } else {
+                    if loading {
+                        spinner_message(ui, p, "Checking security settings…");
+                    } else {
+                        centered_message(
+                            ui,
+                            p,
+                            IC_SHIELD,
+                            "No security results",
+                            "Press Refresh to read the security settings on this PC. You can still manage the Defender exclusion below.",
+                        );
+                    }
+                    ui.add_space(10.0);
+                }
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("Game Folder Defender Exclusion")
+                                .font(semibold(15.0))
+                                .color(p.text),
+                        ));
+                        pill(ui, p, Some(IC_SHIELD), "User-selected", p.info, p.info_bg);
+                        if !admin {
+                            pill(
+                                ui,
+                                p,
+                                Some(IC_SHIELD),
+                                "Administrator required",
+                                p.warning,
+                                p.warning_bg,
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Adds one folder you choose to Microsoft Defender's exclusion list. Defender will skip scanning files in that folder, so only pick a game folder you trust. Ferrite never adds wildcards or whole drives, and this is the only control on this page that changes a Windows security setting.")
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(notice) = &exclusion_notice {
+                        ui.add_space(8.0);
+                        banner(ui, p, notice.tone, &notice.text);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled(
+                            !exclusion_busy && !exclusion_pick_running,
+                            egui::TextEdit::singleline(&mut exclusion_input)
+                                .hint_text("C:\\Games\\My Game")
+                                .desired_width(360.0),
+                        );
+                        let pick_label = if exclusion_pick_running {
+                            "Opening folder picker…"
+                        } else {
+                            "Browse…"
+                        };
+                        if action_button(
+                            ui,
+                            p,
+                            pick_label,
+                            ButtonKind::Secondary,
+                            !exclusion_busy && !exclusion_pick_running,
+                        )
+                        .on_hover_text("Opens the native Windows folder picker. Pick the game folder you want Defender to skip.")
+                        .clicked()
+                        {
+                            exclusion_pick = true;
+                        }
+                        let can_add = admin
+                            && !exclusion_busy
+                            && !exclusion_pick_running
+                            && !exclusion_input.trim().is_empty();
+                        let add_hint = if !admin {
+                            "Run Ferrite as administrator to change Defender exclusions."
+                        } else if exclusion_input.trim().is_empty() {
+                            "Choose a game folder first."
+                        } else {
+                            "Asks for confirmation, then runs Add-MpPreference for this exact user-selected folder."
+                        };
+                        let add = action_button(ui, p, "Add exclusion", ButtonKind::Primary, can_add);
+                        let add = if can_add {
+                            add.on_hover_text(add_hint)
+                        } else {
+                            add.on_disabled_hover_text(add_hint)
+                        };
+                        if add.clicked() {
+                            exclusion_add = Some(exclusion_input.trim().to_string());
+                        }
+                        if exclusion_busy {
+                            ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                            ui.add(Label::new(
+                                RichText::new("Talking to Microsoft Defender…")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            ));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if !admin {
+                        ui.add(
+                            Label::new(
+                                RichText::new("Run Ferrite as administrator to view or manage Defender exclusions. The folder picker still works, but adding or removing an exclusion needs Administrator rights.")
+                                    .size(11.5)
+                                    .color(p.warning),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(Label::new(
+                                RichText::new("Current Defender exclusions")
+                                    .font(semibold(12.5))
+                                    .color(p.text_soft),
+                            ));
+                            if exclusion_loading {
+                                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                            }
+                            if action_button(
+                                ui,
+                                p,
+                                "Refresh exclusions",
+                                ButtonKind::Ghost,
+                                !exclusion_loading && !exclusion_busy,
+                            )
+                            .clicked()
+                            {
+                                exclusion_load = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if exclusion_loading && exclusions.is_empty() {
+                            ui.add(Label::new(
+                                RichText::new("Reading Defender exclusions…")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            ));
+                        } else if exclusions.is_empty() {
+                            ui.add(Label::new(
+                                RichText::new("No Defender exclusions are configured.")
+                                    .size(11.5)
+                                    .color(p.faint),
+                            ));
+                        } else {
+                            for path in &exclusions {
+                                inset_frame(ui, p, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(path)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.text_soft),
+                                        )
+                                        .selectable(false)
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                    let remove = action_button(
+                                        ui,
+                                        p,
+                                        "Remove…",
+                                        ButtonKind::Secondary,
+                                        !exclusion_busy,
+                                    );
+                                    if remove.clicked() {
+                                        exclusion_remove = Some(path.clone());
+                                    }
+                                });
+                                ui.add_space(5.0);
+                            }
+                        }
+                    }
+                });
                 ui.add_space(10.0);
                 for category in security::SecurityCategory::ALL {
                     let rows: Vec<&security::SecurityCheck> = checks
@@ -10740,11 +12993,1388 @@ impl FerriteApp {
                     ui.add_space(10.0);
                 }
             });
+        self.security.exclusion_input = exclusion_input;
+        if exclusion_pick {
+            self.start_exclusion_pick();
+        }
+        if exclusion_load {
+            self.security.exclusion_loaded = true;
+            self.start_exclusions_load();
+        }
+        if let Some(path) = exclusion_add {
+            self.security.exclusion_confirm = Some(ExclusionConfirm::Add(path));
+        }
+        if let Some(path) = exclusion_remove {
+            self.security.exclusion_confirm = Some(ExclusionConfirm::Remove(path));
+        }
         if run_scan {
             self.start_quick_scan();
         }
         if stop_waiting {
             self.stop_quick_scan();
+        }
+    }
+
+    fn page_hardware(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.hardware.loaded && !self.hardware.loading {
+            self.hardware.loaded = true;
+            self.start_hardware_scan();
+        }
+        let loading = self.hardware.loading;
+        let checks = self.hardware.checks.clone();
+        let mut refresh_clicked = false;
+        page_context_menu(ui, "hardware_page", |ui| {
+            if menu_item(ui, "Refresh hardware checks", !loading).clicked() {
+                refresh_clicked = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, p, "Refresh", ButtonKind::Secondary, !loading).clicked() {
+                refresh_clicked = true;
+            }
+            if loading {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(Label::new(
+                    RichText::new("Running read-only hardware checks…")
+                        .size(12.0)
+                        .color(p.muted),
+                ));
+            }
+        });
+        if let Some(notice) = self.hardware.notice.clone() {
+            ui.add_space(8.0);
+            banner(ui, p, notice.tone, &notice.text);
+        }
+        ui.add_space(8.0);
+        ui.add(
+            Label::new(
+                RichText::new("Read-only hardware audit. Ferrite reads Windows and firmware status but does not change BIOS, hardware, or Windows settings on this page. Results that Windows cannot report show as Unable to verify.")
+                    .size(11.5)
+                    .color(p.faint),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        if refresh_clicked {
+            self.start_hardware_scan();
+        }
+
+        let mut open_url: Option<String> = None;
+        ScrollArea::vertical()
+            .id_salt("hardware_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if checks.is_empty() {
+                    if loading {
+                        spinner_message(ui, p, "Running read-only hardware checks…");
+                    } else {
+                        centered_message(
+                            ui,
+                            p,
+                            IC_RAM,
+                            "No hardware results",
+                            "Press Refresh to run the read-only hardware checks.",
+                        );
+                    }
+                    return;
+                }
+                for check in &checks {
+                    card(ui, p, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(Label::new(
+                                RichText::new(&check.title)
+                                    .font(semibold(15.5))
+                                    .color(p.text),
+                            ));
+                            let (fg, bg, icon) = hardware_badge_style(check.badge, p);
+                            pill(ui, p, Some(icon), check.badge.label(), fg, bg);
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&check.summary)
+                                    .size(13.0)
+                                    .color(p.text_soft),
+                            )
+                            .wrap(),
+                        );
+                        if !check.detail.trim().is_empty() {
+                            ui.add_space(5.0);
+                            inset_frame(ui, p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&check.detail)
+                                            .size(11.5)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        if let Some(tip) = &check.tip {
+                            ui.add_space(6.0);
+                            egui::CollapsingHeader::new(
+                                RichText::new(
+                                    "BIOS tip: enable Above 4G Decoding and Resizable BAR",
+                                )
+                                .font(semibold(12.5))
+                                .color(p.text),
+                            )
+                            .id_salt(format!("hardware_tip_{}", check.id))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(tip).size(12.0).color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        if let Some(url) = &check.action_url {
+                            ui.add_space(6.0);
+                            let open = action_button(
+                                ui,
+                                p,
+                                "Open display settings",
+                                ButtonKind::Primary,
+                                true,
+                            )
+                            .on_hover_text(
+                                "Opens Windows Settings for advanced display settings. If that page is unavailable, Ferrite opens the main Display page.",
+                            );
+                            if open.clicked() {
+                                open_url = Some(url.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+            });
+        if let Some(url) = open_url {
+            let result = if url == hardware_checks::DISPLAY_SETTINGS_ADVANCED_URL {
+                open_display_settings_advanced()
+            } else {
+                open_windows_target(&url)
+            };
+            self.hardware.notice = Some(match result {
+                Ok(()) => Notice::info("Opened Windows display settings."),
+                Err(message) => Notice::error(message),
+            });
+        }
+    }
+
+    fn page_tweaks(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.tweaks.loaded && !self.tweaks.loading {
+            self.tweaks.loaded = true;
+            self.start_tweaks_load();
+        }
+        let admin = self.is_admin;
+        let busy = self.tweaks.busy();
+        let loading = self.tweaks.loading;
+        let protections = self.tweaks.protection.clone();
+        let laptop = self.tweaks.laptop;
+        let active_tab = self.tweaks.tab;
+        let states = self.tweaks.states.clone();
+        let activity = self.tweaks.activity.clone();
+        let plans = self.tweaks.plans.clone();
+        let plans_error = self.tweaks.plans_error.clone();
+        let explorer_needed = self.tweaks.explorer_restart_needed;
+        let busy_action = self.tweaks.busy_action.clone();
+        let log_path = tweaks::activity_log_path();
+        let log_folder = log_path
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let backup_folder = tweaks::backup_dir();
+        let mut refresh = false;
+        let mut tab_click: Option<TweaksTab> = None;
+        let mut confirm: Option<TweakConfirm> = None;
+        let mut direct_action: Option<TweakAction> = None;
+        let mut open_folder: Option<PathBuf> = None;
+        let mut dismiss_explorer = false;
+
+        page_context_menu(ui, "tweaks_page", |ui| {
+            if menu_item(ui, "Refresh tweak states", !busy).clicked() {
+                refresh = true;
+            }
+            if menu_item(ui, "Restart Explorer…", !busy).clicked() {
+                confirm = Some(restart_explorer_confirm());
+            }
+        });
+
+        let sp_off = protections
+            .as_ref()
+            .and_then(|status| status.enabled)
+            == Some(false);
+        let restore_enabled = admin && !busy && !sp_off;
+        let restore_hint = if !admin {
+            "Needs Administrator rights. Run Ferrite as administrator from the sidebar."
+        } else if sp_off {
+            "System Protection is off. Turn it on from System Restore before creating a restore point."
+        } else if busy {
+            "Wait for the current tweak action to finish."
+        } else {
+            "Runs Checkpoint-Computer with the description Ferrite Pre-Tweak and type MODIFY_SETTINGS."
+        };
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, p, "Refresh", ButtonKind::Secondary, !busy).clicked() {
+                refresh = true;
+            }
+            let restore = action_button(
+                ui,
+                p,
+                "Create restore point",
+                ButtonKind::Secondary,
+                restore_enabled,
+            );
+            let restore = if restore_enabled {
+                restore.on_hover_text(restore_hint)
+            } else {
+                restore.on_disabled_hover_text(restore_hint)
+            };
+            if restore.clicked() {
+                confirm = Some(restore_point_confirm());
+            }
+            match &protections {
+                Some(status) => match status.enabled {
+                    Some(true) => pill(
+                        ui,
+                        p,
+                        Some(IC_CHECK),
+                        "System Protection on",
+                        p.success,
+                        p.success_bg,
+                    ),
+                    Some(false) => pill(
+                        ui,
+                        p,
+                        Some(IC_WARN),
+                        "System Protection off",
+                        p.warning,
+                        p.warning_bg,
+                    ),
+                    None => pill(
+                        ui,
+                        p,
+                        Some(IC_INFO),
+                        "System Protection unknown",
+                        p.muted,
+                        p.inset,
+                    ),
+                },
+                None => {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                }
+            }
+        });
+        if let Some(status) = &protections {
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!("System Protection: {}", status.detail))
+                        .size(11.5)
+                        .color(p.faint),
+                )
+                .wrap(),
+            );
+        }
+        if !admin {
+            ui.add_space(6.0);
+            banner(
+                ui,
+                p,
+                Tone::Info,
+                "Some tweaks (Administrator badge) and Create restore point need Administrator rights. Run Ferrite as administrator from the sidebar to use them.",
+            );
+        }
+        if let Some(notice) = self.tweaks.notice.clone() {
+            ui.add_space(8.0);
+            banner(ui, p, notice.tone, &notice.text);
+        }
+        if explorer_needed {
+            ui.add_space(8.0);
+            card(ui, p, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new("Restart Explorer to finish applying the Explorer changes.")
+                                .size(12.5)
+                                .color(p.text_soft),
+                        )
+                        .wrap(),
+                    );
+                    let restart = action_button(
+                        ui,
+                        p,
+                        "Restart Explorer",
+                        ButtonKind::Primary,
+                        !busy,
+                    );
+                    if restart.clicked() {
+                        confirm = Some(restart_explorer_confirm());
+                    }
+                    if action_button(ui, p, "Dismiss", ButtonKind::Ghost, true).clicked() {
+                        dismiss_explorer = true;
+                    }
+                });
+            });
+        }
+        if let Some(label) = &busy_action {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(Label::new(RichText::new(label).size(12.0).color(p.muted)));
+            });
+        } else if loading && !states.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(Label::new(
+                    RichText::new("Refreshing actual Windows state…")
+                        .size(12.0)
+                        .color(p.muted),
+                ));
+            });
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            for tab in TweaksTab::ALL {
+                let kind = if tab == active_tab {
+                    ButtonKind::Tonal
+                } else {
+                    ButtonKind::Ghost
+                };
+                if action_button(ui, p, tab.label(), kind, true).clicked() {
+                    tab_click = Some(tab);
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        ScrollArea::vertical()
+            .id_salt("tweaks_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(active_tab.intro())
+                            .size(11.5)
+                            .color(p.faint),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                if states.is_empty() {
+                    if loading {
+                        spinner_message(ui, p, "Reading actual Windows state…");
+                    } else {
+                        centered_message(
+                            ui,
+                            p,
+                            IC_SETTINGS,
+                            "No tweak states",
+                            "Press Refresh to read the current Windows settings.",
+                        );
+                    }
+                } else {
+                    for def in tweaks::definitions()
+                        .iter()
+                        .filter(|def| def.group == active_tab.group())
+                    {
+                        let state = states.iter().find(|state| state.id == def.id);
+                        let applied = state.map(|state| state.applied).unwrap_or(false);
+                        let can_revert = state.map(|state| state.can_revert).unwrap_or(false);
+                        let state_detail = state
+                            .map(|state| state.detail.as_str())
+                            .unwrap_or("Reading current state…");
+                        card(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(Label::new(
+                                    RichText::new(def.name)
+                                        .font(semibold(14.5))
+                                        .color(p.text),
+                                ));
+                                if def.badges.admin {
+                                    pill(ui, p, Some(IC_SHIELD), "Administrator", p.info, p.info_bg);
+                                }
+                                if def.badges.reboot {
+                                    pill(ui, p, None, "Reboot", p.warning, p.warning_bg);
+                                }
+                                if def.badges.explorer_restart {
+                                    pill(ui, p, None, "Explorer restart", p.info, p.info_bg);
+                                }
+                                if def.badges.desktop_only {
+                                    if laptop {
+                                        pill(
+                                            ui,
+                                            p,
+                                            Some(IC_WARN),
+                                            "Desktop only · laptop/battery detected",
+                                            p.warning,
+                                            p.warning_bg,
+                                        );
+                                    } else {
+                                        pill(ui, p, None, "Desktop only", p.muted, p.inset);
+                                    }
+                                }
+                            });
+                            ui.add_space(3.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(def.description)
+                                        .size(12.5)
+                                        .color(p.text_soft),
+                                )
+                                .wrap(),
+                            );
+                            if let Some(note) = def.note {
+                                ui.add_space(2.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(note).size(11.0).color(p.faint),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!(
+                                        "Current state: {} · {}",
+                                        if applied { "Applied" } else { "Not applied" },
+                                        state_detail
+                                    ))
+                                    .size(11.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(7.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let admin_ok = !def.badges.admin || admin;
+                                let desktop_ok = !def.badges.desktop_only || !laptop;
+                                let can_apply = !busy && !applied && admin_ok && desktop_ok;
+                                let apply_hint = if !admin_ok {
+                                    "Needs Administrator rights. Run Ferrite as administrator from the sidebar."
+                                } else if !desktop_ok {
+                                    "Desktop only: this PC reports a laptop or battery."
+                                } else if busy {
+                                    "Wait for the current tweak action to finish."
+                                } else if applied {
+                                    "This tweak is already applied."
+                                } else {
+                                    "Backs up the original state first, then applies the change after confirmation."
+                                };
+                                let apply = action_button(
+                                    ui,
+                                    p,
+                                    if applied { "Applied" } else { "Apply" },
+                                    ButtonKind::Primary,
+                                    can_apply,
+                                );
+                                let apply = if can_apply {
+                                    apply.on_hover_text(apply_hint)
+                                } else {
+                                    apply.on_disabled_hover_text(apply_hint)
+                                };
+                                if apply.clicked() {
+                                    confirm = Some(tweak_apply_confirm(def));
+                                }
+                                let revert = action_button(
+                                    ui,
+                                    p,
+                                    "Revert",
+                                    ButtonKind::Secondary,
+                                    !busy && can_revert,
+                                );
+                                let revert_hint = if !can_revert {
+                                    "No Ferrite backup is available yet. Apply the tweak first to create one."
+                                } else if busy {
+                                    "Wait for the current tweak action to finish."
+                                } else {
+                                    "Reverts to the original state saved in Ferrite's backup. One click; logged to the activity log."
+                                };
+                                let revert = if !busy && can_revert {
+                                    revert.on_hover_text(revert_hint)
+                                } else {
+                                    revert.on_disabled_hover_text(revert_hint)
+                                };
+                                if revert.clicked() {
+                                    direct_action = Some(TweakAction::Revert(def.id.to_string()));
+                                }
+                                if applied {
+                                    pill(ui, p, Some(IC_CHECK), "Applied", p.success, p.success_bg);
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                    }
+
+                    if active_tab == TweaksTab::Enthusiast {
+                        card(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(Label::new(
+                                RichText::new("Power Plan Switcher")
+                                    .font(semibold(15.0))
+                                    .color(p.text),
+                            ));
+                            ui.add_space(4.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new("Lists Windows power plans from powercfg /list and switches the active plan. Unlocking Ultimate Performance creates a hidden plan (needs Administrator). Every switch is logged to the activity log.")
+                                        .size(12.0)
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            if let Some(error) = &plans_error {
+                                banner(ui, p, Tone::Warning, error);
+                                ui.add_space(6.0);
+                            }
+                            if plans.is_empty() {
+                                ui.add(Label::new(
+                                    RichText::new(if loading {
+                                        "Reading power plans…"
+                                    } else {
+                                        "No power plans reported."
+                                    })
+                                    .size(11.5)
+                                    .color(p.faint),
+                                ));
+                            } else {
+                                for plan in &plans {
+                                    inset_frame(ui, p, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(Label::new(
+                                                RichText::new(&plan.name)
+                                                    .font(semibold(13.0))
+                                                    .color(p.text),
+                                            ));
+                                            if plan.active {
+                                                pill(
+                                                    ui,
+                                                    p,
+                                                    Some(IC_CHECK),
+                                                    "Active",
+                                                    p.success,
+                                                    p.success_bg,
+                                                );
+                                            }
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&plan.guid)
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(p.faint),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            if !plan.active {
+                                                let activate = action_button(
+                                                    ui,
+                                                    p,
+                                                    "Activate",
+                                                    ButtonKind::Secondary,
+                                                    !busy,
+                                                )
+                                                .on_hover_text(
+                                                    "Switches the active Windows power plan. Asks for confirmation.",
+                                                );
+                                                if activate.clicked() {
+                                                    confirm = Some(set_power_plan_confirm(plan));
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(5.0);
+                                }
+                            }
+                            ui.add_space(4.0);
+                            let ultimate_guid = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+                            let unlocked = plans
+                                .iter()
+                                .any(|plan| plan.guid.eq_ignore_ascii_case(ultimate_guid));
+                            let unlock_enabled = admin && !busy && !unlocked;
+                            let unlock_hint = if unlocked {
+                                "The Ultimate Performance plan is already in the power plan list."
+                            } else if !admin {
+                                "Needs Administrator rights. Run Ferrite as administrator from the sidebar."
+                            } else if busy {
+                                "Wait for the current tweak action to finish."
+                            } else {
+                                "Runs powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 to create the hidden Ultimate Performance plan."
+                            };
+                            let unlock = action_button(
+                                ui,
+                                p,
+                                if unlocked {
+                                    "Ultimate Performance unlocked"
+                                } else {
+                                    "Unlock Ultimate Performance"
+                                },
+                                ButtonKind::Secondary,
+                                unlock_enabled,
+                            );
+                            let unlock = if unlock_enabled {
+                                unlock.on_hover_text(unlock_hint)
+                            } else {
+                                unlock.on_disabled_hover_text(unlock_hint)
+                            };
+                            if unlock.clicked() {
+                                confirm = Some(unlock_ultimate_confirm());
+                            }
+                            ui.add_space(4.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new("Switching plans needs no reboot. The hidden Ultimate Performance plan usually needs Administrator rights to create.")
+                                        .size(11.0)
+                                        .color(p.faint),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(10.0);
+                    }
+                }
+
+                ui.add_space(4.0);
+                detail_caption(ui, p, "ACTIVITY LOG");
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("Tweak activity")
+                                .font(semibold(14.5))
+                                .color(p.text),
+                        ));
+                        pill(ui, p, None, "Applied & reverted", p.info, p.info_bg);
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(match &log_path {
+                                Some(path) => format!(
+                                    "Every applied and reverted tweak, restore point, and power plan change is written to {}",
+                                    path.display()
+                                ),
+                                None => "The activity log path is unavailable on this PC."
+                                    .to_string(),
+                            })
+                            .size(11.5)
+                            .color(p.faint),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(3.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Registry backups with original values are stored in %APPDATA%\\Ferrite\\backups before each change.")
+                                .size(11.5)
+                                .color(p.faint),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(folder) = &log_folder {
+                            if action_button(ui, p, "Open log folder", ButtonKind::Ghost, true)
+                                .clicked()
+                            {
+                                open_folder = Some(folder.clone());
+                            }
+                        }
+                        if let Some(folder) = &backup_folder {
+                            if action_button(
+                                ui,
+                                p,
+                                "Open backups folder",
+                                ButtonKind::Ghost,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                open_folder = Some(folder.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
+                    if activity.is_empty() {
+                        ui.add(Label::new(
+                            RichText::new("No tweak activity logged yet.")
+                                .size(11.5)
+                                .color(p.faint),
+                        ));
+                    } else {
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for line in &activity {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(p.text_soft),
+                                    )
+                                    .selectable(false)
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+            });
+
+        if let Some(tab) = tab_click {
+            self.tweaks.tab = tab;
+        }
+        if dismiss_explorer {
+            self.tweaks.explorer_restart_needed = false;
+        }
+        if let Some(folder) = open_folder {
+            if let Err(message) = winutil::open_path(&folder) {
+                self.tweaks.notice = Some(Notice::error(message));
+            }
+        }
+        if let Some(confirm) = confirm {
+            self.tweaks.confirm = Some(confirm);
+        }
+        if let Some(action) = direct_action {
+            self.start_tweak_action(action);
+        }
+        if refresh {
+            self.start_tweaks_load();
+        }
+    }
+
+    fn page_updates(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.updates.upgrades_loaded && !self.updates.upgrades_loading {
+            self.updates.upgrades_loaded = true;
+            self.start_upgrades_list();
+        }
+        if !self.updates.drivers_loaded && !self.updates.drivers_loading {
+            self.updates.drivers_loaded = true;
+            self.start_gpu_scan();
+        }
+        let upgrades = self.updates.upgrades.clone();
+        let mut selected = self.updates.selected.clone();
+        let drivers = self.updates.drivers.clone();
+        let output = self.updates.output.clone();
+        let winget_found = self.updates.winget_found;
+        let upgrades_loading = self.updates.upgrades_loading;
+        let upgrades_loaded = self.updates.upgrades_loaded;
+        let upgrades_error = self.updates.upgrades_error.clone();
+        let drivers_loading = self.updates.drivers_loading;
+        let drivers_error = self.updates.drivers_error.clone();
+        let update_running = self.updates.update_running;
+        let stopping = self
+            .updates
+            .update_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+        let mut refresh_clicked = false;
+        let mut stop_clicked = false;
+        let mut update_one: Option<String> = None;
+        let mut update_selected = false;
+        let mut open_target: Option<String> = None;
+        let mut pending_confirm: Option<Vec<String>> = None;
+
+        page_context_menu(ui, "updates_page", |ui| {
+            if menu_item(ui, "Refresh software updates", !upgrades_loading && !update_running).clicked() {
+                refresh_clicked = true;
+            }
+            if menu_item(ui, "Refresh GPU driver check", !drivers_loading).clicked() {
+                refresh_clicked = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let refresh_button = action_button(
+                ui,
+                p,
+                "Refresh",
+                ButtonKind::Secondary,
+                !upgrades_loading && !drivers_loading && !update_running,
+            );
+            let refresh_button = if update_running {
+                refresh_button.on_disabled_hover_text("Wait for the current winget update run to finish.")
+            } else {
+                refresh_button
+            };
+            if refresh_button.clicked() {
+                refresh_clicked = true;
+            }
+            let update_selected_button = action_button(
+                ui,
+                p,
+                &format!("Update selected ({})", selected.len()),
+                ButtonKind::Primary,
+                !update_running && !selected.is_empty(),
+            );
+            let update_selected_button = if update_running {
+                update_selected_button
+                    .on_disabled_hover_text("Wait for the current winget update run to finish.")
+            } else if selected.is_empty() {
+                update_selected_button.on_disabled_hover_text("Select at least one app first.")
+            } else {
+                update_selected_button
+                    .on_hover_text("Runs winget upgrade --id <ID> --silent for each selected app and streams output below.")
+            };
+            if update_selected_button.clicked() {
+                update_selected = true;
+            }
+            if update_running {
+                let stop = action_button(
+                    ui,
+                    p,
+                    if stopping { "Stopping…" } else { "Stop" },
+                    ButtonKind::Secondary,
+                    !stopping,
+                );
+                if stop.clicked() {
+                    stop_clicked = true;
+                }
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.add(Label::new(
+                    RichText::new("Running winget upgrade…")
+                        .size(12.0)
+                        .color(p.muted),
+                ));
+            }
+            match winget_found {
+                Some(true) => pill(ui, p, Some(IC_CHECK), "winget found", p.success, p.success_bg),
+                Some(false) => {
+                    pill(ui, p, Some(IC_WARN), "winget not found", p.warning, p.warning_bg)
+                }
+                None => {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    ui.add(Label::new(
+                        RichText::new("Checking winget…").size(12.0).color(p.muted),
+                    ));
+                }
+            }
+        });
+        if let Some(notice) = self.updates.update_notice.clone() {
+            ui.add_space(8.0);
+            banner(ui, p, notice.tone, &notice.text);
+        }
+        if let Some(notice) = upgrades_error.clone() {
+            if winget_found != Some(false) {
+                ui.add_space(8.0);
+                banner(ui, p, Tone::Warning, &notice);
+            }
+        }
+        if let Some(notice) = drivers_error.clone() {
+            ui.add_space(8.0);
+            banner(ui, p, Tone::Warning, &notice);
+        }
+        ui.add_space(10.0);
+        if refresh_clicked {
+            self.start_upgrades_list();
+            self.start_gpu_scan();
+        }
+        if stop_clicked {
+            if let Some(cancel) = &self.updates.update_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+
+        ScrollArea::vertical()
+            .id_salt("updates_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("Software updates via winget")
+                                .font(semibold(15.0))
+                                .color(p.text),
+                        ));
+                        pill(ui, p, None, "Official Windows package manager", p.info, p.info_bg);
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Runs winget upgrade --accept-source-agreements in the background and lists available package updates. Updating an app runs winget upgrade --id <ID> --silent and streams output below. winget covers apps it knows about; Microsoft Store and other apps update separately.")
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if winget_found == Some(false) {
+                        banner(
+                            ui,
+                            p,
+                            Tone::Warning,
+                            "winget was not found on this PC. Install or update App Installer from Microsoft Store, then press Refresh. Ferrite does not install winget or third-party package managers.",
+                        );
+                    } else if upgrades_loading && upgrades.is_empty() {
+                        spinner_message(ui, p, "Reading winget upgrades…");
+                    } else if upgrades.is_empty() && upgrades_loaded && upgrades_error.is_none() {
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new("No winget upgrades available. Apps managed by winget are up to date.")
+                                        .size(12.0)
+                                        .color(p.text_soft),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    } else if !upgrades.is_empty() {
+                        let all_selected = upgrades.iter().all(|entry| selected.contains(&entry.id));
+                        let table = TableBuilder::new(ui)
+                            .id_salt("updates_table")
+                            .striped(false)
+                            .resizable(true)
+                            .cell_layout(Layout::left_to_right(Align::Center))
+                            .column(Column::exact(30.0))
+                            .column(Column::initial(210.0).at_least(130.0).clip(true))
+                            .column(Column::initial(180.0).at_least(110.0).clip(true))
+                            .column(Column::initial(82.0).at_least(58.0).clip(true))
+                            .column(Column::initial(90.0).at_least(58.0).clip(true))
+                            .column(Column::initial(68.0).at_least(52.0).clip(true))
+                            .column(Column::exact(82.0))
+                            .auto_shrink([false, true])
+                            .max_scroll_height(340.0)
+                            .header(28.0, |mut header| {
+                                let mut select_all = all_selected;
+                                header.col(|ui| {
+                                    if copper_checkbox_named(
+                                        ui,
+                                        p,
+                                        &mut select_all,
+                                        true,
+                                        "",
+                                        "Select all updates",
+                                    )
+                                    .changed()
+                                    {
+                                        if select_all {
+                                            for entry in &upgrades {
+                                                selected.insert(entry.id.clone());
+                                            }
+                                        } else {
+                                            for entry in &upgrades {
+                                                selected.remove(&entry.id);
+                                            }
+                                        }
+                                    }
+                                });
+                                header.col(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("App Name")
+                                            .font(semibold(11.5))
+                                            .color(p.text_soft),
+                                    ));
+                                });
+                                header.col(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("ID")
+                                            .font(semibold(11.5))
+                                            .color(p.text_soft),
+                                    ));
+                                });
+                                header.col(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("Current")
+                                            .font(semibold(11.5))
+                                            .color(p.text_soft),
+                                    ));
+                                });
+                                header.col(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("Available")
+                                            .font(semibold(11.5))
+                                            .color(p.text_soft),
+                                    ));
+                                });
+                                header.col(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("Source")
+                                            .font(semibold(11.5))
+                                            .color(p.text_soft),
+                                    ));
+                                });
+                                header.col(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new("Action")
+                                            .font(semibold(11.5))
+                                            .color(p.text_soft),
+                                    ));
+                                });
+                            });
+                        table.body(|body| {
+                            body.rows(36.0, upgrades.len(), |mut row| {
+                                let entry = &upgrades[row.index()];
+                                row.col(|ui| {
+                                    let mut checked = selected.contains(&entry.id);
+                                    if copper_checkbox_named(
+                                        ui,
+                                        p,
+                                        &mut checked,
+                                        true,
+                                        "",
+                                        &format!("Select {}", entry.name),
+                                    )
+                                    .changed()
+                                    {
+                                        if checked {
+                                            selected.insert(entry.id.clone());
+                                        } else {
+                                            selected.remove(&entry.id);
+                                        }
+                                    }
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&entry.name)
+                                                .size(12.5)
+                                                .color(p.text),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(&entry.name);
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&entry.id)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.muted),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(&entry.id);
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&entry.current)
+                                                .size(12.0)
+                                                .color(p.text_soft),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(&entry.current);
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&entry.available)
+                                                .font(semibold(12.0))
+                                                .color(p.accent_bright),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(&entry.available);
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&entry.source)
+                                                .size(11.0)
+                                                .color(p.faint),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(&entry.source);
+                                });
+                                row.col(|ui| {
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Update",
+                                        ButtonKind::Secondary,
+                                        !update_running,
+                                    )
+                                    .clicked()
+                                    {
+                                        update_one = Some(entry.id.clone());
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new("Select an app to update it alone, or tick several apps and use Update selected. Every app asks for confirmation first.")
+                                    .size(11.0)
+                                    .color(p.faint),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if upgrades_loading && !upgrades.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                            ui.add(Label::new(
+                                RichText::new("Refreshing winget upgrades…")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            ));
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+
+                if update_running || !output.is_empty() {
+                    detail_caption(ui, p, "WINGET OUTPUT");
+                    card(ui, p, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(Label::new(
+                                RichText::new("Live winget output")
+                                    .font(semibold(14.0))
+                                    .color(p.text),
+                            ));
+                            if update_running {
+                                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                                ui.add(Label::new(
+                                    RichText::new("Updating in the background…")
+                                        .size(12.0)
+                                        .color(p.muted),
+                                ));
+                            }
+                        });
+                        ui.add_space(5.0);
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if output.is_empty() {
+                                ui.add(Label::new(
+                                    RichText::new("Waiting for winget output…")
+                                        .size(11.5)
+                                        .color(p.faint),
+                                ));
+                            }
+                            ScrollArea::vertical()
+                                .id_salt("winget_output_scroll")
+                                .max_height(230.0)
+                                .stick_to_bottom(true)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for line in &output {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(p.text_soft),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(10.0);
+                }
+
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("GPU & chipset driver age check")
+                                .font(semibold(15.0))
+                                .color(p.text),
+                        ));
+                        pill(ui, p, None, "Official sources only", p.info, p.info_bg);
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Reads display adapters from Win32_VideoController (name, driver version, and DriverDate). A driver older than 90 days gets a notice. Use the official vendor pages below or Windows Update optional updates; Ferrite never downloads or installs drivers.")
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if drivers_loading && drivers.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                            ui.add(Label::new(
+                                RichText::new("Checking GPU driver dates…")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            ));
+                        });
+                    } else if drivers.is_empty() {
+                        ui.add(Label::new(
+                            RichText::new("No display adapters were reported. Press Refresh to try again.")
+                                .size(12.0)
+                                .color(p.faint),
+                        ));
+                    } else {
+                        let old_count = drivers.iter().filter(|driver| driver.needs_attention).count();
+                        if old_count > 0 {
+                            banner(
+                                ui,
+                                p,
+                                Tone::Warning,
+                                &format!(
+                                    "{old_count} GPU driver{} older than 90 days. Check the official vendor page or Windows Update optional updates for a newer driver.",
+                                    if old_count == 1 { " is" } else { "s are" }
+                                ),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        for driver in &drivers {
+                            inset_frame(ui, p, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(Label::new(
+                                        RichText::new(&driver.name)
+                                            .font(semibold(13.5))
+                                            .color(p.text),
+                                    ));
+                                    if driver.needs_attention {
+                                        pill(
+                                            ui,
+                                            p,
+                                            Some(IC_WARN),
+                                            "Older than 90 days",
+                                            p.warning,
+                                            p.warning_bg,
+                                        );
+                                    } else if driver.age_days.is_some() {
+                                        pill(
+                                            ui,
+                                            p,
+                                            Some(IC_CHECK),
+                                            "Within 90 days",
+                                            p.success,
+                                            p.success_bg,
+                                        );
+                                    } else {
+                                        pill(ui, p, None, "Date unknown", p.muted, p.inset);
+                                    }
+                                });
+                                let version = if driver.driver_version.trim().is_empty() {
+                                    "unknown".to_string()
+                                } else {
+                                    driver.driver_version.clone()
+                                };
+                                let date = driver
+                                    .driver_date
+                                    .clone()
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let age = driver
+                                    .age_days
+                                    .map(|days| format!("{days} day{}", if days == 1 { "" } else { "s" }))
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                ui.add(Label::new(
+                                    RichText::new(format!(
+                                        "Driver {version} · Date {date} · Age {age}"
+                                    ))
+                                    .size(11.5)
+                                    .color(p.muted),
+                                ).wrap());
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    if drivers_loading && !drivers.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                            ui.add(Label::new(
+                                RichText::new("Refreshing GPU driver dates…")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            ));
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Laptop makers may ship newer drivers through their own support app or Windows Update. The vendor pages open in your browser; nothing is downloaded by Ferrite.")
+                                .size(11.0)
+                                .color(p.faint),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(7.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if action_button(ui, p, "NVIDIA drivers", ButtonKind::Secondary, true)
+                            .on_hover_text("Opens the official NVIDIA driver download page.")
+                            .clicked()
+                        {
+                            open_target = Some(updates::NVIDIA_DOWNLOADS_URL.to_string());
+                        }
+                        if action_button(ui, p, "AMD drivers", ButtonKind::Secondary, true)
+                            .on_hover_text("Opens the official AMD support page.")
+                            .clicked()
+                        {
+                            open_target = Some(updates::AMD_DOWNLOADS_URL.to_string());
+                        }
+                        if action_button(ui, p, "Intel drivers", ButtonKind::Secondary, true)
+                            .on_hover_text("Opens the official Intel download center.")
+                            .clicked()
+                        {
+                            open_target = Some(updates::INTEL_DOWNLOADS_URL.to_string());
+                        }
+                        if action_button(
+                            ui,
+                            p,
+                            "Windows Update optional updates",
+                            ButtonKind::Primary,
+                            true,
+                        )
+                        .on_hover_text("Opens Windows Settings for optional updates, including optional drivers.")
+                        .clicked()
+                        {
+                            open_target = Some(updates::WINDOWS_OPTIONAL_UPDATES_URL.to_string());
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+            });
+
+        self.updates.selected = selected;
+        if update_selected && !update_running {
+            let mut ids: Vec<String> = self.updates.selected.iter().cloned().collect();
+            ids.sort();
+            if !ids.is_empty() {
+                pending_confirm = Some(ids);
+            }
+        }
+        if let Some(id) = update_one {
+            if !update_running {
+                pending_confirm = Some(vec![id]);
+            }
+        }
+        if let Some(ids) = pending_confirm {
+            self.updates.confirm_ids = Some(ids);
+        }
+        if let Some(target) = open_target {
+            self.updates.update_notice = Some(match open_windows_target(&target) {
+                Ok(()) => {
+                    if target.starts_with("ms-settings:") {
+                        Notice::info("Opened Windows Update optional updates.")
+                    } else {
+                        Notice::info("Opened the official driver page in your browser.")
+                    }
+                }
+                Err(message) => Notice::error(message),
+            });
         }
     }
 
@@ -12648,6 +16278,17 @@ impl FerriteApp {
             if menu_item(ui, "Flush DNS cache", !nic_busy).clicked() {
                 request_action = Some(NicAction::FlushDns);
             }
+            let reset_winsock = menu_item(ui, "Reset Winsock catalog", admin && !nic_busy);
+            let reset_winsock = if admin && !nic_busy {
+                reset_winsock.on_hover_text("Runs netsh winsock reset. Requires Administrator and a restart.")
+            } else {
+                reset_winsock.on_disabled_hover_text(
+                    "Needs Administrator rights. Run as administrator from the sidebar.",
+                )
+            };
+            if reset_winsock.clicked() {
+                request_action = Some(NicAction::ResetWinsock);
+            }
             let can_modify = admin && !nic_busy;
             let modify_hint = "Needs Administrator rights. Run as administrator from the top bar.";
             let apply = menu_item(ui, "Apply low-latency tweak", can_modify);
@@ -12743,6 +16384,25 @@ impl FerriteApp {
             {
                 request_action = Some(NicAction::FlushDns);
             }
+            let reset_winsock = action_button(
+                ui,
+                p,
+                "Reset Winsock",
+                ButtonKind::Secondary,
+                admin && !self.nic.busy,
+            );
+            let reset_winsock = if admin && !self.nic.busy {
+                reset_winsock.on_hover_text(
+                    "Runs netsh winsock reset. Requires Administrator; restart Windows afterward.",
+                )
+            } else {
+                reset_winsock.on_disabled_hover_text(
+                    "Needs Administrator rights. Run Ferrite as administrator from the sidebar.",
+                )
+            };
+            if reset_winsock.clicked() {
+                request_action = Some(NicAction::ResetWinsock);
+            }
             if self.nic.busy {
                 ui.add(egui::Spinner::new().size(14.0).color(p.accent));
             }
@@ -12765,11 +16425,71 @@ impl FerriteApp {
 
         let interfaces = self.nic.interfaces.clone();
         let mut selected = self.nic.selected.clone();
+        let nic_log = self.nic.log.clone();
+        let nic_action = self.nic.action;
+        let nic_busy = self.nic.busy;
         let mut speed_action: Option<SpeedTestAction> = None;
         ScrollArea::vertical()
             .id_salt("network_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let streaming = matches!(
+                    nic_action,
+                    Some(NicAction::FlushDns) | Some(NicAction::ResetWinsock)
+                );
+                if !nic_log.is_empty() || (nic_busy && streaming) {
+                    card(ui, p, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(Label::new(
+                                RichText::new("Network command output")
+                                    .font(semibold(14.0))
+                                    .color(p.text),
+                            ));
+                            if nic_busy && streaming {
+                                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                                ui.add(Label::new(
+                                    RichText::new(format!(
+                                        "Running {}…",
+                                        nic_action.map(NicAction::title).unwrap_or("command")
+                                    ))
+                                    .size(12.0)
+                                    .color(p.muted),
+                                ));
+                            }
+                        });
+                        ui.add_space(5.0);
+                        inset_frame(ui, p, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if nic_log.is_empty() {
+                                ui.add(Label::new(
+                                    RichText::new("Waiting for command output…")
+                                        .size(11.5)
+                                        .color(p.faint),
+                                ));
+                            }
+                            ScrollArea::vertical()
+                                .id_salt("network_output_scroll")
+                                .max_height(200.0)
+                                .stick_to_bottom(true)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for line in &nic_log {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(p.text_soft),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(10.0);
+                }
                 speed_action = speedtest_card(ui, p, &mut self.speedtest);
                 ui.add_space(10.0);
                 ui.add(
@@ -12956,6 +16676,220 @@ impl FerriteApp {
             self.start_privacy_clean();
         } else if cancel || !open {
             self.privacy.confirm_open = false;
+        }
+    }
+
+    fn security_exclusion_confirm_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(confirm) = self.security.exclusion_confirm.clone() else {
+            return;
+        };
+        let (window_title, heading, body, warning, confirm_label, danger) = match &confirm {
+            ExclusionConfirm::Add(path) => (
+                "Confirm Defender exclusion",
+                "Exclude this user-selected folder from Microsoft Defender?",
+                format!(
+                    "Ferrite will add this exact folder to Microsoft Defender's exclusion list with Add-MpPreference:\n{path}\n\nDefender will skip scanning files in this folder. Only exclude a game folder you trust."
+                ),
+                "This lowers Defender coverage for that folder. You can remove the exclusion from the Security page at any time.",
+                "Add exclusion",
+                true,
+            ),
+            ExclusionConfirm::Remove(path) => (
+                "Confirm remove Defender exclusion",
+                "Remove this Microsoft Defender exclusion?",
+                format!(
+                    "Ferrite will remove this path from Microsoft Defender's exclusion list with Remove-MpPreference:\n{path}"
+                ),
+                "Defender will resume scanning this path. This needs Administrator rights.",
+                "Remove exclusion",
+                false,
+            ),
+        };
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new(window_title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(500.0);
+                ui.add(Label::new(RichText::new(heading).font(semibold(18.0)).color(p.text)).wrap());
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new(body).size(13.0).color(p.muted)).wrap());
+                ui.add_space(8.0);
+                ui.add(Label::new(RichText::new(warning).size(12.0).color(p.warning)).wrap());
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let kind = if danger {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Primary
+                    };
+                    if action_button(ui, p, confirm_label, kind, true).clicked() {
+                        run = true;
+                    }
+                    if action_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            self.security.exclusion_confirm = None;
+            self.start_exclusion_action(confirm);
+        } else if cancel || !open {
+            self.security.exclusion_confirm = None;
+        }
+    }
+
+    fn tweaks_confirm_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(confirm) = self.tweaks.confirm.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new("Confirm tweak change")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.add(
+                    Label::new(RichText::new(&confirm.title).font(semibold(18.0)).color(p.text))
+                        .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(RichText::new(&confirm.body).size(13.0).color(p.muted)).wrap(),
+                );
+                if let Some(warning) = &confirm.warning {
+                    ui.add_space(8.0);
+                    banner(ui, p, Tone::Warning, warning);
+                }
+                ui.add_space(8.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Only fixed, documented Windows settings are changed. This action is logged to the activity log.")
+                            .size(11.5)
+                            .color(p.faint),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let kind = if confirm.danger {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Primary
+                    };
+                    if action_button(ui, p, confirm.confirm_label, kind, true).clicked() {
+                        run = true;
+                    }
+                    if action_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            self.tweaks.confirm = None;
+            self.start_tweak_action(confirm.action);
+        } else if cancel || !open {
+            self.tweaks.confirm = None;
+        }
+    }
+
+    fn updates_confirm_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(ids) = self.updates.confirm_ids.clone() else {
+            return;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for id in &ids {
+            if let Some(entry) = self.updates.upgrades.iter().find(|entry| &entry.id == id) {
+                lines.push(format!(
+                    "{} — {} -> {} ({})",
+                    entry.name, entry.current, entry.available, entry.id
+                ));
+            } else {
+                lines.push(id.clone());
+            }
+        }
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Confirm app updates")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(540.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "Update {} app{} with winget?",
+                            ids.len(),
+                            if ids.len() == 1 { "" } else { "s" }
+                        ))
+                        .font(semibold(18.0))
+                        .color(p.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Ferrite will run winget upgrade --id <ID> --silent for each selected app and stream the output. Silent updates can close or restart apps. Some installers show their own Administrator prompt; locked apps or apps needing a UAC prompt may fail and will be listed.")
+                            .size(13.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                inset_frame(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for line in &lines {
+                        ui.add(
+                            Label::new(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text),
+                            )
+                            .selectable(false)
+                            .wrap(),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Keep Ferrite open while winget runs. Stop cancels the current app update when possible. Non-zero exit codes are shown in the output.")
+                            .size(12.0)
+                            .color(p.warning),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, p, "Update apps", ButtonKind::Primary, true).clicked() {
+                        confirm = true;
+                    }
+                    if action_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.updates.confirm_ids = None;
+            self.start_app_updates(ids);
+        } else if cancel || !open {
+            self.updates.confirm_ids = None;
         }
     }
 
@@ -13586,37 +17520,780 @@ fn nav_item(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn overview_tool_card(
+fn overview_surface_color(p: &Palette) -> Color32 {
+    if p.dark {
+        rgb(0x111317)
+    } else {
+        p.inset
+    }
+}
+
+fn overview_card_color(p: &Palette) -> Color32 {
+    if p.dark {
+        rgb(0x181B20)
+    } else {
+        p.card
+    }
+}
+
+fn overview_tile_color(p: &Palette) -> Color32 {
+    if p.dark {
+        rgb(0x13161B)
+    } else {
+        p.inset
+    }
+}
+
+fn overview_accent_color(p: &Palette) -> Color32 {
+    if p.dark {
+        rgb(0xD96B38)
+    } else {
+        p.accent
+    }
+}
+
+fn overview_warm_start(p: &Palette) -> Color32 {
+    if p.dark {
+        rgb(0xD96B38)
+    } else {
+        p.primary
+    }
+}
+
+fn overview_cyan_color(p: &Palette) -> Color32 {
+    if p.dark {
+        rgb(0x3BB2B8)
+    } else {
+        p.info
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |start: u8, end: u8| -> u8 {
+        (f32::from(start) + (f32::from(end) - f32::from(start)) * t).round() as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn overview_card<R>(
     ui: &mut Ui,
     p: &Palette,
-    icon: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::none()
+        .fill(overview_card_color(p))
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::same(14.0))
+        .show(ui, add_contents)
+}
+
+fn overview_badge(ui: &mut Ui, fg: Color32, bg: Color32, text: &str) {
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, with_alpha(fg, 70)))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.add(
+                Label::new(RichText::new(text).font(semibold(10.0)).color(fg)).selectable(false),
+            );
+        });
+}
+
+fn overview_section_header(ui: &mut Ui, p: &Palette, icon: &str, title: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.add(
+            Label::new(
+                RichText::new(icon)
+                    .font(icon_font(14.0))
+                    .color(overview_accent_color(p)),
+            )
+            .selectable(false),
+        );
+        ui.add(
+            Label::new(RichText::new(title).font(semibold(13.5)).color(p.text)).selectable(false),
+        );
+    });
+}
+
+fn overview_legend(ui: &mut Ui, p: &Palette, color: Color32, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.2, color);
+        ui.add(Label::new(RichText::new(text).size(9.8).color(p.muted)).selectable(false));
+    });
+}
+
+fn overview_progress_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    fraction: f32,
+    start: Color32,
+    end: Color32,
+) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(4.0), p.raised);
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction <= 0.0 || rect.width() <= 0.0 {
+        return;
+    }
+    let fill_width = rect.width() * fraction;
+    let segments = 28usize;
+    for index in 0..segments {
+        let t0 = index as f32 / segments as f32;
+        if t0 >= fraction {
+            break;
+        }
+        let t1 = ((index + 1) as f32 / segments as f32).min(fraction);
+        let x0 = rect.left() + fill_width * t0;
+        let x1 = rect.left() + fill_width * t1;
+        let color = lerp_color(start, end, (t0 + t1) * 0.5);
+        let segment = Rect::from_min_max(
+            Pos2::new(x0, rect.top()),
+            Pos2::new(x1.max(x0 + 0.2), rect.bottom()),
+        );
+        ui.painter().rect_filled(segment, Rounding::same(0.0), color);
+    }
+}
+
+fn overview_stacked_bar(ui: &mut Ui, p: &Palette, segments: &[(u64, Color32)]) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 10.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(5.0), p.raised);
+    let total: u64 = segments.iter().map(|(bytes, _)| *bytes).sum();
+    if total == 0 {
+        return;
+    }
+    let visible = segments.iter().filter(|(bytes, _)| *bytes > 0).count();
+    let gap = 2.0;
+    let usable = (rect.width() - gap * visible.saturating_sub(1) as f32).max(0.0);
+    let mut x = rect.left();
+    for (bytes, color) in segments {
+        if *bytes == 0 {
+            continue;
+        }
+        let segment_width = usable * (*bytes as f64 / total as f64) as f32;
+        let segment = Rect::from_min_size(
+            Pos2::new(x, rect.top()),
+            egui::vec2(segment_width.max(1.0), rect.height()),
+        );
+        ui.painter()
+            .rect_filled(segment, Rounding::same(3.0), *color);
+        x += segment_width + gap;
+    }
+}
+
+fn overview_ring_gauge(ui: &mut Ui, p: &Palette, percent: Option<u8>) {
+    let size = 54.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let center = rect.center();
+    let radius: f32 = size * 0.5 - 5.0;
+    let stroke_width: f32 = 5.0;
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(stroke_width, p.raised));
+    if let Some(percent) = percent {
+        let fraction = f32::from(percent.min(100)) / 100.0;
+        if fraction > 0.0 {
+            let steps = 40usize;
+            let start_angle = -std::f32::consts::FRAC_PI_2;
+            let sweep = std::f32::consts::TAU * fraction;
+            let start_color = overview_accent_color(p);
+            let end_color = overview_cyan_color(p);
+            for index in 0..steps {
+                let a0 = start_angle + sweep * (index as f32 / steps as f32);
+                let a1 = start_angle + sweep * ((index + 1) as f32 / steps as f32);
+                let p0 = Pos2::new(
+                    center.x + radius * a0.cos(),
+                    center.y + radius * a0.sin(),
+                );
+                let p1 = Pos2::new(
+                    center.x + radius * a1.cos(),
+                    center.y + radius * a1.sin(),
+                );
+                let color =
+                    lerp_color(start_color, end_color, (index as f32 + 0.5) / steps as f32);
+                ui.painter()
+                    .line_segment([p0, p1], Stroke::new(stroke_width, color));
+            }
+        }
+    }
+    let text = percent
+        .map(|value| format!("{value}%"))
+        .unwrap_or_else(|| "—".to_string());
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        text,
+        semibold(if percent.is_some() { 13.5 } else { 16.0 }),
+        if percent.is_some() { p.text } else { p.muted },
+    );
+}
+
+fn overview_sparkline(
+    ui: &mut Ui,
+    p: &Palette,
+    history: &VecDeque<f32>,
+    offline: bool,
+) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
+    let line_color = overview_cyan_color(p);
+    if history.len() < 2 {
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left(), rect.bottom() - 1.0),
+                Pos2::new(rect.right(), rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.0_f32, with_alpha(line_color, 70)),
+        );
+        ui.painter().text(
+            Pos2::new(rect.left() + 2.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            if offline {
+                "Telemetry offline"
+            } else {
+                "Collecting live samples…"
+            },
+            FontId::proportional(8.8),
+            p.faint,
+        );
+        return;
+    }
+    let points: Vec<Pos2> = history
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let t = index as f32 / (history.len() - 1) as f32;
+            let x = rect.left() + rect.width() * t;
+            let y = rect.bottom() - (value.clamp(0.0, 100.0) / 100.0) * rect.height();
+            Pos2::new(x, y)
+        })
+        .collect();
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let top = a.y.min(b.y);
+        let segment = Rect::from_min_max(
+            Pos2::new(a.x, top),
+            Pos2::new(b.x, rect.bottom()),
+        );
+        if segment.width() > 0.0 && segment.height() > 0.0 {
+            ui.painter().rect_filled(
+                segment,
+                Rounding::same(0.0),
+                with_alpha(line_color, 24),
+            );
+        }
+    }
+    for pair in points.windows(2) {
+        ui.painter()
+            .line_segment([pair[0], pair[1]], Stroke::new(1.6_f32, line_color));
+    }
+}
+
+fn overview_primary_cta(ui: &mut Ui, p: &Palette, label: &str) -> egui::Response {
+    let width = ui.available_width().max(1.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let base = if p.dark { rgb(0xD96B38) } else { p.primary };
+        let hover = if p.dark { rgb(0xC85A28) } else { p.primary_hover };
+        let text_color = if p.dark { rgb(0x0B0806) } else { p.on_accent };
+        let fill = if response.hovered() || response.is_pointer_button_down_on() {
+            hover
+        } else {
+            base
+        };
+        ui.painter()
+            .rect_filled(rect, Rounding::same(9.0), fill);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            semibold(12.5),
+            text_color,
+        );
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overview_task_tile(
+    ui: &mut Ui,
+    p: &Palette,
     title: &str,
     description: &str,
-    cta: &str,
-) -> bool {
-    let mut clicked = false;
-    card(ui, p, |ui| {
-        ui.set_min_height(158.0);
+    icon: &str,
+    icon_fg: Color32,
+    icon_bg: Color32,
+    badge: &str,
+    badge_fg: Color32,
+    badge_bg: Color32,
+    enabled: bool,
+    hover: &str,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("overview_task", title));
+    let frame = egui::Frame::none()
+        .fill(overview_tile_color(p))
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(9.0, 7.0));
+    let output = frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        ui.set_min_height(62.0);
         ui.horizontal(|ui| {
-            icon_tile(ui, p, icon, 38.0);
-            ui.add_space(2.0);
-            ui.add(Label::new(
-                RichText::new(title)
-                    .font(semibold(16.0))
-                    .color(p.text),
-            ));
+            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(25.0, 25.0), Sense::hover());
+            ui.painter().rect_filled(icon_rect, Rounding::same(7.0), icon_bg);
+            ui.painter().rect_stroke(
+                icon_rect,
+                Rounding::same(7.0),
+                Stroke::new(1.0_f32, with_alpha(icon_fg, 90)),
+            );
+            ui.painter().text(
+                icon_rect.center(),
+                Align2::CENTER_CENTER,
+                icon,
+                icon_font(12.5),
+                icon_fg,
+            );
+            ui.add_space(1.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                overview_badge(ui, badge_fg, badge_bg, badge);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(title)
+                                .font(semibold(11.5))
+                                .color(if enabled { p.text } else { p.muted }),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
         });
-        ui.add_space(8.0);
-        ui.add(Label::new(RichText::new(description).size(12.5).color(p.muted)).wrap());
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if action_button(ui, p, cta, ButtonKind::Tonal, true).clicked() {
-                clicked = true;
-            }
-        });
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(RichText::new(description).size(10.2).color(p.muted)).wrap(),
+        );
     });
-    clicked
+    let rect = output.response.rect;
+    let response = if enabled {
+        ui.interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(hover)
+    } else {
+        ui.interact(rect, id, Sense::hover()).on_hover_text(hover)
+    };
+    if response.hovered() {
+        let color = if enabled {
+            overview_accent_color(p)
+        } else {
+            p.border_strong
+        };
+        ui.painter()
+            .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, color));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            Rounding::same(11.5),
+            Stroke::new(2.0_f32, p.accent_bright),
+        );
+    }
+    response
+}
+
+fn overview_diag_tile_spec(kind: DiagnosticKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        DiagnosticKind::DismRestoreHealth => (
+            "DISM / RestoreHealth",
+            "Repair the Windows component store",
+            IC_DIAGNOSTICS,
+        ),
+        DiagnosticKind::SfcScannow => (
+            "sfc /scannow",
+            "Verify and repair protected system files",
+            IC_FILES,
+        ),
+        DiagnosticKind::DxDiagExport => (
+            "dxdiag",
+            "Write a DirectX diagnostic report",
+            IC_DOCUMENT,
+        ),
+        DiagnosticKind::MemoryDiagnostic => (
+            "Memory Diagnostic",
+            "Check RAM with Windows Memory Diagnostic",
+            IC_RAM,
+        ),
+        _ => ("Diagnostic", "Run a local diagnostic task", IC_DIAGNOSTICS),
+    }
+}
+
+fn overview_diag_icon_colors(kind: DiagnosticKind, p: &Palette) -> (Color32, Color32) {
+    match kind {
+        DiagnosticKind::DismRestoreHealth => (p.accent_bright, p.accent_soft),
+        DiagnosticKind::SfcScannow => {
+            (overview_cyan_color(p), with_alpha(overview_cyan_color(p), 30))
+        }
+        DiagnosticKind::DxDiagExport => (p.warning, p.warning_bg),
+        DiagnosticKind::MemoryDiagnostic => (p.success, p.success_bg),
+        _ => (p.accent_bright, p.accent_soft),
+    }
+}
+
+fn overview_diag_badge(
+    kind: DiagnosticKind,
+    running_kind: Option<DiagnosticKind>,
+    saved: Option<&OverviewDiagState>,
+    is_admin: bool,
+    p: &Palette,
+) -> (String, Color32, Color32) {
+    if running_kind == Some(kind) {
+        return ("Running".to_string(), p.info, p.info_bg);
+    }
+    if let Some(state) = saved {
+        return match state {
+            OverviewDiagState::Passed => ("Passed".to_string(), p.success, p.success_bg),
+            OverviewDiagState::NeedsAttention => {
+                ("Needs attention".to_string(), p.warning, p.warning_bg)
+            }
+            OverviewDiagState::Failed => ("Failed".to_string(), p.danger, p.danger_bg),
+            OverviewDiagState::Cancelled => ("Cancelled".to_string(), p.muted, p.inset),
+            OverviewDiagState::Launched => ("Opened".to_string(), p.success, p.success_bg),
+        };
+    }
+    if kind.requires_admin() && !is_admin {
+        ("Needs admin".to_string(), p.warning, p.warning_bg)
+    } else if kind.requires_admin() {
+        ("Not run".to_string(), p.muted, p.inset)
+    } else {
+        ("Ready".to_string(), p.muted, p.inset)
+    }
+}
+
+fn overview_diag_hover(
+    kind: DiagnosticKind,
+    running_kind: Option<DiagnosticKind>,
+    saved: Option<&OverviewDiagState>,
+    is_admin: bool,
+) -> String {
+    if let Some(running) = running_kind {
+        if running == kind {
+            return "Running on Diagnostics. Open Diagnostics to watch the live output or stop it."
+                .to_string();
+        }
+        return "Another diagnostic task is running. Wait for it to finish on Diagnostics."
+            .to_string();
+    }
+    if kind.requires_admin() && !is_admin {
+        return "Needs Administrator rights. Opens Diagnostics and shows the normal Windows UAC prompt for this task."
+            .to_string();
+    }
+    if matches!(saved, Some(OverviewDiagState::Launched)) {
+        return "Windows Memory Diagnostic opened. The RAM test runs after you choose Restart now and restart Windows."
+            .to_string();
+    }
+    "Opens Diagnostics and runs this task with live output.".to_string()
+}
+
+fn overview_drive_word(drive_health: Option<overview::DriveHealth>) -> &'static str {
+    drive_health
+        .map(overview::DriveHealth::label)
+        .unwrap_or("not checked")
+}
+
+fn overview_drive_status(
+    drive_health: Option<overview::DriveHealth>,
+    junk_loading: bool,
+) -> String {
+    if drive_health.is_none() && junk_loading {
+        "drive health checking…".to_string()
+    } else {
+        format!("drive health: {}", overview_drive_word(drive_health))
+    }
+}
+
+/// Outcomes that still count toward the health ring. A completed RestoreHealth
+/// supersedes an earlier CheckHealth result; a later CheckHealth counts again.
+fn overview_integrity_outcomes(
+    diag_results: &HashMap<DiagnosticKind, OverviewDiagState>,
+    diag_order: &[DiagnosticKind],
+) -> Vec<overview::IntegrityOutcome> {
+    let outcome = |kind: DiagnosticKind| match diag_results.get(&kind) {
+        Some(OverviewDiagState::Passed) => Some(overview::IntegrityOutcome::Passed),
+        Some(OverviewDiagState::NeedsAttention) => {
+            Some(overview::IntegrityOutcome::NeedsAttention)
+        }
+        Some(OverviewDiagState::Failed) => Some(overview::IntegrityOutcome::Failed),
+        _ => None,
+    };
+    let include_check_health = {
+        let check = diag_order
+            .iter()
+            .rposition(|kind| *kind == DiagnosticKind::DismCheckHealth);
+        let restore = diag_order
+            .iter()
+            .rposition(|kind| *kind == DiagnosticKind::DismRestoreHealth);
+        match (check, restore) {
+            (Some(check), Some(restore)) => check > restore,
+            _ => true,
+        }
+    };
+    let mut outcomes = Vec::new();
+    for kind in [
+        DiagnosticKind::DismCheckHealth,
+        DiagnosticKind::DismRestoreHealth,
+        DiagnosticKind::SfcScannow,
+    ] {
+        if kind == DiagnosticKind::DismCheckHealth && !include_check_health {
+            continue;
+        }
+        if let Some(outcome) = outcome(kind) {
+            outcomes.push(outcome);
+        }
+    }
+    outcomes
+}
+
+fn overview_health_subtext(
+    integrity: &[overview::IntegrityOutcome],
+    drive_health: Option<overview::DriveHealth>,
+    junk_loading: bool,
+) -> String {
+    let failed = integrity.contains(&overview::IntegrityOutcome::Failed);
+    let attention = integrity.contains(&overview::IntegrityOutcome::NeedsAttention);
+    let passed = integrity.contains(&overview::IntegrityOutcome::Passed);
+    let scan = if failed {
+        "Integrity scan failed"
+    } else if attention {
+        "Integrity needs attention"
+    } else if passed {
+        "Integrity scan passed"
+    } else {
+        "No integrity scan yet"
+    };
+    let drive = if drive_health.is_none() && junk_loading {
+        "drive checking…".to_string()
+    } else {
+        format!("drive {}", overview_drive_word(drive_health))
+    };
+    format!("{scan} · {drive}")
+}
+
+fn overview_junk_legend_text(label: &str, bytes: Option<u64>) -> String {
+    format!(
+        "{label} {}",
+        bytes.map(format_bytes).unwrap_or_else(|| "—".to_string())
+    )
+}
+
+fn overview_junk_footnote(junk: Option<&overview::JunkScan>, loading: bool) -> String {
+    let Some(junk) = junk else {
+        return if loading {
+            "Measuring temp files and caches in the background. Locked or in-use files are skipped when cleaning.".to_string()
+        } else {
+            "Junk sizes have not been measured yet. Locked or in-use files are skipped when cleaning.".to_string()
+        };
+    };
+    let mut foot = String::from(
+        "Locked or in-use files are skipped. Cleaner measures first and asks before deleting.",
+    );
+    if junk.admin_cache_skipped {
+        foot.push_str(" Windows cache folders need Administrator rights.");
+    }
+    if junk.skipped > 0 {
+        foot.push_str(&format!(" {} items skipped.", junk.skipped));
+    }
+    if junk.errors > 0 {
+        foot.push_str(&format!(
+            " Scan errors: {}; sizes may be lower.",
+            junk.errors
+        ));
+    }
+    foot
+}
+
+fn overview_ram_amount(ram: Option<&overview::RamStats>) -> String {
+    let Some(ram) = ram else {
+        return "—".to_string();
+    };
+    if ram.total_bytes == 0 {
+        return "—".to_string();
+    }
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let used = ram.used_bytes as f64 / gib;
+    let total = ram.total_bytes as f64 / gib;
+    if total >= 10.0 {
+        format!("{used:.1} / {total:.0} GB")
+    } else {
+        format!("{used:.1} / {total:.1} GB")
+    }
+}
+
+fn overview_ram_footer(ram: &overview::RamStats) -> String {
+    let mut parts = Vec::new();
+    if let Some(kind) = &ram.kind {
+        parts.push(kind.clone());
+    }
+    if let Some(speed) = ram.speed_mts {
+        parts.push(format!("{speed} MT/s"));
+    }
+    if let Some(count) = ram.module_count {
+        parts.push(format!("{count} modules"));
+    }
+    if parts.is_empty() {
+        "Memory type not reported".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn overview_vt_pill(ui: &mut Ui, p: &Palette, text: &str, tone: VtTone) -> egui::Response {
+    let (fg, bg) = match tone {
+        VtTone::Success => (p.success, p.success_bg),
+        VtTone::Danger => (p.danger, p.danger_bg),
+        VtTone::Info => (p.info, p.info_bg),
+        VtTone::Warning => (p.warning, p.warning_bg),
+        VtTone::Muted => (p.muted, p.raised),
+        VtTone::Faint => (p.faint, p.inset),
+    };
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, with_alpha(fg, 70)))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.add(
+                Label::new(RichText::new(text).font(semibold(10.0)).color(fg))
+                    .truncate()
+                    .selectable(false),
+            );
+        })
+        .response
+}
+
+#[derive(Clone)]
+struct OverviewProcessRow {
+    key: String,
+    name: String,
+    pid: u32,
+    cpu_percent: Option<f32>,
+    ram_bytes: Option<u64>,
+    vt_text: String,
+    vt_tone: VtTone,
+    vt_hover: Option<String>,
+}
+
+fn overview_vt_cell(hash: &HashState, state: &ProcessState) -> (String, VtTone, Option<String>) {
+    if let HashState::Ready(value) = hash {
+        let hash = value.to_ascii_lowercase();
+        if state.checking_hash.as_deref() == Some(hash.as_str()) {
+            return ("Checking…".to_string(), VtTone::Muted, None);
+        }
+        if state.vt_queue.contains(&hash) {
+            return ("Queued".to_string(), VtTone::Faint, None);
+        }
+        if let Some(report) = state.vt_results.get(&hash) {
+            let tone = match report.status {
+                VirusTotalStatus::Clean => VtTone::Success,
+                VirusTotalStatus::Flagged => VtTone::Danger,
+                VirusTotalStatus::NotFound => VtTone::Info,
+                VirusTotalStatus::RateLimited
+                | VirusTotalStatus::ServerError
+                | VirusTotalStatus::NetworkError
+                | VirusTotalStatus::InvalidResponse => VtTone::Warning,
+                VirusTotalStatus::MissingApiKey
+                | VirusTotalStatus::InvalidApiKey
+                | VirusTotalStatus::Forbidden => VtTone::Danger,
+            };
+            let text = overview::vt_status_label(
+                true,
+                Some(report.status),
+                report.detections(),
+                report.engines_total(),
+            );
+            return (text, tone, Some(report.message.clone()));
+        }
+    }
+    if state.key.is_none() {
+        return (
+            overview::vt_status_label(false, None, 0, 0),
+            VtTone::Muted,
+            None,
+        );
+    }
+    match hash {
+        HashState::Ready(_) => (
+            overview::vt_status_label(true, None, 0, 0),
+            VtTone::Faint,
+            None,
+        ),
+        HashState::Unavailable(reason) => (
+            "Not checked".to_string(),
+            VtTone::Faint,
+            Some(reason.clone()),
+        ),
+        HashState::Pending | HashState::Hashing => {
+            ("Hashing…".to_string(), VtTone::Muted, None)
+        }
+    }
+}
+
+fn overview_process_rows(
+    state: &ProcessState,
+    total_ram_bytes: u64,
+    limit: usize,
+) -> Vec<OverviewProcessRow> {
+    let mut rows: Vec<OverviewProcessRow> = state
+        .processes
+        .iter()
+        .filter(|process| process.pid != 0)
+        .map(|process| {
+            let usage = state.usage.get(&process.pid).copied().unwrap_or_default();
+            let ram_bytes = usage.memory_percent.and_then(|percent| {
+                if total_ram_bytes > 0 {
+                    Some((percent as f64 / 100.0 * total_ram_bytes as f64) as u64)
+                } else {
+                    None
+                }
+            });
+            let (vt_text, vt_tone, vt_hover) = overview_vt_cell(&process.hash, state);
+            OverviewProcessRow {
+                key: process_group_key(process),
+                name: process.name.clone(),
+                pid: process.pid,
+                cpu_percent: usage.cpu_percent,
+                ram_bytes,
+                vt_text,
+                vt_tone,
+                vt_hover,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let cpu = b
+            .cpu_percent
+            .unwrap_or(-1.0)
+            .total_cmp(&a.cpu_percent.unwrap_or(-1.0));
+        if cpu != std::cmp::Ordering::Equal {
+            return cpu;
+        }
+        let memory = b.ram_bytes.unwrap_or(0).cmp(&a.ram_bytes.unwrap_or(0));
+        if memory != std::cmp::Ordering::Equal {
+            return memory;
+        }
+        a.name.to_lowercase().cmp(&b.name.to_lowercase())
+    });
+    rows.truncate(limit);
+    rows
 }
 
 fn diag_task_card(
@@ -13804,6 +18481,7 @@ impl eframe::App for FerriteApp {
         let dark = theme_is_dark(ctx, self.theme_setting);
 
         self.poll_diag();
+        self.poll_overview();
         self.poll_cleaner();
         self.poll_files();
         self.poll_watch();
@@ -13815,9 +18493,13 @@ impl eframe::App for FerriteApp {
         self.poll_bsod();
         self.poll_restore();
         self.poll_eventlog();
+        self.poll_hardware();
+        self.poll_tweaks();
+        self.poll_updates();
         self.poll_disks();
         self.poll_disk_maintenance();
         self.poll_security();
+        self.poll_security_exclusions();
         self.poll_ram();
         self.poll_nic();
         self.poll_speedtest();
@@ -13837,6 +18519,12 @@ impl eframe::App for FerriteApp {
         let p = Palette::for_theme(dark, self.accent);
         self.sidebar(ctx, &p);
         self.central(ctx, &p);
+        if self.section != Section::Overview {
+            self.stop_overview_telemetry();
+        }
+        if self.section != Section::Overview && self.section != Section::Processes {
+            self.stop_process_monitor();
+        }
         self.restore_confirm_window(ctx, &p);
         self.cleaner_confirm_window(ctx, &p);
         self.files_confirm_window(ctx, &p);
@@ -13845,6 +18533,9 @@ impl eframe::App for FerriteApp {
         self.uninstall_confirm_window(ctx, &p);
         self.nic_confirm_window(ctx, &p);
         self.disk_maint_confirm_window(ctx, &p);
+        self.security_exclusion_confirm_window(ctx, &p);
+        self.tweaks_confirm_window(ctx, &p);
+        self.updates_confirm_window(ctx, &p);
         self.settings_window(ctx, &p);
 
         if self.startup_task_page && self.section != Section::Diagnostics {
@@ -13865,6 +18556,9 @@ impl eframe::App for FerriteApp {
         } else if self.processes.rx.is_some() {
             // Poll the live process monitor several times per second.
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else if self.overview.telemetry_rx.is_some() || self.overview.junk_rx.is_some() {
+            // Pick up live telemetry samples and the background junk scan.
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.files.watch_rx.is_some() {
             // Pick up deletions on disk while the folder map is open.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -15014,7 +19708,14 @@ fn usage_rows<'a>(
     rows
 }
 
-/// Toolbar above the folder tree: totals and the drive selector.
+#[derive(Default)]
+struct UsageToolbarResult {
+    jump: Option<PathBuf>,
+    search_had_focus: bool,
+}
+
+/// Toolbar above the folder tree: totals, the drive selector, and folder search.
+#[allow(clippy::too_many_arguments)]
 fn usage_toolbar(
     ui: &mut Ui,
     p: &Palette,
@@ -15023,7 +19724,11 @@ fn usage_toolbar(
     drive_labels: &HashMap<PathBuf, String>,
     selected_drive: &mut Option<PathBuf>,
     files_busy: bool,
-) {
+    search: &mut UsageSearchState,
+    revision: u64,
+    focus_search: bool,
+) -> UsageToolbarResult {
+    let mut result = UsageToolbarResult::default();
     let drive_label = |drive: &Path| {
         drive_labels
             .get(drive)
@@ -15065,7 +19770,82 @@ fn usage_toolbar(
         if chosen != *selected_drive {
             *selected_drive = chosen;
         }
+
+        ui.add_space(8.0);
+        ui.add(
+            Label::new(RichText::new("Find folder").size(11.5).color(p.muted))
+                .selectable(false),
+        )
+        .on_hover_text("Search folder names in this scan. Ctrl+F focuses this field.");
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut search.query)
+                .hint_text("Name, for example Shows")
+                .desired_width(180.0),
+        );
+        if focus_search {
+            field.request_focus();
+        }
+        let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let field_lost_on_escape = escape_pressed && field.lost_focus();
+        if (focus_search || field.has_focus() || field_lost_on_escape) && escape_pressed {
+            search.query.clear();
+            field.surrender_focus();
+        }
+        // Sync after the field is edited so the result list, count, and Enter
+        // jump use the current query in the same frame.
+        search.sync(&usage.roots, revision);
+        result.search_had_focus = focus_search || field.has_focus() || field.lost_focus();
+        let enter_pressed =
+            field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if !search.query.trim().is_empty() {
+            let count = search.matches.len();
+            if count == 0 {
+                ui.add(
+                    Label::new(RichText::new("No matching folders").size(11.5).color(p.faint))
+                        .selectable(false),
+                );
+            } else {
+                let index = search.index.min(count - 1);
+                let hover_path = search.matches[index].to_string_lossy().into_owned();
+                let status = if search.total > count {
+                    format!("{} of {} shown ({} matches)", index + 1, count, search.total)
+                } else {
+                    format!("{} of {}", index + 1, count)
+                };
+                ui.add(
+                    Label::new(RichText::new(status).size(11.5).color(p.muted))
+                        .selectable(false),
+                )
+                .on_hover_text(hover_path);
+                if enter_pressed {
+                    result.jump = Some(search.matches[index].clone());
+                }
+                if action_button(ui, p, "Previous", ButtonKind::Ghost, true)
+                    .on_hover_text("Jump to the previous matching folder.")
+                    .clicked()
+                {
+                    if let Some(next_index) =
+                        folder_nav::step_search_match(index, count, true)
+                    {
+                        search.index = next_index;
+                        result.jump = Some(search.matches[next_index].clone());
+                    }
+                }
+                if action_button(ui, p, "Next", ButtonKind::Ghost, true)
+                    .on_hover_text("Jump to the next matching folder.")
+                    .clicked()
+                {
+                    if let Some(next_index) =
+                        folder_nav::step_search_match(index, count, false)
+                    {
+                        search.index = next_index;
+                        result.jump = Some(search.matches[next_index].clone());
+                    }
+                }
+            }
+        }
     });
+    result
 }
 
 fn usage_tree_widths(ui: &Ui) -> (f32, f32, f32, f32, f32) {
@@ -15127,7 +19907,8 @@ fn usage_tree_header(ui: &mut Ui, p: &Palette) {
     ui.separator();
 }
 
-/// Scrollable folder tree rows for the folder map view.
+/// Folder tree rows. When `roots_only` is true, only the scanned drive root
+/// rows are drawn so they stay pinned above the scrolling child rows.
 #[allow(clippy::too_many_arguments)]
 fn usage_tree_rows(
     ui: &mut Ui,
@@ -15136,6 +19917,10 @@ fn usage_tree_rows(
     usage_selected: &mut Option<PathBuf>,
     usage_expanded: &mut HashSet<PathBuf>,
     open_file: &mut Option<PathBuf>,
+    pending_confirm: &mut Option<FilesConfirm>,
+    busy: bool,
+    scroll_to_selected: &mut bool,
+    roots_only: bool,
 ) {
     let selected_path = usage_selected
         .as_ref()
@@ -15146,7 +19931,11 @@ fn usage_tree_rows(
     let (folder_w, pct_w, size_w, files_w, gap) = usage_tree_widths(ui);
     let mut toggle_path: Option<PathBuf> = None;
     let mut tree_open: Option<PathBuf> = None;
+    let mut tree_delete: Option<FilesConfirm> = None;
     for (depth, node, parent_size) in &rows {
+        if (*depth == 0) != roots_only {
+            continue;
+        }
         let is_selected = selected_path.as_deref() == Some(node.path.as_path());
         let frame = egui::Frame::none()
             .fill(if is_selected {
@@ -15251,8 +20040,15 @@ fn usage_tree_rows(
                 });
             });
         });
+        let row_rect = row_inner.response.rect;
+        if is_selected && *scroll_to_selected {
+            if !roots_only && !ui.clip_rect().contains_rect(row_rect) {
+                ui.scroll_to_rect(row_rect, Some(Align::Center));
+            }
+            *scroll_to_selected = false;
+        }
         let row_response = ui.interact(
-            row_inner.response.rect,
+            row_rect,
             ui.id().with(("usage_row", &node.path)),
             Sense::click(),
         );
@@ -15275,6 +20071,7 @@ fn usage_tree_rows(
             *usage_selected = Some(node.path.clone());
         }
         let mut row_open = false;
+        let mut row_delete = false;
         let _ = row_response.context_menu(|ui| {
             if menu_item(ui, "Show in File Explorer", true).clicked() {
                 row_open = true;
@@ -15284,16 +20081,26 @@ fn usage_tree_rows(
                     .copy_text(node.path.to_string_lossy().into_owned());
             }
             ui.separator();
-            let _ = menu_item(ui, "Delete folder…", false).on_disabled_hover_text(
-                "Delete folder stays off because folder map scans cover a whole drive.",
-            );
+            if delete_folder_menu_item(ui, &node.path, usage, busy) {
+                row_delete = true;
+            }
         });
         if row_open {
             tree_open = Some(node.path.clone());
         }
+        if row_delete {
+            tree_delete = Some(FilesConfirm::DeleteFolder {
+                path: node.path.clone(),
+                size: node.size,
+                files: node.files,
+            });
+        }
     }
     if let Some(path) = tree_open {
         *open_file = Some(path);
+    }
+    if let Some(confirm) = tree_delete {
+        *pending_confirm = Some(confirm);
     }
     if let Some(path) = toggle_path {
         if !usage_expanded.remove(&path) {
@@ -15302,15 +20109,62 @@ fn usage_tree_rows(
     }
 }
 
-/// Header, hint, legend, and squarified map for the selected folder.
+/// Folder deletion stays available inside the scanned drive. The scanned drive
+/// root itself stays protected, and its disabled label says so.
+fn delete_folder_menu_item(
+    ui: &mut Ui,
+    path: &Path,
+    usage: &filestools::UsageScan,
+    busy: bool,
+) -> bool {
+    let roots: Vec<PathBuf> = usage.roots.iter().map(|root| root.path.clone()).collect();
+    let can_delete = filestools::folder_can_delete(path, &roots);
+    let label = if can_delete {
+        "Delete folder…"
+    } else {
+        "Delete folder… (drive root stays protected)"
+    };
+    let enabled = can_delete && !busy;
+    let item = menu_item(ui, label, enabled);
+    let item = if busy {
+        item.on_disabled_hover_text("Wait for the current scan or delete to finish.")
+    } else if !can_delete {
+        item.on_disabled_hover_text(
+            "The scanned drive root cannot be deleted. Open it in File Explorer to manage the drive.",
+        )
+    } else {
+        item.on_hover_text(
+            "Permanently delete this folder and everything inside it after you confirm.",
+        )
+    };
+    item.clicked()
+}
+
+#[derive(Default)]
+struct MapPanelResult {
+    toggle_maximize: bool,
+    copied: bool,
+    delete_folder: Option<FilesConfirm>,
+}
+
+/// Header, breadcrumb, actions, hint, and squarified map for the selected folder.
+#[allow(clippy::too_many_arguments)]
 fn usage_map_panel(
     ui: &mut Ui,
     p: &Palette,
     usage: &filestools::UsageScan,
     usage_selected: &mut Option<PathBuf>,
     usage_expanded: &mut HashSet<PathBuf>,
-    treemap_height: f32,
-) {
+    panel_height: f32,
+    treemap_cache: &mut TreemapCache,
+    usage_revision: u64,
+    map_key_target: &mut Option<PathBuf>,
+    maximized: bool,
+    open_file: &mut Option<PathBuf>,
+    allow_map_keys: bool,
+    busy: bool,
+) -> MapPanelResult {
+    let mut result = MapPanelResult::default();
     let selected_path = usage_selected
         .as_ref()
         .cloned()
@@ -15322,88 +20176,191 @@ fn usage_map_panel(
         .unwrap_or(&usage.roots[0]);
     let parent_path = usage_parent(&usage.roots, &selected_node.path)
         .map(|parent| parent.path.clone());
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            Label::new(
-                RichText::new("FOLDER MAP")
-                    .font(semibold(10.5))
-                    .color(p.faint),
-            )
-            .selectable(false),
-        );
-        ui.add(
-            Label::new(
-                RichText::new(format!(
-                    "{} — {} ({:.1}% of scan)",
-                    selected_node.name,
-                    format_bytes(selected_node.size),
-                    usage_percent(selected_node.size, usage.total_bytes.max(1))
-                ))
-                .size(11.5)
-                .color(p.muted),
-            )
-            .selectable(false),
-        );
-        if selected_node.removed {
-            ui.add(
-                Label::new(
-                    RichText::new("Deleted since scan")
-                        .font(semibold(10.5))
-                        .color(p.danger),
-                )
-                .selectable(false),
-            )
-            .on_hover_text(
-                "This folder was deleted or renamed away after the scan. The map still shows the scan result.",
-            );
-        } else if selected_node.deleted_files > 0 {
-            let count = if selected_node.deleted_files == 1 {
-                "1 deleted item".to_string()
+    let breadcrumb = folder_nav::folder_breadcrumb(&usage.roots, &selected_node.path);
+    let breadcrumb = if breadcrumb.is_empty() {
+        vec![(selected_node.path.clone(), selected_node.name.clone())]
+    } else {
+        breadcrumb
+    };
+    let panel_height = panel_height.max(110.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), panel_height),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_height(panel_height);
+            ui.set_max_height(panel_height);
+            let mut jump_to: Option<PathBuf> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new("FOLDER MAP")
+                            .font(semibold(10.5))
+                            .color(p.faint),
+                    )
+                    .selectable(false),
+                );
+                for (index, (path, name)) in breadcrumb.iter().enumerate() {
+                    if index > 0 {
+                        ui.add(
+                            Label::new(RichText::new("›").size(12.0).color(p.faint))
+                                .selectable(false),
+                        );
+                    }
+                    let shown = truncate_chars(name, 32);
+                    if index + 1 == breadcrumb.len() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(shown)
+                                    .font(semibold(11.5))
+                                    .color(p.text),
+                            )
+                            .selectable(false),
+                        )
+                        .on_hover_text(path.to_string_lossy().into_owned());
+                    } else {
+                        let link = ui
+                            .add(egui::Link::new(
+                                RichText::new(shown).size(11.5).color(p.accent_bright),
+                            ))
+                            .on_hover_text(format!("Open {}", path.display()));
+                        if link.clicked() {
+                            jump_to = Some(path.clone());
+                        }
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "{} ({:.1}% of scan)",
+                            format_bytes(selected_node.size),
+                            usage_percent(selected_node.size, usage.total_bytes.max(1))
+                        ))
+                        .size(11.5)
+                        .color(p.muted),
+                    )
+                    .selectable(false),
+                );
+                if selected_node.removed {
+                    ui.add(
+                        Label::new(
+                            RichText::new("Deleted since scan")
+                                .font(semibold(10.5))
+                                .color(p.danger),
+                        )
+                        .selectable(false),
+                    )
+                    .on_hover_text(
+                        "This folder was deleted or renamed away after the scan. The map still shows the scan result.",
+                    );
+                } else if selected_node.deleted_files > 0 {
+                    let count = if selected_node.deleted_files == 1 {
+                        "1 deleted item".to_string()
+                    } else {
+                        format!("{} deleted items", selected_node.deleted_files)
+                    };
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("{count} since scan"))
+                                .font(semibold(10.5))
+                                .color(p.danger),
+                        )
+                        .selectable(false),
+                    )
+                    .on_hover_text(
+                        "These files were deleted or renamed away after the scan.",
+                    );
+                }
+                if action_button(ui, p, "Open in File Explorer", ButtonKind::Ghost, true)
+                    .on_hover_text("Show this folder in File Explorer.")
+                    .clicked()
+                {
+                    *open_file = Some(selected_node.path.clone());
+                }
+                if action_button(ui, p, "Copy path", ButtonKind::Ghost, true)
+                    .on_hover_text("Copy this folder path to the clipboard.")
+                    .clicked()
+                {
+                    ui.ctx()
+                        .copy_text(selected_node.path.to_string_lossy().into_owned());
+                    result.copied = true;
+                }
+                if let Some(parent) = &parent_path {
+                    if action_button(ui, p, "Up one folder", ButtonKind::Ghost, true)
+                        .on_hover_text(parent.to_string_lossy().into_owned())
+                        .clicked()
+                    {
+                        jump_to = Some(parent.clone());
+                    }
+                }
+                let max_label = if maximized { "Restore map" } else { "Maximize map" };
+                if action_button(ui, p, max_label, ButtonKind::Ghost, true)
+                    .on_hover_text(if maximized {
+                        "Show the folder tree again."
+                    } else {
+                        "Give the folder map the whole results area."
+                    })
+                    .clicked()
+                {
+                    result.toggle_maximize = true;
+                }
+            });
+            let map_hint = if parent_path.is_some() {
+                "Click a folder block to open it, or a named folder to jump straight in. Right-click for folder actions. Arrow keys move, Enter opens. Backspace or Esc goes up. Red marks items deleted after the scan."
             } else {
-                format!("{} deleted items", selected_node.deleted_files)
+                "Click a folder block to open it. Right-click for folder actions. Arrow keys move, Enter opens. Red marks items deleted after the scan."
             };
             ui.add(
-                Label::new(
-                    RichText::new(format!("{count} since scan"))
-                        .font(semibold(10.5))
-                        .color(p.danger),
-                )
-                .selectable(false),
-            )
-            .on_hover_text("These files were deleted or renamed away after the scan.");
-        }
-        if let Some(parent) = &parent_path {
-            if action_button(ui, p, "Up one folder", ButtonKind::Ghost, true)
-                .on_hover_text(parent.to_string_lossy().into_owned())
-                .clicked()
-            {
-                *usage_selected = Some(parent.clone());
+                Label::new(RichText::new(map_hint).size(10.8).color(p.faint)).wrap(),
+            );
+            ui.add_space(4.0);
+            if let Some(path) = jump_to {
+                usage_expand_to(&usage.roots, &path, usage_expanded);
+                *usage_selected = Some(path);
+                *map_key_target = None;
             }
-        }
-    });
-    let map_hint = if parent_path.is_some() {
-        "Click a folder block to zoom in and show its labels. Right-click to go up one level. Red blocks mark items deleted after the scan."
-    } else {
-        "Click a folder block to zoom in and show its labels. Red blocks mark items deleted after the scan."
-    };
-    ui.add(
-        Label::new(RichText::new(map_hint).size(11.0).color(p.faint)).wrap(),
+            let map_height = (ui.available_height() - 2.0).max(MIN_TREEMAP_HEIGHT);
+            let treemap = usage_treemap(
+                ui,
+                p,
+                selected_node,
+                parent_path.as_deref(),
+                map_height,
+                treemap_cache,
+                usage_revision,
+                map_key_target,
+                allow_map_keys,
+                usage,
+                busy,
+            );
+            if let Some(path) = treemap.open_file {
+                *open_file = Some(path);
+            }
+            if treemap.copied {
+                result.copied = true;
+            }
+            if let Some(path) = treemap.clicked {
+                usage_expand_to(&usage.roots, &path, usage_expanded);
+                *usage_selected = Some(path);
+                *map_key_target = None;
+            }
+            if let Some(path) = treemap.up {
+                *usage_selected = Some(path);
+                *map_key_target = None;
+            }
+            if let Some(path) = treemap.delete_folder {
+                if let Some(target) = usage_find(&usage.roots, &path) {
+                    result.delete_folder = Some(FilesConfirm::DeleteFolder {
+                        path,
+                        size: target.size,
+                        files: target.files,
+                    });
+                }
+            }
+        },
     );
-    ui.add_space(4.0);
-    let treemap = usage_treemap(
-        ui,
-        p,
-        selected_node,
-        parent_path.as_deref(),
-        treemap_height,
-    );
-    if let Some(path) = treemap.clicked {
-        usage_expand_to(&usage.roots, &path, usage_expanded);
-        *usage_selected = Some(path);
-    }
-    if let Some(path) = treemap.up {
-        *usage_selected = Some(path);
-    }
+    result
 }
 
 /// Fixed-width cell used by the folder tree and BSOD parameter rows.
@@ -15457,9 +20414,17 @@ fn treemap_nested_color(index: usize) -> Color32 {
 struct TreemapActions {
     clicked: Option<PathBuf>,
     up: Option<PathBuf>,
+    open_file: Option<PathBuf>,
+    copied: bool,
+    delete_folder: Option<PathBuf>,
 }
 
-fn treemap_chunk_rect(chunk: &filestools::TreemapChunk<'_>) -> Rect {
+#[derive(Clone)]
+struct TreemapMenuTarget {
+    path: PathBuf,
+}
+
+fn treemap_chunk_rect(chunk: &CachedTreemapChunk) -> Rect {
     let inset = if chunk.depth == 0 { 1.0 } else { 0.75 };
     Rect::from_min_size(
         Pos2::new(chunk.rect.x, chunk.rect.y),
@@ -15468,7 +20433,7 @@ fn treemap_chunk_rect(chunk: &filestools::TreemapChunk<'_>) -> Rect {
     .shrink(inset)
 }
 
-fn treemap_chunk_at(chunks: &[filestools::TreemapChunk<'_>], pos: Pos2) -> Option<usize> {
+fn treemap_chunk_at(chunks: &[CachedTreemapChunk], pos: Pos2) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (index, chunk) in chunks.iter().enumerate() {
         if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
@@ -15485,10 +20450,14 @@ fn treemap_chunk_at(chunks: &[filestools::TreemapChunk<'_>], pos: Pos2) -> Optio
     best
 }
 
-/// Pick the current-level (shallowest) folder chunk under `pos`. Clicking a
-/// named top-level folder block must zoom into that folder, not into an
-/// unnamed nested chunk that happens to sit under the pointer.
-fn treemap_folder_at(chunks: &[filestools::TreemapChunk<'_>], pos: Pos2) -> Option<usize> {
+/// Pick a folder chunk covering `pos`. Clicks use the shallowest folder as
+/// their unnamed-area fallback; the context menu uses the deepest folder so a
+/// right-click inside a nested folder acts on that folder.
+fn treemap_folder_block_at(
+    chunks: &[CachedTreemapChunk],
+    pos: Pos2,
+    deepest: bool,
+) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (index, chunk) in chunks.iter().enumerate() {
         if chunk.kind != filestools::TreemapChunkKind::Folder
@@ -15501,29 +20470,99 @@ fn treemap_folder_at(chunks: &[filestools::TreemapChunk<'_>], pos: Pos2) -> Opti
         if area.width() <= 0.0 || area.height() <= 0.0 || !area.contains(pos) {
             continue;
         }
-        if best.map_or(true, |current| chunk.depth < chunks[current].depth) {
+        let better = best.map_or(true, |current| {
+            if deepest {
+                chunk.depth > chunks[current].depth
+            } else {
+                chunk.depth < chunks[current].depth
+            }
+        });
+        if better {
             best = Some(index);
         }
     }
     best
 }
 
-fn treemap_chunk_label<'a>(chunk: &filestools::TreemapChunk<'a>) -> &'a str {
-    let folder = chunk.folder;
-    match &chunk.kind {
-        filestools::TreemapChunkKind::Folder => folder.name.as_str(),
-        filestools::TreemapChunkKind::File => chunk
-            .file_index
-            .and_then(|index| folder.file_entries.get(index))
-            .map(|file| file.name.as_str())
-            .unwrap_or("(file)"),
-        filestools::TreemapChunkKind::Other => "other items",
-        filestools::TreemapChunkKind::DeletedItems => "(deleted items)",
+/// Pick the current-level (shallowest) folder chunk under `pos`. Clicking a
+/// named top-level folder block must zoom into that folder, not into an
+/// unnamed nested chunk that happens to sit under the pointer.
+fn treemap_folder_at(chunks: &[CachedTreemapChunk], pos: Pos2) -> Option<usize> {
+    treemap_folder_block_at(chunks, pos, false)
+}
+
+/// True when a nested folder is named on the map, either through its header
+/// strip or as a flat nested block large enough for a compact name.
+fn treemap_has_compact_name(chunk: &CachedTreemapChunk) -> bool {
+    if chunk.kind != filestools::TreemapChunkKind::Folder || chunk.depth == 0 {
+        return false;
     }
+    if chunk.header_height > 0.0 {
+        return true;
+    }
+    let area = treemap_chunk_rect(chunk);
+    !chunk.has_children && area.width() >= 28.0 && area.height() >= 14.0
+}
+
+/// Pick a named nested folder directly (its header or compact flat block), so
+/// clicking `Shows` inside `Jellyfin` opens `Shows` in one step. Falls back to
+/// the shallowest enclosing folder for unnamed nested blocks.
+fn treemap_direct_folder_at(chunks: &[CachedTreemapChunk], pos: Pos2) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.kind != filestools::TreemapChunkKind::Folder
+            || chunk.rect.w <= 0.0
+            || chunk.rect.h <= 0.0
+        {
+            continue;
+        }
+        let area = treemap_chunk_rect(chunk);
+        if area.width() <= 0.0 || area.height() <= 0.0 || !area.contains(pos) {
+            continue;
+        }
+        let direct = if chunk.depth == 0 {
+            true
+        } else if chunk.header_height > 0.0 {
+            let header_h = (chunk.rect.y + chunk.header_height - area.min.y)
+                .max(0.0)
+                .min(area.height());
+            let header_rect =
+                Rect::from_min_size(area.min, egui::vec2(area.width(), header_h));
+            header_rect.contains(pos)
+        } else {
+            treemap_has_compact_name(chunk)
+        };
+        if direct && best.map_or(true, |current| chunk.depth > chunks[current].depth) {
+            best = Some(index);
+        }
+    }
+    best
+}
+
+fn treemap_click_target_at(chunks: &[CachedTreemapChunk], pos: Pos2) -> Option<usize> {
+    treemap_direct_folder_at(chunks, pos).or_else(|| treemap_folder_at(chunks, pos))
+}
+
+/// Deepest folder block under `pos`, used by the map context menu.
+fn treemap_deepest_folder_at(chunks: &[CachedTreemapChunk], pos: Pos2) -> Option<usize> {
+    treemap_folder_block_at(chunks, pos, true)
+}
+
+/// Folder path the map context menu acts on: the nearest folder block under
+/// the pointer, or the folder shown in the map when the pointer is outside
+/// folder blocks (for example on a direct file block).
+fn treemap_menu_folder_at(
+    chunks: &[CachedTreemapChunk],
+    pos: Pos2,
+    fallback: &Path,
+) -> PathBuf {
+    treemap_deepest_folder_at(chunks, pos)
+        .map(|index| chunks[index].folder_path.clone())
+        .unwrap_or_else(|| fallback.to_path_buf())
 }
 
 fn treemap_chunk_fill(
-    chunk: &filestools::TreemapChunk<'_>,
+    chunk: &CachedTreemapChunk,
     chunk_index: usize,
     hovered: bool,
 ) -> Color32 {
@@ -15573,29 +20612,38 @@ fn treemap_chunk_fill(
 }
 
 /// Draw the nested squarified folder map for `node` and return its click and menu actions.
+#[allow(clippy::too_many_arguments)]
 fn usage_treemap(
     ui: &mut Ui,
     p: &Palette,
     node: &filestools::UsageNode,
     parent_path: Option<&Path>,
     treemap_height: f32,
+    treemap_cache: &mut TreemapCache,
+    usage_revision: u64,
+    map_key_target: &mut Option<PathBuf>,
+    allow_map_keys: bool,
+    usage: &filestools::UsageScan,
+    busy: bool,
 ) -> TreemapActions {
     let mut actions = TreemapActions::default();
     let height = if treemap_height.is_finite() {
-        treemap_height.max(60.0)
+        treemap_height.max(MIN_TREEMAP_HEIGHT)
     } else {
         220.0
     };
     let width = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    let chunks = filestools::usage_treemap_chunks(
+    let chunks = treemap_cache.chunks(
         node,
+        usage_revision,
         rect.min.x,
         rect.min.y,
         rect.width(),
         rect.height(),
     );
     if chunks.is_empty() {
+        *map_key_target = None;
         ui.painter().rect_filled(rect, Rounding::same(10.0), p.inset);
         ui.painter().text(
             rect.center(),
@@ -15604,11 +20652,123 @@ fn usage_treemap(
             FontId::proportional(12.0),
             p.muted,
         );
-        return actions;
+        // Keep going so the map context menu and Backspace/Esc still work.
+    }
+    let folder_targets: Vec<(usize, PathBuf, folder_nav::NavRect)> = chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, chunk)| {
+            chunk.kind == filestools::TreemapChunkKind::Folder && chunk.depth == 0
+        })
+        .map(|(index, chunk)| {
+            (
+                index,
+                chunk.folder_path.clone(),
+                folder_nav::NavRect {
+                    x: chunk.rect.x,
+                    y: chunk.rect.y,
+                    w: chunk.rect.w,
+                    h: chunk.rect.h,
+                },
+            )
+        })
+        .collect();
+    if map_key_target.as_ref().is_some_and(|target| {
+        !folder_targets.iter().any(|(_, path, _)| path == target)
+    }) {
+        *map_key_target = None;
+    }
+    let key_ready = allow_map_keys
+        && (response.has_focus()
+            || (response.hovered() && !ui.ctx().wants_keyboard_input()));
+    if key_ready {
+        let mut used_key = false;
+        if !folder_targets.is_empty() {
+            let left = ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+            });
+            let right = ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            });
+            let up_arrow = ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+            });
+            let down_arrow = ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+            });
+            let direction = if left {
+                Some(folder_nav::NavDirection::Left)
+            } else if right {
+                Some(folder_nav::NavDirection::Right)
+            } else if up_arrow {
+                Some(folder_nav::NavDirection::Up)
+            } else if down_arrow {
+                Some(folder_nav::NavDirection::Down)
+            } else {
+                None
+            };
+            if let Some(direction) = direction {
+                used_key = true;
+                let current = map_key_target.as_ref().and_then(|target| {
+                    folder_targets
+                        .iter()
+                        .position(|(_, path, _)| path == target)
+                });
+                let next = match current {
+                    Some(index) => {
+                        let rects: Vec<folder_nav::NavRect> = folder_targets
+                            .iter()
+                            .map(|(_, _, rect)| *rect)
+                            .collect();
+                        folder_nav::next_spatial(index, &rects, direction)
+                    }
+                    None => Some(0),
+                };
+                if let Some(index) = next {
+                    *map_key_target = Some(folder_targets[index].1.clone());
+                }
+            }
+            let enter_key = ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            });
+            if enter_key {
+                used_key = true;
+                let index = map_key_target
+                    .as_ref()
+                    .and_then(|target| {
+                        folder_targets
+                            .iter()
+                            .position(|(_, path, _)| path == target)
+                    })
+                    .unwrap_or(0);
+                if let Some((_, path, _)) = folder_targets.get(index) {
+                    *map_key_target = Some(path.clone());
+                    actions.clicked = Some(path.clone());
+                }
+            }
+        }
+        let parent_key = ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+        });
+        let escape_key = ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        if parent_key || escape_key {
+            used_key = true;
+            if parent_path.is_some() {
+                actions.up = parent_path.map(Path::to_path_buf);
+            }
+        }
+        if used_key {
+            response.request_focus();
+        }
     }
     let hovered = response
         .hover_pos()
-        .and_then(|pos| treemap_chunk_at(&chunks, pos));
+        .and_then(|pos| treemap_chunk_at(chunks, pos));
+    let click_target = response
+        .hover_pos()
+        .and_then(|pos| treemap_click_target_at(chunks, pos));
     // Fill every chunk first so nested blocks paint over their parent folder.
     for (index, chunk) in chunks.iter().enumerate() {
         if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
@@ -15645,7 +20805,7 @@ fn usage_treemap(
     }
     // Draw outlines in passes so child strokes never cover a split folder's
     // frame and the hover outline stays on top.
-    for chunk in &chunks {
+    for chunk in chunks {
         if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
             continue;
         }
@@ -15690,7 +20850,7 @@ fn usage_treemap(
     }
     // Give split folders a stronger frame so folder boxes stay visible even
     // when they have no header. Draw these after child strokes.
-    for chunk in &chunks {
+    for chunk in chunks {
         if chunk.kind != filestools::TreemapChunkKind::Folder || !chunk.has_children {
             continue;
         }
@@ -15727,12 +20887,35 @@ fn usage_treemap(
             }
         }
     }
+    if let Some(target) = map_key_target.as_ref() {
+        if let Some((index, _, _)) = folder_targets
+            .iter()
+            .find(|(_, path, _)| path == target)
+        {
+            if let Some(chunk) = chunks.get(*index) {
+                let area = treemap_chunk_rect(chunk);
+                if area.width() > 0.0 && area.height() > 0.0 {
+                    let rounding = if chunk.depth == 0 { 2.0_f32 } else { 1.0_f32 };
+                    ui.painter().rect_stroke(
+                        area.expand(1.0),
+                        Rounding::same(rounding),
+                        Stroke::new(4.0_f32, Color32::from_rgba_unmultiplied(10, 13, 18, 220)),
+                    );
+                    ui.painter().rect_stroke(
+                        area.expand(1.0),
+                        Rounding::same(rounding),
+                        Stroke::new(2.0_f32, Color32::WHITE),
+                    );
+                }
+            }
+        }
+    }
     // Top-level chunks get full labels; split nested folders with a header get
     // a compact name so nested chunks visibly sit inside them. Smaller nested
     // chunks stay unnamed until the user zooms into their folder. Labels go
     // last so nested fills never cover them.
     let text_color = Color32::from_rgb(245, 247, 250);
-    for chunk in &chunks {
+    for chunk in chunks {
         if chunk.rect.w <= 0.0 || chunk.rect.h <= 0.0 {
             continue;
         }
@@ -15755,7 +20938,7 @@ fn usage_treemap(
             // Leave room for the hidden-deletion marker at the top right.
             let marker_space = if chunk.unshown_deleted { 16.0 } else { 0.0 };
             let max_chars = ((area.width() - 8.0 - marker_space) / 5.9).max(1.0) as usize;
-            let label = treemap_chunk_label(chunk);
+            let label = chunk.label.as_str();
             ui.painter().text(
                 area.min + egui::vec2(5.0, filestools::TREEMAP_NESTED_LABEL_TOP),
                 Align2::LEFT_TOP,
@@ -15771,9 +20954,8 @@ fn usage_treemap(
             continue;
         }
         let max_chars = ((area.width() - 8.0) / 6.2).max(1.0) as usize;
-        let label = treemap_chunk_label(chunk);
-        let container = chunk.parent.unwrap_or(node);
-        let pct = usage_percent(chunk.size, container.size.max(1));
+        let label = chunk.label.as_str();
+        let pct = usage_percent(chunk.size, node.size.max(1));
         ui.painter().text(
             area.min + egui::vec2(5.0, filestools::TREEMAP_LABEL_TOP),
             Align2::LEFT_TOP,
@@ -15830,27 +21012,69 @@ fn usage_treemap(
         }
     }
     if response.clicked_by(egui::PointerButton::Primary) {
+        response.request_focus();
         if let Some(pos) = response.interact_pointer_pos() {
-            if let Some(index) = treemap_folder_at(&chunks, pos) {
-                actions.clicked = Some(chunks[index].folder.path.clone());
+            if let Some(index) = treemap_click_target_at(chunks, pos) {
+                actions.clicked = Some(chunks[index].folder_path.clone());
             }
         }
     }
+    let menu_target_id = response.id.with("treemap_menu_target");
     if response.secondary_clicked() {
-        actions.up = parent_path.map(Path::to_path_buf);
+        let target = response
+            .interact_pointer_pos()
+            .map(|pos| treemap_menu_folder_at(chunks, pos, &node.path))
+            .unwrap_or_else(|| node.path.clone());
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(menu_target_id, TreemapMenuTarget { path: target });
+        });
     }
-    if response.hovered()
-        && response
-            .hover_pos()
-            .is_some_and(|pos| treemap_folder_at(&chunks, pos).is_some())
-    {
+    if response.hovered() && click_target.is_some() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let _ = response.context_menu(|ui| {
+        let target: Option<TreemapMenuTarget> =
+            ui.ctx().data(|data| data.get_temp(menu_target_id));
+        let Some(target) = target else {
+            return;
+        };
+        let can_open = target.path.as_path() != node.path.as_path();
+        let open = menu_item(ui, "Open folder", can_open);
+        let open = if can_open {
+            open
+        } else {
+            open.on_disabled_hover_text("This folder is already open.")
+        };
+        if open.clicked() {
+            actions.clicked = Some(target.path.clone());
+        }
+        if menu_item(ui, "Show in File Explorer", true).clicked() {
+            actions.open_file = Some(target.path.clone());
+        }
+        if menu_item(ui, "Copy folder path", true).clicked() {
+            ui.ctx()
+                .copy_text(target.path.to_string_lossy().into_owned());
+            actions.copied = true;
+        }
+        ui.separator();
+        let up = menu_item(ui, "Up one folder", parent_path.is_some());
+        let up = if parent_path.is_some() {
+            up.on_hover_text("Open the parent folder of the folder shown in the map.")
+        } else {
+            up.on_disabled_hover_text("You are at the top of the scan.")
+        };
+        if up.clicked() {
+            actions.up = parent_path.map(Path::to_path_buf);
+        }
+        ui.separator();
+        if delete_folder_menu_item(ui, &target.path, usage, busy) {
+            actions.delete_folder = Some(target.path.clone());
+        }
+    });
     if let Some(index) = hovered {
         let chunk = &chunks[index];
-        let container = chunk.parent.unwrap_or(node);
-        let name = treemap_chunk_label(chunk);
-        let pct = usage_percent(chunk.size, container.size.max(1));
+        let pct = usage_percent(chunk.size, chunk.container_size.max(1));
+        let hover_is_direct = click_target == Some(index);
         let state = if chunk.removed {
             " · folder deleted since the scan"
         } else if chunk.kind == filestools::TreemapChunkKind::DeletedItems {
@@ -15872,21 +21096,23 @@ fn usage_treemap(
         };
         let text = match &chunk.kind {
             filestools::TreemapChunkKind::Folder => {
-                let hint = if chunk.depth == 0 {
-                    " · Click to zoom in on this folder"
+                let hint = if chunk.depth == 0 || hover_is_direct {
+                    " · Click to open this folder"
                 } else {
-                    " · Click to zoom in on the enclosing folder"
+                    " · Click to open the enclosing folder"
                 };
                 format!(
-                    "{name} — {} ({pct:.1}% of {}){state}{hint}",
+                    "{} — {} ({pct:.1}% of {}){state}{hint}",
+                    chunk.label,
                     format_bytes(chunk.size),
-                    container.name
+                    chunk.container_name
                 )
             }
             filestools::TreemapChunkKind::File => format!(
-                "{name} — {} ({pct:.1}% of {}){state}",
+                "{} — {} ({pct:.1}% of {}){state}",
+                chunk.label,
                 format_bytes(chunk.size),
-                container.name
+                chunk.container_name
             ),
             filestools::TreemapChunkKind::Other => {
                 let items = if chunk.item_count == 1 {
@@ -15897,7 +21123,7 @@ fn usage_treemap(
                 format!(
                     "Other items — {} ({pct:.1}% of {}) · {items}{state}",
                     format_bytes(chunk.size),
-                    container.name
+                    chunk.container_name
                 )
             }
             filestools::TreemapChunkKind::DeletedItems => {
@@ -17347,6 +22573,137 @@ mod tests {
     }
 
     #[test]
+    fn overview_integrity_results_supersede_and_match_subtext() {
+        let mut results = HashMap::new();
+        results.insert(DiagnosticKind::DismCheckHealth, OverviewDiagState::Failed);
+        results.insert(DiagnosticKind::DismRestoreHealth, OverviewDiagState::Passed);
+        results.insert(DiagnosticKind::SfcScannow, OverviewDiagState::Passed);
+        let order = vec![
+            DiagnosticKind::DismCheckHealth,
+            DiagnosticKind::DismRestoreHealth,
+            DiagnosticKind::SfcScannow,
+        ];
+        let outcomes = overview_integrity_outcomes(&results, &order);
+        assert_eq!(
+            outcomes,
+            vec![
+                overview::IntegrityOutcome::Passed,
+                overview::IntegrityOutcome::Passed
+            ]
+        );
+        let health =
+            overview::system_health(&outcomes, Some(overview::DriveHealth::Good)).unwrap();
+        assert_eq!(health.percent, 100);
+        assert_eq!(health.rating, overview::SystemHealthRating::Healthy);
+        assert_eq!(
+            overview_health_subtext(&outcomes, Some(overview::DriveHealth::Good), false),
+            "Integrity scan passed · drive Good"
+        );
+
+        let mut results = HashMap::new();
+        results.insert(DiagnosticKind::DismCheckHealth, OverviewDiagState::Failed);
+        results.insert(DiagnosticKind::DismRestoreHealth, OverviewDiagState::Passed);
+        let order = vec![
+            DiagnosticKind::DismRestoreHealth,
+            DiagnosticKind::DismCheckHealth,
+        ];
+        let outcomes = overview_integrity_outcomes(&results, &order);
+        assert_eq!(
+            outcomes,
+            vec![
+                overview::IntegrityOutcome::Failed,
+                overview::IntegrityOutcome::Passed
+            ]
+        );
+        let health =
+            overview::system_health(&outcomes, Some(overview::DriveHealth::Good)).unwrap();
+        assert_eq!(health.rating, overview::SystemHealthRating::AtRisk);
+        assert_eq!(
+            overview_health_subtext(&outcomes, Some(overview::DriveHealth::Good), false),
+            "Integrity scan failed · drive Good"
+        );
+    }
+
+    #[test]
+    fn overview_unrun_states_and_badges_stay_honest() {
+        assert_eq!(
+            overview_health_subtext(&[], Some(overview::DriveHealth::Good), false),
+            "No integrity scan yet · drive Good"
+        );
+        assert_eq!(
+            overview_health_subtext(&[], None, true),
+            "No integrity scan yet · drive checking…"
+        );
+        assert_eq!(
+            overview_health_subtext(&[], None, false),
+            "No integrity scan yet · drive not checked"
+        );
+        assert_eq!(overview_junk_legend_text("Temp", None), "Temp —");
+        assert_eq!(overview_junk_legend_text("Temp", Some(0)), "Temp 0 B");
+
+        let p = Palette::for_theme(true, profile::AccentSetting::Copper);
+        assert_eq!(
+            overview_diag_badge(DiagnosticKind::SfcScannow, None, None, false, &p).0,
+            "Needs admin"
+        );
+        assert_eq!(
+            overview_diag_badge(DiagnosticKind::SfcScannow, None, None, true, &p).0,
+            "Not run"
+        );
+        assert_eq!(
+            overview_diag_badge(DiagnosticKind::DxDiagExport, None, None, false, &p).0,
+            "Ready"
+        );
+        assert_eq!(
+            overview_diag_badge(
+                DiagnosticKind::DxDiagExport,
+                None,
+                Some(&OverviewDiagState::Passed),
+                false,
+                &p
+            )
+            .0,
+            "Passed"
+        );
+        assert_eq!(
+            overview_diag_badge(
+                DiagnosticKind::DxDiagExport,
+                Some(DiagnosticKind::DxDiagExport),
+                None,
+                false,
+                &p
+            )
+            .0,
+            "Running"
+        );
+        assert_eq!(
+            overview_diag_badge(
+                DiagnosticKind::MemoryDiagnostic,
+                None,
+                Some(&OverviewDiagState::Launched),
+                false,
+                &p
+            )
+            .0,
+            "Opened"
+        );
+
+        let measured = overview::JunkScan {
+            skipped: 2,
+            errors: 1,
+            admin_cache_skipped: true,
+            scanned: true,
+            ..overview::JunkScan::default()
+        };
+        let foot = overview_junk_footnote(Some(&measured), false);
+        assert!(foot.contains("Windows cache folders need Administrator rights."));
+        assert!(foot.contains("2 items skipped."));
+        assert!(foot.contains("Scan errors: 1; sizes may be lower."));
+        assert!(overview_junk_footnote(None, true).contains("Measuring temp files"));
+        assert!(overview_junk_footnote(None, false).contains("have not been measured"));
+    }
+
+    #[test]
     fn section_ids_match_profile_page_ids() {
         let ids: Vec<&str> = SectionGroup::ALL
             .iter()
@@ -17394,5 +22751,146 @@ mod tests {
         assert_eq!(light.accent_soft, rgb(0xFAEEE6));
         assert_eq!(light.selection, rgb(0xF4DFD0));
         assert_eq!(light.primary_hover, rgb(0xF0803A));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cached_folder(
+        name: &str,
+        depth: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        header: f32,
+        has_children: bool,
+    ) -> CachedTreemapChunk {
+        CachedTreemapChunk {
+            rect: filestools::TreemapRect { x, y, w, h },
+            depth,
+            top_index: 0,
+            kind: filestools::TreemapChunkKind::Folder,
+            folder_path: PathBuf::from(name),
+            label: name.to_string(),
+            container_name: "parent".to_string(),
+            container_size: 1000,
+            size: 100,
+            header_height: header,
+            has_children,
+            removed: false,
+            deleted: false,
+            deleted_inside: false,
+            unshown_deleted: false,
+            item_count: 1,
+        }
+    }
+
+    #[test]
+    fn treemap_click_opens_named_nested_folder_header_and_flat_folder() {
+        let chunks = vec![
+            cached_folder("Jellyfin", 0, 0.0, 0.0, 400.0, 200.0, 32.0, true),
+            cached_folder("Shows", 1, 200.0, 32.0, 200.0, 168.0, 17.0, true),
+            cached_folder("Masterchef", 1, 20.0, 40.0, 100.0, 60.0, 0.0, false),
+        ];
+        // Clicking the `Shows` header opens `Shows`, not the outer `Jellyfin`.
+        assert_eq!(
+            treemap_click_target_at(&chunks, Pos2::new(250.0, 38.0)),
+            Some(1)
+        );
+        // Inside the split folder body there is no header, so the click opens
+        // the current-level folder instead.
+        assert_eq!(
+            treemap_click_target_at(&chunks, Pos2::new(250.0, 120.0)),
+            Some(0)
+        );
+        // A flat nested folder with room for its compact name opens directly.
+        assert_eq!(
+            treemap_click_target_at(&chunks, Pos2::new(60.0, 70.0)),
+            Some(2)
+        );
+        assert_eq!(
+            treemap_click_target_at(&chunks, Pos2::new(150.0, 150.0)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn treemap_menu_targets_folder_under_pointer_or_current_map_folder() {
+        let current = PathBuf::from("root");
+        let mut file = cached_folder("setup.exe", 0, 350.0, 0.0, 100.0, 100.0, 0.0, false);
+        file.kind = filestools::TreemapChunkKind::File;
+        file.folder_path = current.clone();
+        let chunks = vec![
+            cached_folder("SteamLibrary", 0, 0.0, 0.0, 300.0, 200.0, 32.0, true),
+            cached_folder("steamapps", 1, 200.0, 32.0, 100.0, 168.0, 17.0, true),
+            file,
+        ];
+        // A nested folder header or body targets that nested folder.
+        assert_eq!(
+            treemap_menu_folder_at(&chunks, Pos2::new(250.0, 38.0), &current),
+            PathBuf::from("steamapps")
+        );
+        assert_eq!(
+            treemap_menu_folder_at(&chunks, Pos2::new(250.0, 120.0), &current),
+            PathBuf::from("steamapps")
+        );
+        // An unnamed nested area targets its enclosing current-level folder.
+        assert_eq!(
+            treemap_menu_folder_at(&chunks, Pos2::new(50.0, 100.0), &current),
+            PathBuf::from("SteamLibrary")
+        );
+        // A direct file block and empty map space target the folder shown in
+        // the map.
+        assert_eq!(
+            treemap_menu_folder_at(&chunks, Pos2::new(380.0, 50.0), &current),
+            current
+        );
+        assert_eq!(
+            treemap_menu_folder_at(&chunks, Pos2::new(500.0, 50.0), &current),
+            current
+        );
+    }
+
+    #[test]
+    fn usage_search_syncs_matches_and_resets_index_on_query_change() {
+        let child = |name: &str| filestools::UsageNode {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            size: 1,
+            files: 1,
+            children: Vec::new(),
+            file_entries: Vec::new(),
+            removed: false,
+            deleted: false,
+            deleted_files: 0,
+        };
+        let roots = vec![filestools::UsageNode {
+            path: PathBuf::from("root"),
+            name: "root".to_string(),
+            size: 3,
+            files: 3,
+            children: vec![child("Shows"), child("Masterchef"), child("Show archive")],
+            file_entries: Vec::new(),
+            removed: false,
+            deleted: false,
+            deleted_files: 0,
+        }];
+        let mut search = UsageSearchState {
+            query: "show".to_string(),
+            ..UsageSearchState::default()
+        };
+        search.sync(&roots, 1);
+        assert_eq!(search.matches.len(), 2);
+        assert_eq!(search.total, 2);
+        search.index = 1;
+        search.sync(&roots, 1);
+        assert_eq!(search.index, 1);
+        search.query = "master".to_string();
+        search.sync(&roots, 1);
+        assert_eq!(search.matches, vec![PathBuf::from("Masterchef")]);
+        assert_eq!(search.index, 0);
+        search.query.clear();
+        search.sync(&roots, 1);
+        assert!(search.matches.is_empty());
+        assert_eq!(search.total, 0);
     }
 }

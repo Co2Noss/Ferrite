@@ -54,7 +54,7 @@ impl CleanCategory {
             CleanCategory::WindowsTemp => "Windows Temp",
             CleanCategory::WindowsUpdateCache => "Windows Update Cache",
             CleanCategory::Prefetch => "Prefetch",
-            CleanCategory::ShaderCache => "DirectX Shader Cache",
+            CleanCategory::ShaderCache => "DirectX / GPU Shader Cache",
         }
     }
 
@@ -67,7 +67,7 @@ impl CleanCategory {
             }
             CleanCategory::Prefetch => "Windows startup and application prefetch data.",
             CleanCategory::ShaderCache => {
-                "Compiled DirectX shader cache for the current user (D3DSCache)."
+                "Compiled DirectX / GPU shader cache for the current user (D3DSCache)."
             }
         }
     }

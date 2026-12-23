@@ -594,7 +594,7 @@ const demoCleanItems = [
   { key: 'windows-temp', name: 'Windows Temp', detail: 'System-wide temporary files in the Windows Temp folder. Requires Administrator.', mb: 1106, defaultOn: true },
   { key: 'windows-update-cache', name: 'Windows Update Cache', detail: 'Downloaded Windows Update files in the SoftwareDistribution Download folder. Requires Administrator.', mb: 2662, defaultOn: false },
   { key: 'prefetch', name: 'Prefetch', detail: 'Windows startup and application prefetch data. Requires Administrator.', mb: 96, defaultOn: false },
-  { key: 'shader-cache', name: 'DirectX Shader Cache', detail: 'Compiled DirectX shader cache for the current user (D3DSCache).', mb: 188, defaultOn: false },
+  { key: 'shader-cache', name: 'DirectX / GPU Shader Cache', detail: 'Compiled DirectX / GPU shader cache for the current user (D3DSCache).', mb: 188, defaultOn: false },
 ];
 const demoCleanDefaultTotal = demoCleanItems
   .filter((item) => item.defaultOn)
@@ -745,6 +745,13 @@ const previewGroups = [
         title: 'Event log & reliability',
         subtitle: 'Read recent Windows errors and warnings in plain English. See what happened, what matters, and what to try.',
       },
+      {
+        key: 'hardware-checks',
+        label: 'Hardware checks',
+        icon: 'monitor',
+        title: 'Hardware checks',
+        subtitle: 'Read-only checks for Resizable BAR, RAM speed, monitor refresh rate, and anti-cheat readiness.',
+      },
     ],
   },
   {
@@ -788,7 +795,7 @@ const previewGroups = [
         label: 'Security',
         icon: 'shield',
         title: 'Security checks',
-        subtitle: 'Check selected Windows security settings. Ferrite only reads them and never changes a thing.',
+        subtitle: 'Check selected Windows security settings and manage one user-selected Game Folder Defender exclusion.',
       },
       {
         key: 'processes',
@@ -822,6 +829,20 @@ const previewGroups = [
         icon: 'globe',
         title: 'Network optimizer',
         subtitle: 'Check adapters, run a speed test, and change TCP settings.',
+      },
+      {
+        key: 'tweaks',
+        label: 'Tweaks & tuning',
+        icon: 'settings',
+        title: 'Tweaks & tuning',
+        subtitle: 'Apply safe, reversible Windows tweaks. Ferrite backs up the original state first and logs every change.',
+      },
+      {
+        key: 'updates',
+        label: 'Updates',
+        icon: 'download',
+        title: 'Updates',
+        subtitle: 'Update apps with winget and check GPU driver age from official vendor pages.',
       },
     ],
   },
@@ -896,6 +917,32 @@ const demoInfoPanels = {
     rows: [
       { title: 'Physical memory · 42% in use (sample)', detail: '13.4 GB of 32 GB in use · 18.6 GB available', tag: 'Sample', tone: 'neutral' },
       { title: 'Background booster off (sample)', detail: 'Optional: trim cached working sets while Ferrite is open when free memory drops.', tag: 'Off', tone: 'neutral' },
+    ],
+  },
+  'hardware-checks': {
+    cardTitle: 'Sample hardware checks',
+    note: 'The real page only reads hardware and firmware status. It never changes BIOS, firmware, or Windows settings.',
+    rows: [
+      { title: 'Resizable BAR (sample)', detail: 'Large Memory Range found on the primary discrete GPU', tag: 'Optimal', tone: 'good' },
+      { title: 'RAM speed (sample)', detail: 'Configured clock below rated speed · check XMP or EXPO in BIOS', tag: 'Action Recommended', tone: 'check' },
+      { title: 'Security and anti-cheat (sample)', detail: 'Secure Boot, TPM 2.0, and Memory Integrity status with a neutral trade-off note', tag: 'Read-only', tone: 'cyan' },
+    ],
+  },
+  tweaks: {
+    cardTitle: 'Sample reversible tweaks',
+    note: 'The real page saves a timestamped backup before a confirmed change. Revert restores the saved state and every action is logged.',
+    rows: [
+      { title: 'Game Mode and Game Bar capture (sample)', detail: 'Gaming tab · reads current Windows state · backs up before changing', tag: 'Reversible', tone: 'good' },
+      { title: 'Classic context menu and power plans (sample)', detail: 'Enthusiast tab · prompts to restart Explorer · powercfg switcher', tag: 'Needs admin for some', tone: 'neutral' },
+      { title: 'Create restore point (sample)', detail: 'Checkpoint-Computer with description Ferrite Pre-Tweak', tag: 'Confirm first', tone: 'check' },
+    ],
+  },
+  updates: {
+    cardTitle: 'Sample update checks',
+    note: 'The real page loads winget upgrades in the background, reruns them when you refresh or confirm an update, and opens official vendor pages in your browser. It does not download drivers.',
+    rows: [
+      { title: 'Sample App · 1.4.0 to 1.5.0', detail: 'winget upgrade streams live output and reports non-zero exits', tag: 'Sample', tone: 'neutral' },
+      { title: 'Sample GPU driver · 2025-01-15 (sample)', detail: 'Older than 90 days · official NVIDIA, AMD, or Intel page', tag: 'Check official source', tone: 'check' },
     ],
   },
   processes: {
@@ -1043,7 +1090,7 @@ const securityPanelHtml = `<div class="preview-panel" role="tabpanel" id="previe
       <span class="demo-hint" data-demo-security-time>Not checked yet in this preview.</span>
     </div>
     <div class="demo-list">${demoSecurityRows}</div>
-    <p class="demo-status" role="status" aria-live="polite" data-demo-security-status>The real Security page only reads settings. A Defender quick scan starts only when you click it.</p>
+    <p class="demo-status" role="status" aria-live="polite" data-demo-security-status>The real Security page only reads settings, except for a Defender quick scan or user-selected folder exclusion you confirm first.</p>
   </div>
 </div>`;
 
@@ -1067,7 +1114,7 @@ const networkPanelHtml = `<div class="preview-panel" role="tabpanel" id="preview
     </div>
     <div class="demo-list">${demoNetworkRows}</div>
     <p class="demo-status" role="status" aria-live="polite" data-demo-network-summary>0 network actions on in this sample plan.</p>
-    <p class="sample-note">${icon('info')}<span>The real Network page can apply TCP settings, flush DNS, and run Speedtest.net tests. This preview only updates the sample switches.</span></p>
+    <p class="sample-note">${icon('info')}<span>The real Network page can apply TCP settings, flush DNS, reset Winsock after confirmation, and run Speedtest.net tests. This preview only updates the sample switches.</span></p>
   </div>
 </div>`;
 

@@ -1,6 +1,6 @@
 [package]
 name = "ferrite"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.80"
 description = "The Swiss Army knife for Windows 11: a small Rust toolkit for repairs, cleanup, security checks, diagnostics, tuning, and app management"

@@ -32,6 +32,10 @@
     }
   },
   "features": {
+    "System overview": {
+      "icon": "home",
+      "summary": "Live CPU, memory, storage, and health cards with quick repair tiles, junk totals, and an honest process and VirusTotal table."
+    },
     "Navigation and right-click menus": {
       "icon": "mouse",
       "summary": "Tools are grouped into five sidebar sections, and the rail folds down to icons when you want more room. The Settings button opens theme and startup choices plus GitHub support links. Right-click any page or row for the actions you need."
@@ -50,7 +54,7 @@
     },
     "Security checks": {
       "icon": "shield",
-      "summary": "Check selected Windows security settings on this PC, see Defender definition age, and start a Defender quick scan only when you click it."
+      "summary": "Check selected Windows security settings on this PC, see Defender definition age, start a quick scan only when you click it, and exclude a game folder you choose after confirmation."
     },
     "BSOD analyzer": {
       "icon": "alert",
@@ -64,6 +68,10 @@
       "icon": "list",
       "summary": "Read recent Windows errors and warnings in plain English. See reliability scores and problem records, what matters, and what to try next."
     },
+    "Hardware checks": {
+      "icon": "monitor",
+      "summary": "Read-only audit cards for Resizable BAR, RAM speed and XMP or EXPO, monitor refresh rate, and Secure Boot, TPM 2.0, and Memory Integrity readiness."
+    },
     "Disk tools": {
       "icon": "hard-drive",
       "summary": "Check drive health, temperature, power-on hours, S.M.A.R.T. or NVMe data, and a health history chart. Then defragment an HDD or trim an SSD with Windows' own defrag.exe."
@@ -74,7 +82,7 @@
     },
     "Files, duplicates, and app caches": {
       "icon": "folder",
-      "summary": "Map folder sizes on a drive, find duplicates, clear app caches, and clean browser and app data. Pick a whole drive, then select Scan locations. Whole NTFS drives use the Master File Table for speed when Ferrite is elevated. Every map block gets a thin box, split folders get a frame and a name header when there is room, drive labels show Windows volume names, and a deleted file turns only its small block red."
+      "summary": "Map folder sizes on a drive, find duplicates, clear app caches, and clean browser and app data. Pick a whole drive, then select Scan locations. Whole NTFS drives use the Master File Table for speed when Ferrite is elevated. Resize or maximize the map, search folder names, follow the clickable path, open named nested folders in one click, and use arrow keys, Enter, Backspace, and Esc on the map. Every block gets a thin box, split folders get a frame and a name header, drive labels show Windows volume names, and a deleted file turns only its small block red. Right-click a folder to delete it after you confirm; the drive root stays protected."
     },
     "Startup apps": {
       "icon": "power",
@@ -86,7 +94,15 @@
     },
     "Network optimizer": {
       "icon": "globe",
-      "summary": "Change TCP settings, flush DNS, run a Speedtest.net test, save favorite servers, and keep a speed test history with CSV export."
+      "summary": "Change TCP settings, flush DNS, reset Winsock with live output, run a Speedtest.net test, save favorite servers, and keep a speed test history with CSV export."
+    },
+    "Tweaks & tuning": {
+      "icon": "settings",
+      "summary": "Apply safe, reversible gaming, privacy, and enthusiast tweaks. Ferrite backs up the original state first, keeps Defender and updates on, and logs every change to an activity log."
+    },
+    "Updates": {
+      "icon": "download",
+      "summary": "List and install winget app updates with live output and a confirmation, and check GPU driver age with links to the official NVIDIA, AMD, Intel, and Windows Update pages."
     },
     "Process auditor and VirusTotal integration": {
       "icon": "activity",
